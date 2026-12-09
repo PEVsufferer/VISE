@@ -723,10 +723,26 @@ local function player(): string
     return vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
 end
 
-local kept: number? = nil -- the copy: an outfit collection
-local loading: { coll: number, req: string? }? = nil
+local function release(coll: number)
+    vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
+end
 
-vise.on_tick(function(_dt: number)
+local GIVE_UP_S = 5 -- seconds a load may take before the copy is let go
+local kept: number? = nil -- the copy: an outfit collection
+local loading: { coll: number, req: string?, waited: number }? = nil
+
+-- A reload or removal drops these variables, so let the copy go with them.
+vise.on_unload(function(reason: string)
+    if reason == "shutdown" then
+        return -- natives are unavailable, and the game is closing anyway
+    end
+    local coll = kept or (if loading then loading.coll else nil)
+    if coll ~= nil then
+        release(coll)
+    end
+end)
+
+vise.on_tick(function(dt: number)
     if not vise.native.available() then
         return
     end
@@ -735,15 +751,20 @@ vise.on_tick(function(_dt: number)
         if vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", player(), coll) then
             kept = coll
         else
-            vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
+            release(coll)
         end
     end
     if vise.input.just_pressed("F7") and kept ~= nil and loading == nil then
         local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", kept)
         if ok and taken then
-            loading = { coll = kept }
-            kept = nil
+            loading = { coll = kept, waited = 0 }
+        else
+            -- no loader on this VISE, or the game refused the load: say so and
+            -- let the copy go, so F6 can make a new one
+            vise.log("the copy could not be loaded: " .. (if ok then "the game refused it" else tostring(taken)))
+            release(kept)
         end
+        kept = nil
     end
 
     local l = loading
@@ -752,16 +773,22 @@ vise.on_tick(function(_dt: number)
     end
     -- The request: 12 bytes, carried as a 16-byte "h" value.
     l.req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
+    l.waited += dt
     if vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", l.req) then
         vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", player(), l.req, false)
-        vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", l.coll)
+        release(l.coll)
+        loading = nil
+    elseif l.waited > GIVE_UP_S then
+        vise.log("the copy did not load in time")
+        release(l.coll)
         loading = nil
     end
 end)
 ```
 
 - It returns `true` when the game took the load, and `false` for a handle that is not a live collection with something in it.
-- In game 1.0.2.1 the request was ready on the same tick and streamed in within one to four ticks. A real mod should give up after a few seconds and release the collection.
+- In game 1.0.2.1 the request was ready on the same tick and streamed in within one to four ticks. The example gives up after five seconds and releases the collection, so a load that never finishes doesn't block the keys.
+- A collection you made stays alive until you release it, even when the script that made it reloads, so the example releases its copy in `vise.on_unload` as well.
 - `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` is the apply native's name in VISE's native map (other tools call it `APPLY_OUTFIT_REQUEST_TO_PED`). Its last argument was `false` in every test.
 - Release a collection you made only after the ped is dressed: releasing it drops its request.
 - A collection the game owns, such as the handle `PERSCHAR::_GET_HANDLE_OF_PERSCHAR_OUTFIT` gives for one of a story character's stored outfits, can be loaded and applied the same way. Don't release it.
