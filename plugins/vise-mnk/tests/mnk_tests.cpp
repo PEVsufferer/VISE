@@ -1013,6 +1013,27 @@ void test_native_mnk_runner_auto_standby() {
 
 } // namespace
 
+void test_idle_virtual_pad_stays_plugged_in_at_rest() {
+    // Never plugged in: an idle bridge is left alone (no controller appears).
+    EXPECT(!vise_mnk::idle_virtual_pad(false).has_value());
+
+    // Plugged in: going idle (disabled, or a physical controller) must not unplug it,
+    // which pauses the game with "controller disconnected"; it rests at neutral.
+    const auto rest = vise_mnk::idle_virtual_pad(true);
+    EXPECT(rest.has_value());
+    EXPECT(rest.has_value() && *rest == vise_mnk::VirtualGamepad{});
+
+    // The rest pad is what an empty snapshot maps to, so going idle releases every input.
+    vise_mnk::MnkMapper mapper{};
+    vise_mnk::MnkConfig cfg{};
+    vise_mnk::MnkInputSnapshot held{};
+    held.key_w = true;
+    held.mouse_lmb = true;
+    EXPECT(!(mapper.update(held, cfg) == vise_mnk::VirtualGamepad{}));
+    mapper.reset();
+    EXPECT(rest.has_value() && mapper.update(vise_mnk::MnkInputSnapshot{}, cfg) == *rest);
+}
+
 int main() {
     test_x_key_fixes_qte_and_never_fires_trigger();
     test_lmb_and_rmb_triggers();
@@ -1032,6 +1053,7 @@ int main() {
     test_sdl3_version_formatting();
     test_ini_bom_sections_overflow_and_paths();
     test_native_mnk_runner_auto_standby();
+    test_idle_virtual_pad_stays_plugged_in_at_rest();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_mnk_tests FAILED (%d failure(s))\n", g_failures);

@@ -13,6 +13,8 @@
 #include <cstring>
 #include <string>
 
+#include "pad_merge.hpp"
+
 namespace {
 
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pState);
@@ -118,6 +120,8 @@ SRWLOCK g_virtual_pad_lock = SRWLOCK_INIT;
 XInputGamepadRaw g_virtual_pad_state{};
 std::uint32_t g_virtual_pad_packet = 1u;
 std::atomic<bool> g_virtual_pad_enabled{false};
+// vise::xinput::virtual_pad_mode_*; written under g_virtual_pad_lock.
+std::atomic<std::uint32_t> g_virtual_pad_mode{vise::xinput::virtual_pad_mode_fallback};
 // Single atomic per slot: 0 = disconnected, non-zero = GetTickCount64() (>= 1) when last seen.
 std::atomic<std::uint64_t> g_physical_pad_last_seen_ms[kMaxXInputSlots]{0u, 0u, 0u, 0u};
 
@@ -479,6 +483,41 @@ void apply_suppress_mask(XInputStateRaw* state) noexcept
     }
 }
 
+// In merge mode, adds the enabled virtual pad to the real pad state read for
+// slot 0. Returns what to add to dwPacketNumber so that a change of the virtual
+// pad shows as a new packet, or 0 when nothing was merged.
+std::uint32_t merge_virtual_pad(XInputStateRaw* state, bool allow_guide) noexcept
+{
+    if (g_virtual_pad_mode.load(std::memory_order_acquire) != vise::xinput::virtual_pad_mode_merge ||
+        !g_virtual_pad_enabled.load(std::memory_order_acquire)) {
+        return 0u;
+    }
+
+    XInputGamepadRaw pad{};
+    std::uint32_t packet = 0u; // g_virtual_pad_packet is never 0
+    AcquireSRWLockShared(&g_virtual_pad_lock);
+    if (g_virtual_pad_enabled.load(std::memory_order_relaxed) &&
+        g_virtual_pad_mode.load(std::memory_order_relaxed) == vise::xinput::virtual_pad_mode_merge) {
+        pad = g_virtual_pad_state;
+        packet = g_virtual_pad_packet;
+    }
+    ReleaseSRWLockShared(&g_virtual_pad_lock);
+    if (packet == 0u) {
+        return 0u;
+    }
+
+    // While XInputEnable(FALSE) is in effect the real pad reads as neutral, and so
+    // does the virtual one.
+    if (g_xinput_enabled.load(std::memory_order_acquire)) {
+        if (!allow_guide) {
+            pad.wButtons = static_cast<std::uint16_t>(
+                pad.wButtons & static_cast<std::uint16_t>(~kXInputButtonGuide));
+        }
+        state->Gamepad = vise::xinput::merge_pads(state->Gamepad, pad);
+    }
+    return packet + g_enable_epoch.load(std::memory_order_acquire);
+}
+
 DWORD query_xinput_state_impl(
     XInputGetStateFn real_fn,
     DWORD dwUserIndex,
@@ -503,8 +542,9 @@ DWORD query_xinput_state_impl(
 
     if (res == ERROR_SUCCESS) {
         auto* out_state = static_cast<XInputStateRaw*>(pState);
+        const std::uint32_t merged_packet = (dwUserIndex == 0u) ? merge_virtual_pad(out_state, allow_guide) : 0u;
         apply_suppress_mask(out_state);
-        out_state->dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire);
+        out_state->dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire) + merged_packet;
         return ERROR_SUCCESS;
     }
 
@@ -618,6 +658,31 @@ void __cdecl vise_proxy_set_virtual_pad(const XInputGamepadRaw* pad, std::int32_
     }
     g_virtual_pad_enabled.store(enable_flag, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_virtual_pad_lock);
+}
+
+// Sets how the virtual pad combines with a real pad on slot 0. Returns 1, or 0
+// for an unknown mode (nothing changes).
+std::int32_t __cdecl vise_proxy_set_virtual_pad_mode(std::uint32_t mode)
+{
+    if (mode != vise::xinput::virtual_pad_mode_fallback && mode != vise::xinput::virtual_pad_mode_merge) {
+        return 0;
+    }
+    AcquireSRWLockExclusive(&g_virtual_pad_lock);
+    const std::uint32_t prev = g_virtual_pad_mode.exchange(mode, std::memory_order_acq_rel);
+    if (prev != mode) {
+        // What slot 0 reads may change with the mode: show it as a new packet.
+        ++g_virtual_pad_packet;
+        if (g_virtual_pad_packet == 0u) {
+            g_virtual_pad_packet = 1u;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_virtual_pad_lock);
+    return 1;
+}
+
+std::uint32_t __cdecl vise_proxy_get_virtual_pad_mode(void)
+{
+    return g_virtual_pad_mode.load(std::memory_order_acquire);
 }
 
 std::int32_t __cdecl vise_proxy_has_physical_pad(std::uint32_t user_index)

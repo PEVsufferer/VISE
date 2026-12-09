@@ -352,6 +352,7 @@ copy_elf() {
     local src="$1"
     local rel="$2"
     verify_elf64_x86_64 "$src" "Source binary '${rel}'"
+    mkdir -p "$(dirname "${BUNDLE_ROOT}/${rel}")"
     cp "$src" "${BUNDLE_ROOT}/${rel}"
     chmod 0755 "${BUNDLE_ROOT}/${rel}"
     ELF_BINARIES+=("$rel")

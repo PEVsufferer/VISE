@@ -107,7 +107,7 @@ end
 | `i64` / `u64` | `1` (8 B) | `1` number or `"0x%016llX"` string | `u64` returns an exact 16-hex-digit string to avoid double truncation |
 | `h` / `handle` | `2` (16 B: `lo`, `hi`) | `1` opaque 16-byte string | GTA VI `1.0.2.1` 128-bit `(lo, hi)` entity handle; validate with `vise.native.handle_valid(h)` |
 | `v3` / `vec3` | `2` (16 B packed) | `3` numbers (`x, y, z`) | Packed `Vector3` (`x, y` in cell 0, `z` in cell 1) |
-| `buf` / `buffer` | `1` (8 B pointer) | `1` non-empty `buffer` | Arguments only. The slot is the address of the buffer's bytes, valid for the call |
+| `buf` / `buffer` | `1` (8 B pointer) | `1` non-empty `buffer` | Arguments only. The slot is a 16-byte aligned address of the buffer's bytes, valid for the call |
 
 ### 16-Byte `(lo, hi)` Entity Handles
 
@@ -165,6 +165,7 @@ end
 > - Empty buffers are rejected before the native runs (`buffer.create(0)` -> `"buf argument must not be empty"`). A string or other non-buffer is a type error. Both are catchable with `pcall`.
 > - `buf` / `buffer` returns are rejected at signature parse (`"buf is only allowed as a native argument"`). `"->buf"` and `"buf->buffer"` never reach the native. The static checker reports `unsupported-signature-token`.
 > - The pointer is live only for that call. Read results with `buffer.read*` after it returns. Do not store the address.
+> - The address is always 16-byte aligned. Game code reads and writes vector arguments with aligned 16-byte moves, which fault on anything less, and a Luau buffer's bytes are only 8-byte aligned. So a buffer whose bytes are not 16-byte aligned reaches the native as an aligned copy, and whatever the native wrote is copied back into your buffer before `vise.native.call` returns. The same buffer passed twice in one call is one copy, so both arguments still point at the same bytes. You don't have to do anything: a `buffer.create(16)` works as a vector out-pointer.
 > - Buffer storage counts toward the **8 MiB** per-script VM allocator quota (`buffer.create` fails when the quota is exhausted).
 > - `buf` counts as one Lua argument in arity checks. `u64` is still valid when you already have a pointer; `buf` is how you own the bytes in Luau.
 
