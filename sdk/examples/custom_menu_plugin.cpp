@@ -34,7 +34,7 @@
 #endif
 
 /* ---------------------------------------------------------------------------
- * Optional `vise-menu.asi` C11 Extension ABI v1.0
+ * Optional `vise-menu.asi` C11 Extension ABI v1.1
  *
  * Mirrors `plugins/vise-menu/src/plugin_menu_registry.hpp` so third-party
  * plugins never need to include internal trainer headers.
@@ -44,7 +44,7 @@ extern "C" {
 #endif
 
 #define VISE_MENU_EXT_ABI_MAJOR 1
-#define VISE_MENU_EXT_ABI_MINOR 0
+#define VISE_MENU_EXT_ABI_MINOR 1
 
 typedef uint64_t vise_menu_ext_handle_t;
 
@@ -88,17 +88,30 @@ typedef struct vise_menu_ext_v1 {
     vise_status_t (VISE_CALL *set_toggle_state)(
         vise_menu_ext_handle_t handle,
         int32_t enabled);
+
+    /* Appended in ABI 1.1: 1 while the vise-menu overlay is open, 0 otherwise.
+     * Safe from any thread. Check vise_menu_ext_has_is_menu_open() first. */
+    int32_t (VISE_CALL *is_menu_open)(void);
 } vise_menu_ext_v1;
 
 typedef const vise_menu_ext_v1* (VISE_CALL *vise_menu_get_ext_v1_fn)(void);
 
 static inline int vise_menu_ext_compatible(const vise_menu_ext_v1* ext)
 {
-    if (!ext || ext->size < sizeof(vise_menu_ext_v1))
+    /* A 1.0 table (no is_menu_open) is still usable for everything else. */
+    if (!ext || ext->size < offsetof(vise_menu_ext_v1, is_menu_open))
         return 0;
     if (ext->abi_major != VISE_MENU_EXT_ABI_MAJOR)
         return 0;
     return 1;
+}
+
+/* True when the table has is_menu_open (vise-menu with menu extension ABI 1.1 or later). */
+static inline int vise_menu_ext_has_is_menu_open(const vise_menu_ext_v1* ext)
+{
+    return ext &&
+           ext->size >= offsetof(vise_menu_ext_v1, is_menu_open) + sizeof(ext->is_menu_open) &&
+           ext->is_menu_open != NULL;
 }
 
 #ifdef __cplusplus

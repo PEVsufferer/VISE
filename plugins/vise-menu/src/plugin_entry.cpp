@@ -110,6 +110,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                     raw->ui.push_toast(std::move(t));
                 }
                 raw->trainer.set_menu_input_state(raw->ui.is_open(), raw->ui.is_filter_active());
+                vise_menu::global_plugin_menu_registry().set_menu_open(raw->ui.is_open());
                 return raw->trainer.hud_snapshot();
             };
 
@@ -117,7 +118,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 raw->trainer.trigger_quick_waypoint();
             };
 
-            rt->overlay_started = rt->overlay.start(&rt->ui, std::move(hud_provider), std::move(on_quick_waypoint));
+            // When the overlay worker ends for any reason (stop() or its window closed
+            // from outside), nothing reports the menu as open any more.
+            auto on_overlay_exit = [raw = rt.get()]() {
+                raw->trainer.set_menu_input_state(false, false);
+                vise_menu::global_plugin_menu_registry().set_menu_open(false);
+            };
+
+            rt->overlay_started = rt->overlay.start(&rt->ui, std::move(hud_provider), std::move(on_quick_waypoint),
+                                                    std::move(on_overlay_exit));
             if (rt->overlay_started) {
                 api.log(VISE_LOG_INFO, "vise-menu loaded (live D3D11 overlay active; press F4 or Insert)");
             } else {
@@ -145,6 +154,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         // Stop the overlay unconditionally so no render callback accesses MenuUi or Trainer during teardown.
         rt->overlay.stop();
         rt->overlay_started = false;
+        vise_menu::global_plugin_menu_registry().set_menu_open(false);
         vise_menu::global_plugin_menu_registry().clear();
 
         const vise_host_api_v1* active_host = host ? host : rt->host;

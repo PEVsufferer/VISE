@@ -137,6 +137,37 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         COMMAND vise_menu_ui_tests
     )
 
+    add_executable(vise_menu_overlay_tests
+        tests/overlay_tests.cpp
+        src/menu_ui.cpp
+        src/overlay_d3d11.cpp
+    )
+    target_compile_definitions(vise_menu_overlay_tests PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
+    target_link_libraries(vise_menu_overlay_tests PRIVATE
+        vise::sdk
+        vise_menu_imgui
+        d3d11
+        dxgi
+        dwmapi
+        user32
+        gdi32
+    )
+    target_compile_features(vise_menu_overlay_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_overlay_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_overlay_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.menu_overlay_unit
+        COMMAND vise_menu_overlay_tests
+    )
+
     add_executable(vise_menu_render_preview
         tests/render_preview.cpp
         src/menu_ui.cpp
