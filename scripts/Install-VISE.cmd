@@ -1116,6 +1116,7 @@ function Invoke-UninstallCore {
         'profiles/natives.example.json',
         'profiles/schema.json',
         'plugins/hello.asi',
+        'plugins/.disabled/hello.asi',
         'plugins/vise-luau.asi',
         'plugins/vise-menu.asi',
         'plugins/vise-vfs.asi',

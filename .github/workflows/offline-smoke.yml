@@ -115,7 +115,7 @@ jobs:
           test -d "$bundle_root"
           test -f "$bundle_root/libvise_core.so"
           test -f "$bundle_root/plugins/libvise-luau.so"
-          test -f "$bundle_root/plugins/hello.so"
+          test -f "$bundle_root/plugins/.disabled/hello.so"
           test -f "$bundle_root/profiles/1.0.2.1.json"
           test -f "$bundle_root/profiles/natives.1.0.2.1.json"
           test -f "$bundle_root/scripts/lib/vise_helpers.luau"

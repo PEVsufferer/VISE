@@ -6212,7 +6212,7 @@ type ViseNative_VEHICLE =
     | "VEHICLE::IS_THIS_MODEL_A_BICYCLE" -- [ABI] sig: u64->b
     | "VEHICLE::IS_THIS_MODEL_A_BIKE" -- [ABI] sig: u64->b
     | "VEHICLE::IS_THIS_MODEL_A_BOAT" -- [HIGH] sig: u64->b (u64_width_mismatch)
-    | "VEHICLE::IS_THIS_MODEL_A_CAR" -- [ABI] sig: u64->b
+    | "VEHICLE::IS_THIS_MODEL_A_CAR" -- [HIGH] sig: u64->b (u64_width_mismatch)
     | "VEHICLE::IS_THIS_MODEL_A_HELI" -- [ABI] sig: u64->b
     | "VEHICLE::IS_THIS_MODEL_A_PLANE" -- [ABI] sig: u64->b
     | "VEHICLE::IS_THIS_MODEL_A_QUADBIKE" -- [ABI] sig: u64->b
@@ -6603,7 +6603,7 @@ type ViseNative_VEHICLE =
     | "VEHICLE::_IS_PLATFORM_VEHICLE"
     | "VEHICLE::_IS_PLAYER_NEAR_BOARDABLE_METRO_TRAIN"
     | "VEHICLE::_IS_ROUTE_VEHICLE_GOING_WRONG_WAY" -- [ABI] sig: h,u64,u64->b
-    | "VEHICLE::_IS_THIS_MODEL_A_BUS" -- [HIGH] sig: u64->b (u64_width_mismatch)
+    | "VEHICLE::_IS_THIS_MODEL_A_JETSKI" -- [ABI] sig: u64->b
     | "VEHICLE::_IS_TRAILER_ATTACHED"
     | "VEHICLE::_IS_VEHICLE_ANY_TYRE_BURST"
     | "VEHICLE::_IS_VEHICLE_BEAT_UP"

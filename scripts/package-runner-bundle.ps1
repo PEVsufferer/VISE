@@ -183,13 +183,7 @@ $items.Add([PSCustomObject]@{
     IsPeX64    = $false
 })
 $items.Add([PSCustomObject]@{
-    RelPath    = 'profiles/natives.example.json'
-    SourcePath = Join-Path $RepoRoot 'profiles/natives.example.json'
-    Bytes      = $null
-    IsPeX64    = $false
-})
-$items.Add([PSCustomObject]@{
-    RelPath    = 'plugins/hello.asi'
+    RelPath    = 'plugins/.disabled/hello.asi'
     SourcePath = Join-Path $BuildRoot "plugins/hello-asi/$Config/hello.asi"
     Bytes      = $null
     IsPeX64    = $true
@@ -202,14 +196,8 @@ if ($includeLuauBool) {
         IsPeX64    = $true
     })
     $items.Add([PSCustomObject]@{
-        RelPath    = 'scripts/reminder.luau'
+        RelPath    = 'scripts/examples/reminder.luau'
         SourcePath = Join-Path $RepoRoot 'hosts/offline-demo/reminder.luau'
-        Bytes      = $null
-        IsPeX64    = $false
-    })
-    $items.Add([PSCustomObject]@{
-        RelPath    = 'scripts/vise_trainer.luau'
-        SourcePath = Join-Path $RepoRoot 'scripts/examples/vise_trainer.luau'
         Bytes      = $null
         IsPeX64    = $false
     })
@@ -393,7 +381,7 @@ if ($includeLuauBool) {
 
 $bundledPlugins = @(
     $items |
-        Where-Object { $_.RelPath -like 'plugins/*.asi' } |
+        Where-Object { $_.RelPath -match '^plugins/[^/]+\.asi$' } |
         ForEach-Object { $_.RelPath } |
         Sort-Object
 )

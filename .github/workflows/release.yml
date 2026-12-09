@@ -56,7 +56,7 @@ jobs:
               'plugins/vise-vfs.asi'
               'plugins/vise-mnk.asi'
               'plugins/vise-luau.asi'
-              'plugins/hello.asi'
+              'plugins/.disabled/hello.asi'
               'profiles/1.0.2.1.json'
               'profiles/natives.1.0.2.1.json'
               'tools/vise-manage.py'
@@ -159,7 +159,7 @@ jobs:
           test -f "$bundle_root/libvise_core.so"
           test -f "$bundle_root/vise-bundle.json"
           test -f "$bundle_root/plugins/libvise-luau.so"
-          test -f "$bundle_root/plugins/hello.so"
+          test -f "$bundle_root/plugins/.disabled/hello.so"
           test -f "$bundle_root/profiles/1.0.2.1.json"
           test -f "$bundle_root/profiles/natives.1.0.2.1.json"
           test -f "$bundle_root/tools/vise-manage.py"

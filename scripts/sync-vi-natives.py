@@ -23,6 +23,15 @@ BUILD_ID = "1.0.2.1"
 SCHEMA_ID = "vise.native_map.v1"
 MAX_NATIVE_MAP_JSON_BYTES = 16 * 1024 * 1024
 
+# Binary-proven 1.0.2.1 name corrections where upstream ragetools/vi-natives
+# had shifted names relative to the actual CVehicleModelInfo +0x1DC type checks.
+# Applied as the primary name in both JSON and C++/Luau headers.
+BINARY_VERIFIED_NAME_OVERRIDES: dict[int, tuple[str, str]] = {
+    0x53852E42645E00E9: ("VEHICLE", "IS_THIS_MODEL_A_CAR"),       # impl 0x0213BDB0: [model+0x1DC] == 0 (CAR)
+    0x6241EB3F464A92E9: ("VEHICLE", "IS_THIS_MODEL_A_HELI"),      # impl 0x0213BD70: [model+0x1DC] == 5 (HELI)
+    0xB9874E62FB539C94: ("VEHICLE", "_IS_THIS_MODEL_A_JETSKI"),   # impl 0x0213BD20: [model+0x1DC] in 9..11 && ([+0x408]>>7)
+}
+
 # Existing VISE canonical names preserved in profiles/natives.1.0.2.1.json for
 # backward compatibility with CTest suites and existing Luau scripts.
 # sdk/include/vise_natives.hpp exposes BOTH the upstream ragetools name and the
@@ -254,6 +263,8 @@ def load_and_crossref(
             raw_name = str(info.get("name", "")).strip()
             if not raw_name:
                 raw_name = f"_0x{h:016X}"
+            if h in BINARY_VERIFIED_NAME_OVERRIDES:
+                ns, raw_name = BINARY_VERIFIED_NAME_OVERRIDES[h]
             confidence = str(info.get("confidence", "")).strip()
             candidates.append((h, rva, ns, raw_name, confidence))
 
@@ -1044,6 +1055,12 @@ def verify_committed_outputs(
             key = (sanitize_cpp_identifier(c_ns), sanitize_cpp_identifier(c_name))
             if hpp_by_ns_name.get(key) != compat_hash:
                 raise ValueError(f"{out_hpp}: missing compat alias {key[0]}::{key[1]} -> 0x{compat_hash:016X}")
+
+    for bin_hash, (b_ns, b_name) in BINARY_VERIFIED_NAME_OVERRIDES.items():
+        if bin_hash in json_hashes:
+            key = (sanitize_cpp_identifier(b_ns), sanitize_cpp_identifier(b_name))
+            if hpp_by_ns_name.get(key) != bin_hash:
+                raise ValueError(f"{out_hpp}: mismatched binary-verified name {key[0]}::{key[1]} -> 0x{bin_hash:016X}")
 
     # Verify sdk/luau/vise.d.luau declarations and full-catalog native autocomplete names.
     luau_text = out_luau.read_text(encoding="utf-8")
