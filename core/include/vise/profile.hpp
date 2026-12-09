@@ -134,6 +134,17 @@ struct TextMessagesHook {
     std::vector<LocatorStep> locate;
 };
 
+// What VISE::_LOAD_OUTFIT_COLLECTION needs to load the look of an outfit
+// collection: the game function a collection's load ends in (`request`:
+// collection, owner, two callback delegates; returns whether the load was
+// taken). Given only as code patterns: `locate` (see vise/code_locator.hpp)
+// needs a step named `request`, and VISE fills the field in from the running
+// game.
+struct OutfitCollectionsHook {
+    uint32_t request = 0;
+    std::vector<LocatorStep> locate;
+};
+
 // A native handler to watch: VISE hooks it (vise::core::NearHook) and writes
 // each call's arguments, and the memory they point to, to vise.log. For
 // reverse engineering only; the call itself is not changed. `prologue` pins the
@@ -166,6 +177,7 @@ struct Profile {
     std::optional<InteractionTextHook> interaction_text;
     std::optional<TextLabelsHook> text_labels;
     std::optional<TextMessagesHook> text_messages;
+    std::optional<OutfitCollectionsHook> outfit_collections;
     std::vector<NativeWatchHook> native_watch;
 };
 

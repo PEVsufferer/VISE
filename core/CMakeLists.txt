@@ -6,6 +6,7 @@ add_library(vise_offline_core STATIC
     src/game_ui.cpp
     src/hud_hint.cpp
     src/interaction_text.cpp
+    src/outfit_collections.cpp
     src/inline_hook.cpp
     src/near_hook.cpp
     src/native_registry.cpp

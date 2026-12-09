@@ -100,6 +100,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.interaction_text COMMAND vise_interaction_text_tests)
     set_tests_properties(vise.offline.core.interaction_text PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_outfit_collections_tests outfit_collections_tests.cpp)
+    target_link_libraries(vise_outfit_collections_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_outfit_collections_tests)
+    add_test(NAME vise.offline.core.outfit_collections COMMAND vise_outfit_collections_tests)
+    set_tests_properties(vise.offline.core.outfit_collections PROPERTIES TIMEOUT 15)
+
     add_executable(vise_text_labels_tests text_labels_tests.cpp)
     target_link_libraries(vise_text_labels_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_text_labels_tests)

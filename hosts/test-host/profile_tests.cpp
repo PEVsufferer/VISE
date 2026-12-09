@@ -133,6 +133,10 @@ bool test_load_sample_profile()
     CHECK(p.text_messages->locate.size() == 16u);
     CHECK(p.text_messages->locate.front().name == "array_of");
     CHECK(p.text_messages->locate.back().name == "tables");
+    CHECK(p.outfit_collections.has_value());
+    CHECK(p.outfit_collections->request == 0u);
+    CHECK(p.outfit_collections->locate.size() == 1u);
+    CHECK(p.outfit_collections->locate.front().name == "request");
     CHECK(p.native_watch.empty());
 
     const auto missing = load_profile_file(path.parent_path() / "does-not-exist-profile.json");
