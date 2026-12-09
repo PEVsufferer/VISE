@@ -85,6 +85,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "log_level",
     "enable_luau_watch",
     "enable_overlay",
+    "stop_game_watchdog",
     "profiles_dir",
     "plugins_dir",
     "scripts_dir",

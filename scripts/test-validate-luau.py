@@ -84,7 +84,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         """
         diags, _, names_checked = self._validate(src)
         self.assertEqual(diags, [])
-        self.assertEqual(names_checked, 11)
+        self.assertEqual(names_checked, 12)
 
     def test_vise_natives_flag_wrong_signature_and_unknown_name(self) -> None:
         src = """
