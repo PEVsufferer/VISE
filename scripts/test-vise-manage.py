@@ -2129,6 +2129,9 @@ class ViseManageTests(unittest.TestCase):
             # Case-insensitive colliding .asi basenames (same extension -> error)
             (plugins_dir / "MyMod.asi").write_bytes(valid_pe)
             (plugins_dir / "mymod.asi").write_bytes(valid_pe)
+            case_sensitive_fs = (
+                sum(1 for p in plugins_dir.iterdir() if p.name.lower() == "mymod.asi") == 2
+            )
 
             # Cross-extension basename collision (.asi + .so -> warn)
             (plugins_dir / "crossmod.asi").write_bytes(valid_pe)
@@ -2155,11 +2158,12 @@ class ViseManageTests(unittest.TestCase):
             checks = {c["id"]: c for c in report["checks"]}
 
             # Case-insensitive same-extension collision
-            self.assertEqual(checks["plugins.conflict.basename.mymod"]["severity"], "error")
-            self.assertEqual(checks["plugins.conflict.basename.mymod"]["path"], str(plugins_dir))
-            self.assertIn("MyMod.asi", checks["plugins.conflict.basename.mymod"]["message"])
-            self.assertIn("mymod.asi", checks["plugins.conflict.basename.mymod"]["message"])
-            self.assertTrue(checks["plugins.conflict.basename.mymod"]["fix"])
+            if case_sensitive_fs:
+                self.assertEqual(checks["plugins.conflict.basename.mymod"]["severity"], "error")
+                self.assertEqual(checks["plugins.conflict.basename.mymod"]["path"], str(plugins_dir))
+                self.assertIn("MyMod.asi", checks["plugins.conflict.basename.mymod"]["message"])
+                self.assertIn("mymod.asi", checks["plugins.conflict.basename.mymod"]["message"])
+                self.assertTrue(checks["plugins.conflict.basename.mymod"]["fix"])
 
             # Cross-extension basename collision
             self.assertEqual(checks["plugins.conflict.basename.crossmod"]["severity"], "warn")
@@ -2199,7 +2203,7 @@ class ViseManageTests(unittest.TestCase):
             if symlinks_supported:
                 self.assertEqual(len(layout["broken_symlinks"]), 2)
             self.assertEqual(len(layout["zero_byte_plugins"]), 2)
-            self.assertEqual(len(layout["basename_conflicts"]), 2)
+            self.assertEqual(len(layout["basename_conflicts"]), 2 if case_sensitive_fs else 1)
             self.assertEqual(len(layout["enabled_disabled_conflicts"]), 1)
 
     def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
@@ -2299,7 +2303,7 @@ class ViseManageTests(unittest.TestCase):
                 dir_sym_checks = {c["id"]: c for c in rep_dir_sym["checks"]}
                 self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["severity"], "error")
                 self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["path"], str(scripts_dir))
-            self.assertTrue(dir_sym_checks["scripts.dir_symlink"]["fix"])
+                self.assertTrue(dir_sym_checks["scripts.dir_symlink"]["fix"])
 
     def test_doctor_json_checks_always_include_severity_and_actionable_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
