@@ -20,7 +20,8 @@ public:
 
     bool start(MenuUi* ui,
                std::function<HudState()> hud_provider,
-               std::function<void()> on_quick_waypoint = {});
+               std::function<void()> on_quick_waypoint = {},
+               std::function<void()> on_worker_exit = {});
     void stop();
 
     [[nodiscard]] bool is_running() const noexcept {

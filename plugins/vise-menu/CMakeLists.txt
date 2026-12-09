@@ -158,7 +158,8 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
     )
     target_link_libraries(vise_menu_overlay_tests PRIVATE
         vise::sdk
-        vise_menu_imgui
+        vise::dx12_overlay
+        vise_menu_dx11_backend
         d3d11
         dxgi
         dwmapi

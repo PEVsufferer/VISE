@@ -161,6 +161,9 @@ SHORT WINAPI hooked_host_get_async_key_state(int vkey) {
     return original ? original(vkey) : 0;
 }
 
+class HostKeyIatGuard;
+std::atomic<HostKeyIatGuard*> g_host_keys{nullptr};
+
 class HostKeyIatGuard {
 public:
     HostKeyIatGuard() { install(); }
@@ -457,7 +460,8 @@ OverlayDx12::~OverlayDx12() {
 
 bool OverlayDx12::start(MenuUi* ui,
                         std::function<HudState()> hud_provider,
-                        std::function<void()> on_quick_waypoint) {
+                        std::function<void()> on_quick_waypoint,
+                        std::function<void()> on_worker_exit) {
     if (!ui) {
         return false;
     }
@@ -468,6 +472,7 @@ bool OverlayDx12::start(MenuUi* ui,
     ui_ = ui;
     hud_provider_ = std::move(hud_provider);
     on_quick_waypoint_ = std::move(on_quick_waypoint);
+    on_worker_exit_ = std::move(on_worker_exit);
 
     overlay_ = std::make_unique<vise::core::Dx12ImGuiOverlay>();
 
@@ -548,7 +553,11 @@ bool OverlayDx12::start(MenuUi* ui,
 
     // Optional, off by default: a key that hides the overlay's status window.
     // "VISE_STATUS_TOGGLE_VK" takes a VK name (e.g. HOME) or a number.
-    if (const char* key = std::getenv("VISE_STATUS_TOGGLE_VK")) {
+    char key_buf[64]{};
+    const DWORD key_len = GetEnvironmentVariableA("VISE_STATUS_TOGGLE_VK", key_buf,
+                                                  static_cast<DWORD>(sizeof(key_buf)));
+    if (key_len > 0u && key_len < sizeof(key_buf)) {
+        const char* key = key_buf;
         UINT vk = 0u;
         if (_stricmp(key, "HOME") == 0) {
             vk = VK_HOME;
@@ -570,31 +579,35 @@ bool OverlayDx12::start(MenuUi* ui,
 }
 
 void OverlayDx12::stop() {
+    if (overlay_) {
+        overlay_->set_input_swallow(false);
+        overlay_->set_text_input_active(false);
+    }
+    const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+    if (overlay_) {
+        overlay_->uninstall();
+        overlay_.reset();
+    }
+    if (HostKeyIatGuard* guard = g_host_keys.exchange(nullptr, std::memory_order_acq_rel)) {
+        guard->uninstall();
+    }
     if (g_pad != nullptr) {
         g_pad->set_suppress_mask(0u);
         g_pad->vibrate(0, 0);
         g_pad = nullptr;
     }
     g_pulse_until_ms = 0u;
-    if (overlay_) {
-        overlay_->set_input_swallow(false);
-        overlay_->set_text_input_active(false);
-    }
-    if (!running_.exchange(false, std::memory_order_acq_rel)) {
-        // Still release a half-installed overlay, if any.
-        if (overlay_) {
-            overlay_->uninstall();
-            overlay_.reset();
-        }
-        return;
-    }
-    if (overlay_) {
-        overlay_->uninstall();
-        overlay_.reset();
-    }
+    auto exit_cb = std::move(on_worker_exit_);
     ui_ = nullptr;
     hud_provider_ = nullptr;
     on_quick_waypoint_ = nullptr;
+    on_worker_exit_ = nullptr;
+    if (was_running && exit_cb) {
+        try {
+            exit_cb();
+        } catch (...) {
+        }
+    }
 }
 
 void OverlayDx12::render() {
@@ -651,6 +664,7 @@ void OverlayDx12::render() {
     overlay_->set_input_swallow(menu_open);
     overlay_->set_text_input_active(menu_open && ui_->is_filter_active());
     static HostKeyIatGuard host_keys;
+    g_host_keys.store(&host_keys, std::memory_order_release);
     host_keys.update(menu_open, menu_open && ui_->is_filter_active());
     const int toggle_vk = cfg.toggle_vk > 0 ? cfg.toggle_vk : VK_F4;
     if (keys.toggle.poll(key_down(toggle_vk) || key_down(VK_INSERT), now_ms, 0)) {

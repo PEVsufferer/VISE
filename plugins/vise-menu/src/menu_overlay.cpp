@@ -20,21 +20,22 @@ bool running_under_wine() noexcept {
 
 bool MenuOverlay::start(MenuUi* ui,
                         std::function<HudState()> hud_provider,
-                        std::function<void()> on_quick_waypoint) {
+                        std::function<void()> on_quick_waypoint,
+                        std::function<void()> on_worker_exit) {
     if (started_) {
         return false;
     }
 
     const bool wine = running_under_wine();
     auto start_dx12 = [&]() {
-        if (!dx12_.start(ui, hud_provider, on_quick_waypoint)) {
+        if (!dx12_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit)) {
             return false;
         }
         using_dx12_ = true;
         return true;
     };
     auto start_d3d11 = [&]() {
-        if (!d3d11_.start(ui, hud_provider, on_quick_waypoint)) {
+        if (!d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit)) {
             return false;
         }
         using_dx12_ = false;
