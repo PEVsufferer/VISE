@@ -11,6 +11,7 @@
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/near_hook.hpp>
+#include <vise/objective_text.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/process_scanner.hpp>
@@ -790,6 +791,61 @@ std::string offer_vehicle_create(const vise::core::VehicleCreateHook& hook,
         registry.register_native(vise::core::vehicle_create_native_hash,
                                  &vise::core::vehicle_create_native, &state,
                                  vise::core::vehicle_create_native_name) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+void log_objective_text_fault(const char* step,
+                              const void* target,
+                              const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string(vise::core::objective_show_native_name) + ": game " + step +
+                              " faulted; objectives are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
+std::string offer_objective_text(const vise::core::ObjectiveTextHook& hook,
+                                 uint64_t image_base,
+                                 uint32_t image_size,
+                                 vise::core::ObjectiveTextNative& state,
+                                 vise::core::NativeRegistry& registry)
+{
+    if (!vise::core::resolve_objective_text(hook, image_base, image_size, state.game))
+        return "an address lies outside the game";
+    const std::pair<const char*, const void*> functions[] = {
+        {"lock", reinterpret_cast<const void*>(state.game.lock)},
+        {"unlock", reinterpret_cast<const void*>(state.game.unlock)},
+        {"manager", reinterpret_cast<const void*>(state.game.manager)},
+        {"set_text", reinterpret_cast<const void*>(state.game.set_text)},
+        {"print", reinterpret_cast<const void*>(state.game.print)},
+        {"clear", reinterpret_cast<const void*>(state.game.clear)},
+    };
+    for (const auto& [name, address] : functions) {
+        if (!is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(address), image_base,
+                                     image_size)) {
+            state.game = {};
+            return std::string("its ") + name + " address is not executable game code";
+        }
+    }
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.on_fault = &log_objective_text_fault;
+    if (registry.contains(vise::core::objective_show_native_hash) ||
+        registry.contains(vise::core::objective_clear_native_hash) ||
+        registry.register_native(vise::core::objective_show_native_hash,
+                                 &vise::core::objective_show_native, &state,
+                                 vise::core::objective_show_native_name) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    if (registry.register_native(vise::core::objective_clear_native_hash,
+                                 &vise::core::objective_clear_native, &state,
+                                 vise::core::objective_clear_native_name) != VISE_OK) {
+        (void)registry.unregister_native(vise::core::objective_show_native_hash);
         state.game = {};
         return "it could not be registered";
     }
@@ -2738,6 +2794,7 @@ private:
             vise::core::OutfitCollectionsNative outfit_collections_state{};
             vise::core::VehicleCreateNative vehicle_create_state{};
             vise::core::PedSpawnNative ped_spawn_state{};
+            vise::core::ObjectiveTextNative objective_text_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
@@ -2842,6 +2899,8 @@ private:
                 matched_profile->outfit_collections;
             std::optional<vise::core::VehicleCreateHook> vehicle_create_cfg =
                 matched_profile->vehicle_create;
+            std::optional<vise::core::ObjectiveTextHook> objective_text_cfg =
+                matched_profile->objective_text;
             const bool locate_context = matched_profile->script_tick.has_value() &&
                                         script_context_cfg.has_value() &&
                                         !script_context_cfg->locate.empty();
@@ -2851,6 +2910,7 @@ private:
             const bool locate_messages = text_messages_cfg.has_value();
             const bool locate_outfits = outfit_collections_cfg.has_value();
             const bool locate_vehicles = vehicle_create_cfg.has_value();
+            const bool locate_objective = objective_text_cfg.has_value();
             // Looked for only when vise.ini asks for it.
             const bool locate_watchdog =
                 config.stop_game_watchdog && matched_profile->game_watchdog.has_value();
@@ -2860,7 +2920,7 @@ private:
                                        "' has no hooks.game_watchdog; the game's watchdog keeps running");
             }
             if (locate_context || locate_hint || locate_text || locate_labels || locate_messages ||
-                locate_outfits || locate_vehicles || locate_watchdog) {
+                locate_outfits || locate_vehicles || locate_watchdog || locate_objective) {
                 const auto search_start = std::chrono::steady_clock::now();
                 std::string code_problem;
                 const auto code_ranges =
@@ -2873,6 +2933,7 @@ private:
                 vise::core::LocatorResult outfits_located{};
                 vise::core::LocatorResult vehicles_located{};
                 vise::core::LocatorResult watchdog_located{};
+                vise::core::LocatorResult objective_located{};
                 if (code_ranges.empty()) {
                     context_located.error = code_problem;
                     hint_located.error = code_problem;
@@ -2882,6 +2943,7 @@ private:
                     outfits_located.error = code_problem;
                     vehicles_located.error = code_problem;
                     watchdog_located.error = code_problem;
+                    objective_located.error = code_problem;
                 } else {
                     if (locate_context) {
                         context_located = locate_in_game(script_context_cfg->locate, matched_base,
@@ -2916,6 +2978,10 @@ private:
                         watchdog_located =
                             locate_in_game(matched_profile->game_watchdog->locate, matched_base,
                                            match->identity.image_size, code_ranges);
+                    }
+                    if (locate_objective) {
+                        objective_located = locate_in_game(objective_text_cfg->locate, matched_base,
+                                                           match->identity.image_size, code_ranges);
                     }
                 }
                 const auto search_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3040,6 +3106,22 @@ private:
                                                     : vehicles_located.error) +
                                                ")");
                         vehicle_create_cfg.reset();
+                    }
+                }
+                if (locate_objective) {
+                    vise::core::ObjectiveTextHook located_objective{};
+                    if (objective_located.ok &&
+                        vise::core::objective_text_from_located(objective_located,
+                                                                located_objective)) {
+                        objective_text_cfg = std::move(located_objective);
+                    } else {
+                        log(VISE_LOG_WARN, std::string(vise::core::objective_show_native_name) +
+                                               " not offered: its game code was not found (" +
+                                               (objective_located.ok
+                                                    ? std::string("an address has no step")
+                                                    : objective_located.error) +
+                                               ")");
+                        objective_text_cfg.reset();
                     }
                 }
                 if (locate_watchdog) {
@@ -3184,6 +3266,21 @@ private:
             } else {
                 log(VISE_LOG_INFO, std::string(vise::core::ped_spawn_native_name) +
                                        " not offered: only verified for build 1.0.2.1");
+            }
+
+            if (objective_text_cfg.has_value()) {
+                const std::string refused =
+                    offer_objective_text(*objective_text_cfg, matched_base,
+                                         match->identity.image_size, objective_text_state,
+                                         native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO, std::string(vise::core::objective_show_native_name) + " and " +
+                                           vise::core::objective_clear_native_name +
+                                           " ready (found by the profile's code patterns)");
+                } else {
+                    log(VISE_LOG_WARN, std::string(vise::core::objective_show_native_name) +
+                                           " not offered: " + refused);
+                }
             }
 
             log(VISE_LOG_INFO,
