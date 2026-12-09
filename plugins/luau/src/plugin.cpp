@@ -6,6 +6,7 @@
 #include "input_keys.hpp"
 #include "input_pad.hpp"
 #include "luau_config.hpp"
+#include "opus_audio.hpp"
 #include "storage.hpp"
 
 #include <lua.h>
@@ -87,6 +88,7 @@ std::filesystem::path utf8_path(std::string_view utf8)
 // with a pragma, and vise-luau.asi keeps a KERNEL32-only import table.
 constexpr DWORD kSndAsync = 0x0001u;
 constexpr DWORD kSndNoDefault = 0x0002u;
+constexpr DWORD kSndMemory = 0x0004u;
 constexpr DWORD kSndFilename = 0x00020000u;
 using PlaySoundWFn = BOOL(WINAPI*)(LPCWSTR, HMODULE, DWORD);
 
@@ -105,6 +107,45 @@ PlaySoundWFn play_sound_w() noexcept
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     ::InitOnceExecuteOnce(&once, load_play_sound_once, nullptr, nullptr);
     return play_sound_fn;
+}
+
+// PlaySound reads an SND_MEMORY sound while it plays, so a decoded sound has
+// to outlive the call that starts it. The sound before it is kept until the
+// next one starts: the player thread may still be letting go of it. Neither
+// is freed at unload, for the reason winmm.dll stays loaded.
+struct DecodedSounds {
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::vector<std::uint8_t> playing;
+    std::vector<std::uint8_t> previous;
+};
+
+// Decodes an Ogg Opus file with the system's decoder and plays the result.
+bool play_opus_file(PlaySoundWFn play, const std::filesystem::path& file) noexcept
+{
+    try {
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(file, ec);
+        if (ec || size == 0u || size > vise::luau::max_opus_file_bytes)
+            return false;
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+        std::ifstream in(file, std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+            return false;
+        std::optional<std::vector<std::uint8_t>> wav = vise::luau::decode_ogg_opus_to_wav(bytes);
+        if (!wav)
+            return false;
+
+        static DecodedSounds& sounds = *new DecodedSounds;
+        ::AcquireSRWLockExclusive(&sounds.lock);
+        sounds.previous = std::move(sounds.playing);
+        sounds.playing = std::move(*wav);
+        const BOOL played = play(reinterpret_cast<LPCWSTR>(sounds.playing.data()), nullptr,
+                                 kSndMemory | kSndAsync | kSndNoDefault);
+        ::ReleaseSRWLockExclusive(&sounds.lock);
+        return played != FALSE;
+    } catch (...) {
+        return false;
+    }
 }
 #endif
 
@@ -3771,15 +3812,20 @@ int Script::audio_play(lua_State* vm)
     std::string ext(reinterpret_cast<const char*>(ext_u8.data()), ext_u8.size());
     for (char& c : ext)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (ext != ".wav" || !std::filesystem::is_regular_file(target, ec) || ec) {
+    const bool is_opus = ext == ".opus";
+    if ((ext != ".wav" && !is_opus) || !std::filesystem::is_regular_file(target, ec) || ec) {
         lua_pushboolean(vm, 0);
         return 1;
     }
 
 #if defined(_WIN32)
     const PlaySoundWFn play = play_sound_w();
-    const BOOL played = play != nullptr &&
-                        play(target.c_str(), nullptr, kSndFilename | kSndAsync | kSndNoDefault);
+    BOOL played = FALSE;
+    if (play != nullptr) {
+        // A .wav goes to WinMM as a file. An .opus file is decoded first and played from memory.
+        played = is_opus ? (play_opus_file(play, target) ? TRUE : FALSE)
+                         : play(target.c_str(), nullptr, kSndFilename | kSndAsync | kSndNoDefault);
+    }
     lua_pushboolean(vm, played ? 1 : 0);
 #else
     lua_pushboolean(vm, 0);
