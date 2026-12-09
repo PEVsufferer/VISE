@@ -125,6 +125,8 @@ struct LiveScriptBridge {
     uint64_t window_passed = 0u; // script contexts passed over while a tick was due
     std::chrono::steady_clock::time_point window_start{};
     uint32_t reports = 0u;
+    uint32_t low_rate_warnings = 0u;
+    uint32_t configured_tick_hz = 60u;
     bool waiting = false;
     bool warned_waiting = false;
     std::chrono::steady_clock::time_point waiting_since{};
@@ -1249,13 +1251,27 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     }
     if (now - g_script_bridge.window_start < std::chrono::seconds(10))
         return;
-    if (g_script_bridge.reports < 6u) {
-        ++g_script_bridge.reports;
+    const uint32_t target_hz = g_script_bridge.configured_tick_hz;
+    const bool low_rate =
+        target_hz >= 10u &&
+        (g_script_bridge.window_ticks * 2u < static_cast<uint64_t>(target_hz) * 10u);
+    if (g_script_bridge.reports < 6u || (low_rate && g_script_bridge.low_rate_warnings < 3u)) {
+        if (g_script_bridge.reports < 6u)
+            ++g_script_bridge.reports;
+        if (low_rate)
+            ++g_script_bridge.low_rate_warnings;
         try {
-            log_runtime_message(VISE_LOG_INFO,
-                                "script ticks: " + std::to_string(g_script_bridge.window_ticks) +
-                                    " in the last 10 s; " + std::to_string(g_script_bridge.window_passed) +
-                                    " game script contexts passed over (no resource container)");
+            char rate_buf[48]{};
+            const double actual_hz = static_cast<double>(g_script_bridge.window_ticks) / 10.0;
+            std::snprintf(rate_buf, sizeof(rate_buf), "%.1f Hz / target %u Hz", actual_hz,
+                          target_hz);
+            log_runtime_message(
+                low_rate ? VISE_LOG_WARN : VISE_LOG_INFO,
+                std::string(low_rate ? "script ticks below configured tick_hz: "
+                                     : "script ticks: ") +
+                    std::to_string(g_script_bridge.window_ticks) + " in the last 10 s (" +
+                    rate_buf + "); " + std::to_string(g_script_bridge.window_passed) +
+                    " game script contexts passed over (no resource container)");
         } catch (...) {
         }
     }
@@ -2429,6 +2445,20 @@ private:
             std::unordered_map<uint64_t, std::string_view> known_native_names;
             std::size_t named_natives = 0u;
             std::size_t unverified_natives = 0u;
+            std::vector<std::string> skipped_samples;
+            constexpr std::size_t kMaxSkippedInfoSamples = 16u;
+            auto note_skipped_native = [&](const vise::core::NativeMapEntry& entry,
+                                           const char* reason) {
+                ++unverified_natives;
+                const std::string label =
+                    (entry.name.empty() ? format_hex_u64(entry.hash)
+                                        : (entry.name + " (" + format_hex_u64(entry.hash) + ")")) +
+                    " [" + reason + "]";
+                log(VISE_LOG_DEBUG, "native handler skipped: " + label);
+                if (skipped_samples.size() < kMaxSkippedInfoSamples) {
+                    skipped_samples.push_back(label);
+                }
+            };
             for (const auto& map : native_maps) {
                 if (!map.build.empty() && map.build != matched_profile->build)
                     continue;
@@ -2440,7 +2470,7 @@ private:
                     if (!entry.rva.has_value())
                         continue;
                     if (*entry.rva >= match->identity.image_size) {
-                        ++unverified_natives;
+                        note_skipped_native(entry, "rva out of image");
                         continue;
                     }
                     void* handler_addr =
@@ -2449,7 +2479,7 @@ private:
                                                     matched_base,
                                                     match->identity.image_size,
                                                     entry.hash)) {
-                        ++unverified_natives;
+                        note_skipped_native(entry, "stub hash mismatch");
                         continue;
                     }
                     if (native_registry.register_native(
@@ -2465,6 +2495,20 @@ private:
                     "live native handler verification: verified=" +
                         std::to_string(named_natives) +
                         ", skipped=" + std::to_string(unverified_natives));
+                if (!skipped_samples.empty()) {
+                    std::string detail_line = "skipped native handlers (";
+                    detail_line += std::to_string(skipped_samples.size());
+                    if (unverified_natives > skipped_samples.size()) {
+                        detail_line += " of " + std::to_string(unverified_natives);
+                    }
+                    detail_line += "): ";
+                    for (std::size_t i = 0u; i < skipped_samples.size(); ++i) {
+                        if (i > 0u)
+                            detail_line += ", ";
+                        detail_line += skipped_samples[i];
+                    }
+                    log(VISE_LOG_INFO, detail_line);
+                }
             }
 
             const auto pdata_discovered =
@@ -3179,6 +3223,8 @@ private:
                 g_script_bridge.window_passed = 0u;
                 g_script_bridge.window_start = {};
                 g_script_bridge.reports = 0u;
+                g_script_bridge.low_rate_warnings = 0u;
+                g_script_bridge.configured_tick_hz = config.tick_hz;
                 g_script_bridge.waiting = false;
                 g_script_bridge.warned_waiting = false;
                 if (script_context_cfg.has_value()) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "explosion_catalog.hpp"
+#include "fast_run_hooks.hpp"
 #include "input_nav.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
@@ -1432,6 +1433,7 @@ private:
     bool prev_hk_firstperson_down_ = false;
     uint32_t last_proofs_mask_ = 0u;
     float last_fast_run_mult_ = 1.0f;
+    fast_run::FastRunEngine fast_run_engine_{};
     float last_veh_density_cap_ = 1.0f;
     std::optional<int32_t> orig_ms_per_game_minute_;
     std::optional<OriginalWeatherState> orig_weather_;

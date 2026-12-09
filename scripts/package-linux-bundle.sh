@@ -373,8 +373,7 @@ if [ "$INCLUDE_LUAU" -eq 1 ]; then
     BUNDLED_PLUGINS+=("plugins/libvise-luau.so")
 fi
 if [ -n "$HELLO_SO" ]; then
-    copy_elf "$HELLO_SO" "plugins/hello.so"
-    BUNDLED_PLUGINS+=("plugins/hello.so")
+    copy_elf "$HELLO_SO" "plugins/.disabled/hello.so"
 fi
 
 copy_data "$PROFILE_JSON" "profiles/1.0.2.1.json"
