@@ -2983,7 +2983,6 @@ constexpr std::size_t source_child_array_offset = 0x50u;
 constexpr std::size_t source_child_array_count_offset = 0x58u;
 constexpr std::size_t source_flags_offset = 0x1Au;
 constexpr uint8_t source_array_flags = 0x20u;
-constexpr uint32_t pause_source_children_max = 10u;
 constexpr uint32_t source_rows_before_settings = 5u;
 constexpr std::size_t widget_child_count_offset = row_children_count_offset;
 constexpr std::size_t widget_child_array_offset = row_children_array_offset;
