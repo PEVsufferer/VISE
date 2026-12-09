@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <new>
 #include <string>
 
 namespace {
@@ -1057,6 +1058,13 @@ vise_status_t VISE_CALL unregister_item(uint64_t) { return VISE_OK; }
 vise_status_t VISE_CALL set_toggle_state(uint64_t, int32_t) { return VISE_OK; }
 int32_t VISE_CALL is_menu_open() { return g_open ? 1 : 0; }
 
+// Stand-ins for a table whose functions throw (for example std::bad_alloc
+// while vise-menu allocates).
+vise_status_t VISE_CALL register_submenu_throws(const char*, const char*, const char*, uint64_t*) {
+    throw std::bad_alloc();
+}
+int32_t VISE_CALL is_menu_open_throws() { throw std::bad_alloc(); }
+
 vise_mnk::vise_menu_ext_v1 table() {
     vise_mnk::vise_menu_ext_v1 t{};
     t.size = static_cast<uint32_t>(sizeof(t));
@@ -1147,6 +1155,21 @@ void test_menu_ext_attach_keeps_the_query_when_registration_fails() {
     EXPECT(none == nullptr);
 }
 
+void test_menu_ext_calls_survive_a_throwing_table() {
+    // A throw from vise-menu's side must not cross these noexcept helpers
+    // (that would end the process); the attempt just fails.
+    auto table = menu_ext_stubs::table();
+    table.register_submenu = &menu_ext_stubs::register_submenu_throws;
+    table.is_menu_open = &menu_ext_stubs::is_menu_open_throws;
+
+    const vise_mnk::vise_menu_ext_v1* query = nullptr;
+    vise_mnk::vise_menu_ext_handle_t submenu = 0u;
+    EXPECT(!vise_mnk::attach_menu_ext(&table, query, "page", "Title", "Desc", submenu));
+    EXPECT(query == &table);
+    EXPECT(submenu == 0u);
+    EXPECT(!vise_mnk::menu_ext_reports_open(&table));
+}
+
 int main() {
     test_x_key_fixes_qte_and_never_fires_trigger();
     test_lmb_and_rmb_triggers();
@@ -1169,6 +1192,7 @@ int main() {
     test_idle_virtual_pad_stays_plugged_in_at_rest();
     test_menu_ext_reports_vise_menu_open_state();
     test_menu_ext_attach_keeps_the_query_when_registration_fails();
+    test_menu_ext_calls_survive_a_throwing_table();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_mnk_tests FAILED (%d failure(s))\n", g_failures);

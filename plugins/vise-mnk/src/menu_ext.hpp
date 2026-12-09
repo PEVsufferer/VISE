@@ -82,7 +82,13 @@ using vise_menu_get_ext_v1_fn = const vise_menu_ext_v1* (VISE_CALL*)(void);
         ext->is_menu_open == nullptr) {
         return false;
     }
-    return ext->is_menu_open() != 0;
+    // The table's functions belong to another plugin; nothing they throw may
+    // leave this noexcept function (that would end the process).
+    try {
+        return ext->is_menu_open() != 0;
+    } catch (...) {
+        return false;
+    }
 }
 
 // One attempt to join vise-menu. Keeps any compatible table in `query` first,
@@ -99,7 +105,13 @@ using vise_menu_get_ext_v1_fn = const vise_menu_ext_v1* (VISE_CALL*)(void);
         return false;
     }
     query = ext;
-    return ext->register_submenu(page_id, title, description, &submenu) == VISE_OK;
+    // As above: a throw from vise-menu (std::bad_alloc, say) counts as a failed
+    // attempt and is retried, instead of ending the process here.
+    try {
+        return ext->register_submenu(page_id, title, description, &submenu) == VISE_OK;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace vise_mnk
