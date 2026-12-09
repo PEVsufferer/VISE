@@ -814,6 +814,21 @@ class ViseManageTests(unittest.TestCase):
         self.assertEqual(data_lim["returned"], 3)
         self.assertGreater(data_lim["total_matches"], 3)
 
+    def test_validate_forwards_max_source_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "big.luau"
+            big.write_bytes(b"-- " + b"a" * (300 * 1024 - 3))
+
+            res_default = run_cli("validate", str(big), "--strict", "--json")
+            self.assertEqual(res_default.returncode, 1, res_default.stdout + res_default.stderr)
+            self.assertIn("262144-byte", res_default.stdout)
+
+            res_raised = run_cli(
+                "validate", str(big), "--strict", "--json", "--max-source-bytes", "524288"
+            )
+            self.assertEqual(res_raised.returncode, 0, res_raised.stdout + res_raised.stderr)
+            self.assertTrue(json.loads(res_raised.stdout)["passed"])
+
     def test_validate_valid_and_invalid_luau_scripts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

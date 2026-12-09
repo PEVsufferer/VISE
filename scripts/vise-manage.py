@@ -4813,6 +4813,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
         cmd.append("--strict")
     if args.check:
         cmd.append("--check")
+    if args.max_source_bytes is not None:
+        cmd.extend(["--max-source-bytes", str(args.max_source_bytes)])
     if args.json:
         cmd.append("--json")
 
@@ -5836,6 +5838,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo",
         default=None,
         help="Optional path to VISE repository root for native & ABI profiles.",
+    )
+    p_validate.add_argument(
+        "--max-source-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Source size limit to check against: the max_source_bytes value from vise.ini (default: 262144).",
     )
     p_validate.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_validate.set_defaults(func=cmd_validate)
