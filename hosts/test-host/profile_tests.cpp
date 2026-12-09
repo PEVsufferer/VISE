@@ -137,6 +137,10 @@ bool test_load_sample_profile()
     CHECK(p.outfit_collections->request == 0u);
     CHECK(p.outfit_collections->locate.size() == 1u);
     CHECK(p.outfit_collections->locate.front().name == "request");
+    CHECK(p.vehicle_create.has_value());
+    CHECK(p.vehicle_create->submit == 0u);
+    CHECK(p.vehicle_create->locate.size() == 1u);
+    CHECK(p.vehicle_create->locate.front().name == "submit");
     CHECK(p.native_watch.empty());
 
     const auto missing = load_profile_file(path.parent_path() / "does-not-exist-profile.json");

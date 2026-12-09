@@ -821,6 +821,79 @@ end)
 - After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
 - Offered when the game's profile has `hooks.outfit_collections` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 
+## Putting a Vehicle in the World
+
+`VISE::_CREATE_VEHICLE` puts a vehicle of any model in the world. The game's own create native, `VEHICLE::_CREATE_VEHICLE_FROM_SETUP_ASYNC`, hands back a script task that a mod has no way to make or wait on, so VISE hands the same request to the game's vehicle create queue directly. The model has to be loaded first, and the vehicle appears a tick or two later.
+
+This example puts a sedan six metres in front of the player on `F6`, facing their way:
+
+```luau
+local MODEL = "0xBF0A70C52349C98F" -- vise-validate: model-hash (a four-door sedan)
+local GIVE_UP_S = 5 -- seconds the model may take to load
+local KEEP_S = 3 -- seconds the model stays loaded after the game took the request
+
+local order: { phase: string, waited: number }? = nil
+
+local function release()
+    vise.native.call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", MODEL)
+end
+
+vise.on_tick(function(dt: number)
+    if not vise.native.available() then
+        return
+    end
+    if vise.input.just_pressed("F6") and order == nil then
+        vise.native.call("STREAMING::REQUEST_MODEL", "u64->", MODEL)
+        order = { phase = "load", waited = 0 }
+    end
+    local o = order
+    if o == nil then
+        return
+    end
+    o.waited += dt
+    if o.phase == "made" then
+        -- keep the model until the vehicle is surely there, then let it go
+        if o.waited > KEEP_S then
+            release()
+            order = nil
+        end
+        return
+    end
+    if not vise.native.call("STREAMING::HAS_MODEL_LOADED", "u64->b", MODEL) then
+        if o.waited > GIVE_UP_S then
+            vise.log("the model did not load in time")
+            release()
+            order = nil
+        end
+        return
+    end
+    local me = vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
+    local x, y, z = vise.native.call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", me, true)
+    local fx, fy = vise.native.call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", me)
+    -- the heading is in radians: this one faces the player's way
+    local ok, taken = pcall(vise.native.call, "VISE::_CREATE_VEHICLE", "u64,v3,f32->i32",
+        MODEL, x + fx * 6, y + fy * 6, z + 0.5, math.atan2(-fx, fy))
+    if ok and taken == 0 then
+        return -- the queue is busy: ask again on the next tick
+    end
+    if ok and taken == 1 then
+        order = { phase = "made", waited = 0 }
+        return
+    end
+    vise.log("no vehicle: " .. (if ok then "the game refused the request" else tostring(taken)))
+    release()
+    order = nil
+end)
+```
+
+- It returns `1` when the game took the request, `0` when its queue was busy (ask again on a later tick) and `-1` when it refused it, for example for a model that isn't a vehicle.
+- It gives no handle. In game 1.0.2.1 the vehicle was there within a second, at the position asked for. To find it, look near that position for a vehicle of the model that wasn't there before: `ENTITY::_GET_ENTITIES_NEAR_POINT` (`"v3,f32,i32,i32->i32"`, type `2` for vehicles) into an item set, then `MISC::_GET_VEHICLE_FROM_INDEXED_ITEM` and `ENTITY::GET_ENTITY_MODEL` for each.
+- The heading is in radians, like the game's own entity headings.
+- Pick a spot clear of walls, steps and other vehicles: the vehicle goes where it is asked, whatever is there. Half a metre above the ground worked in every test.
+- The model must be loaded (`STREAMING::REQUEST_MODEL`, then `STREAMING::HAS_MODEL_LOADED`) before the call. Release it with `STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED` once the vehicle is there.
+- After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
+- Offered when the game's profile has `hooks.vehicle_create` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
+
 ## 8. Packaging a Luau Mod ZIP for Ignition / VISE
 
 Package your mod so users or launchers (Ignition, CNF-Larp, `vise-manage.py`) can extract it directly into `<runner-bin-dir>/` without overwriting VISE core files or user configs.

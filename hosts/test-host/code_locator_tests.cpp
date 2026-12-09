@@ -10,6 +10,7 @@
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
 #include <vise/outfit_collections.hpp>
+#include <vise/vehicle_create.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -378,21 +379,24 @@ bool test_profile_locators_find_their_layout()
     CHECK(loaded.profile.text_labels.has_value());
     CHECK(loaded.profile.text_messages.has_value());
     CHECK(loaded.profile.outfit_collections.has_value());
+    CHECK(loaded.profile.vehicle_create.has_value());
     const std::span<const LocatorStep> context_locator = loaded.profile.script_context->locate;
     const std::span<const LocatorStep> hint_locator = loaded.profile.hud_hint->locate;
     const std::span<const LocatorStep> text_locator = loaded.profile.interaction_text->locate;
     const std::span<const LocatorStep> labels_locator = loaded.profile.text_labels->locate;
     const std::span<const LocatorStep> messages_locator = loaded.profile.text_messages->locate;
     const std::span<const LocatorStep> outfits_locator = loaded.profile.outfit_collections->locate;
+    const std::span<const LocatorStep> vehicles_locator = loaded.profile.vehicle_create->locate;
     CHECK(check_locator(context_locator).empty());
     CHECK(check_locator(hint_locator).empty());
     CHECK(check_locator(text_locator).empty());
     CHECK(check_locator(labels_locator).empty());
     CHECK(check_locator(messages_locator).empty());
     CHECK(check_locator(outfits_locator).empty());
+    CHECK(check_locator(vehicles_locator).empty());
 
     for (const auto locator : {context_locator, hint_locator, text_locator, labels_locator,
-                               messages_locator, outfits_locator}) {
+                               messages_locator, outfits_locator, vehicles_locator}) {
         Image image(0x80000u, 0x1000u, 0x60000u);
         const auto placed = lay_out(locator, image, 0x2000u, 0x70000u);
         const auto result = locate_code(locator, image.view());
@@ -510,6 +514,16 @@ bool test_profile_locators_find_their_layout()
     CHECK(outfits_hook.request == outfits_placed.find("request")->second);
     CHECK(!outfit_collections_from_located(partial, outfits_hook));
     CHECK(!outfit_collections_from_located(failed, outfits_hook));
+
+    // The vehicle create result fills VehicleCreateHook.
+    Image vehicles_image(0x80000u, 0x1000u, 0x60000u);
+    const auto vehicles_placed = lay_out(vehicles_locator, vehicles_image, 0x2000u, 0x70000u);
+    const auto vehicles_located = locate_code(vehicles_locator, vehicles_image.view());
+    VehicleCreateHook vehicles_hook{};
+    CHECK(vehicle_create_from_located(vehicles_located, vehicles_hook));
+    CHECK(vehicles_hook.submit == vehicles_placed.find("submit")->second);
+    CHECK(!vehicle_create_from_located(partial, vehicles_hook));
+    CHECK(!vehicle_create_from_located(failed, vehicles_hook));
 
     CHECK(context_locator.size() == 1u);
     CHECK(context_locator[0].name == script_context_locate_step);

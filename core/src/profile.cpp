@@ -944,7 +944,8 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
         for (const auto& entry : hooks_val->object_val) {
             if (entry.first == "hud_hint" || entry.first == "interaction_text" ||
                 entry.first == "text_labels" || entry.first == "text_messages" ||
-                entry.first == "outfit_collections" || entry.first == "native_watch")
+                entry.first == "outfit_collections" || entry.first == "vehicle_create" ||
+                entry.first == "native_watch")
                 continue;
             if (entry.first != "script_tick" && entry.first != "script_context") {
                 return make_error(ProfileError::unknown_field,
@@ -1334,6 +1335,37 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                                   "'hooks.outfit_collections.locate' needs a step named 'request'");
             }
             profile.outfit_collections = std::move(outfits);
+        }
+
+        if (const auto* vc_val = find_member(*hooks_val, "vehicle_create")) {
+            if (vc_val->kind != JsonValue::Kind::object) {
+                return make_error(ProfileError::invalid_field,
+                                  "field 'hooks.vehicle_create' must be an object");
+            }
+            for (const auto& entry : vc_val->object_val) {
+                if (entry.first != "locate") {
+                    return make_error(ProfileError::unknown_field,
+                                      "unknown field 'hooks.vehicle_create." + entry.first + "'");
+                }
+            }
+            const auto* locate_val = find_member(*vc_val, "locate");
+            if (!locate_val) {
+                return make_error(ProfileError::missing_field,
+                                  "'hooks.vehicle_create' needs locate");
+            }
+            VehicleCreateHook vehicles{};
+            ProfileError kind = ProfileError::none;
+            if (const std::string problem = parse_locator(*locate_val,
+                                                          "hooks.vehicle_create.locate",
+                                                          vehicles.locate, kind);
+                !problem.empty()) {
+                return make_error(kind, problem);
+            }
+            if (!locator_has_step(vehicles.locate, "submit")) {
+                return make_error(ProfileError::missing_field,
+                                  "'hooks.vehicle_create.locate' needs a step named 'submit'");
+            }
+            profile.vehicle_create = std::move(vehicles);
         }
 
         if (const auto* nw_val = find_member(*hooks_val, "native_watch")) {

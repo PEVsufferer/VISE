@@ -79,6 +79,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,str->b", label, "Order")
             pcall(vise.native.call, "VISE::_ADD_TEXT_MESSAGE", "u32->b", message)
             pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->bool", collection)
+            pcall(vise.native.call, "VISE::_CREATE_VEHICLE", "u64,vec3,f32->i32", model, x, y, z, heading)
         end)
         """
         diags, _, names_checked = self._validate(src)
@@ -94,6 +95,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,buf->", label, words)
             pcall(vise.native.call, "VISE::_CLEAR_TEXT_LABEL", "str->b", "Order")
             pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "u64->b", collection)
+            pcall(vise.native.call, "VISE::_CREATE_VEHICLE", "u64,f32,f32,f32,f32->b", model, x, y, z, heading)
         end)
         """
         diags, _, _ = self._validate(src)
@@ -106,6 +108,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 ("vise-native-signature", "VISE::_SET_TEXT_LABEL"),
                 ("vise-native-signature", "VISE::_CLEAR_TEXT_LABEL"),
                 ("vise-native-signature", "VISE::_LOAD_OUTFIT_COLLECTION"),
+                ("vise-native-signature", "VISE::_CREATE_VEHICLE"),
             ],
         )
         self.assertTrue(all(d.severity == "error" for d in diags))
