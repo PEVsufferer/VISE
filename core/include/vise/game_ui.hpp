@@ -143,8 +143,11 @@ typedef struct vise_gameui_api_v1 {
         const char* body);
     vise_status_t (VISE_CALL* page_poll)(void* ctx, uint64_t handle, int32_t* out_slot);
 
-    /* Phone surfaces: app on the home grid, reminder, message, feed post,
-     * wallpaper and a picture by asset key. Not implemented in this phase. */
+    /* Phone surfaces: wallpaper and one home-grid app are implemented; the
+     * other phone surfaces are not. app_add returns a synthetic id tracked by
+     * this table and lands at the phone's next grid fill (the call allocates
+     * only inside the script's own fill window). wallpaper_set keeps the key
+     * and re-applies it at each phone open. */
     vise_status_t (VISE_CALL* phone_app_add)(
         void* ctx,
         const char* name,

@@ -1,39 +1,69 @@
 --!strict
--- Native Game UI phone example (vise.gameui.phone.*).
+-- Native Game UI phone example (vise.gameui.phone.*): wallpaper and one app
+-- on the home grid.
 --
--- The phone surfaces are exposed but answer NOT_SUPPORTED in this phase: the
--- home grid, reminders, WhatUp, feed and wallpaper are script-heap objects
--- owned by the phone's script. The calls and their argument checks are in
--- place so the API is ready when that object layer lands. The offline path and
--- a host without the bridge both return clear reasons.
+-- Both calls are safe to make before the phone is open:
+--  * wallpaper_set keeps the picture key and rewrites home+0x50 at each open.
+--  * app_add tracks the app and draws it inside the phone's next grid fill.
+-- A closed phone answers UNAVAILABLE, so this example retries; the core keeps
+-- the request either way. The offline/no-bridge path logs the reason once.
 
-local started = false
+local WALLPAPER = "0xC58E8A5D46542B25" -- phone_home_background_01 -- vise-validate: ignore
+local APP_NAME = "vise_demo"
+local APP_LABEL = "VISE"
+local RETRY_SECONDS = 20.0
 
-vise.on_tick(function(_dt)
-    if started then
-        return
+local said_offline = false
+local app_id: number? = nil
+local next_try = 0.0
+
+local function say(text: string)
+    vise.log("phone example: " .. text)
+end
+
+local function retry(name: string, fn: () -> any)
+    local ok, err = fn()
+    if ok then
+        say(name .. " ok")
+        return true
     end
-    started = true
+    say(name .. " not yet: " .. tostring(err))
+    return false
+end
 
+vise.on_tick(function(dt: number)
     if type(vise.gameui) ~= "table" then
-        vise.log("vise.gameui is not available in this host")
+        if not said_offline then
+            said_offline = true
+            say("vise.gameui is not available in this host")
+        end
         return
     end
     if not vise.gameui.available() then
-        vise.log("game ui: " .. tostring(vise.gameui.status()))
+        if not said_offline then
+            said_offline = true
+            say(tostring(vise.gameui.status()))
+        end
         return
     end
 
-    local app, app_err = vise.gameui.phone.app_add("vise_demo", "VISE", nil)
-    vise.log("phone app: " .. tostring(app) .. " / " .. tostring(app_err))
-    local reminder, reminder_err = vise.gameui.phone.reminder_add("VISE", "Reminder body")
-    vise.log("phone reminder: " .. tostring(reminder) .. " / " .. tostring(reminder_err))
-    local message, message_err = vise.gameui.phone.message_send("vise_thread", "Hello")
-    vise.log("phone message: " .. tostring(message) .. " / " .. tostring(message_err))
-    local post, post_err = vise.gameui.phone.feed_post("VISE post", "Feed body")
-    vise.log("phone feed: " .. tostring(post) .. " / " .. tostring(post_err))
-    local wall, wall_err = vise.gameui.phone.wallpaper_set("0x1")
-    vise.log("phone wallpaper: " .. tostring(wall) .. " / " .. tostring(wall_err))
-    local pic, pic_err = vise.gameui.phone.picture_set("0x1")
-    vise.log("phone picture: " .. tostring(pic) .. " / " .. tostring(pic_err))
+    next_try -= dt
+    if next_try > 0.0 and app_id ~= nil then
+        return
+    end
+    next_try = RETRY_SECONDS
+
+    retry("wallpaper", function()
+        return vise.gameui.phone.wallpaper_set(WALLPAPER)
+    end)
+
+    if app_id == nil then
+        local id, err = vise.gameui.phone.app_add(APP_NAME, APP_LABEL, nil)
+        if type(id) == "number" then
+            app_id = id
+            say("app tracked as " .. tostring(id) .. "; it draws at the next phone open")
+        else
+            say("app queued for the next open: " .. tostring(err))
+        end
+    end
 end)

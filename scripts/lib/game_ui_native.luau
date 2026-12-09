@@ -70,7 +70,7 @@ end
 -- A picture option is an asset path or an already loaded key. Paths go through
 -- `picture_load` when the native pictures phase is installed; otherwise the
 -- caller gets a reason instead of a path being read as a number.
-local function picture_key(g: NativeTable, value: any): (any, string?)
+local function picture_key(g: NativeTable, value: any, name: string?): (any, string?)
     if value == nil then
         return nil, nil
     end
@@ -88,7 +88,7 @@ local function picture_key(g: NativeTable, value: any): (any, string?)
     if type(load) ~= "function" then
         return nil, "native pictures are not installed; pass a picture key instead of a path"
     end
-    local key, err = call(load, text)
+    local key, err = call(load, text, name)
     if key == false or key == nil then
         return nil, err or "the native bridge could not load the picture"
     end
@@ -334,13 +334,20 @@ local function build(g: NativeTable): any
             end
         end
         for id, entry in pairs(state.pages) do
-            local slot = call(g.page_poll, entry.handle)
+            local slot, why = call(g.page_poll, entry.handle)
             if type(slot) == "number" and slot >= 1 then
                 state.pages[id] = nil
                 call(g.page_close, entry.handle)
                 if type(entry.on_button) == "function" then
                     pcall(entry.on_button, slot)
                 end
+            elseif slot == false and type(why) == "string" and
+                string.find(why, "not_found", 1, true) then
+                -- Only a genuinely missing handle closes; other poll errors
+                -- keep the entry so a later poll can recover and the callback
+                -- stays attached.
+                state.pages[id] = nil
+                call(g.page_close, entry.handle)
             end
         end
     end
@@ -430,7 +437,14 @@ local function build(g: NativeTable): any
         end
         local key, why = picture_key(g, opts.icon)
         if why ~= nil then
-            return false, why
+            if string.find(why, "not installed", 1, true) then
+                -- No picture path in this build: add the app with the stock icon.
+                key = nil
+            else
+                -- A requested icon that failed to load is an error, not a cue
+                -- to silently use the template icon.
+                return nil, why
+            end
         end
         local id, err = call(g.phone.app_add, tostring(name), opts.label, key)
         if id == false or id == nil then
@@ -501,7 +515,8 @@ local function build(g: NativeTable): any
 
     function provider.phone_wallpaper(opts: any): (boolean, string?)
         local value = if type(opts) == "table" then opts.path else opts
-        local key, why = picture_key(g, value)
+        local name = if type(opts) == "table" then opts.name else nil
+        local key, why = picture_key(g, value, name)
         if why ~= nil then
             return false, why
         end
@@ -559,7 +574,8 @@ local function build(g: NativeTable): any
             return false, "native pause rows cannot be disabled"
         end
         if opts.on_select ~= nil then
-            return false, "native pause rows do not report presses"
+            -- The native row opens an alert page; it has no selection callback.
+            return false, "native pause rows do not report selection"
         end
         local id, err = call(g.pause.row_add, opts.text)
         if id == false or id == nil then

@@ -123,13 +123,15 @@ local MAX_MENU_ROWS = 12
 local MAX_POIS = 128
 local DEFAULT_HINT_SECONDS = 6
 local DEFAULT_ASK_SECONDS = 8
-local DEFAULT_BLIP_STYLE = 0x9A7FB0BF
+local DEFAULT_BLIP_STYLE = 0x85C4987B -- BLIP_STYLE_WAYPOINT
 local POI_STORAGE_KEY = "gameui_map_pois"
 
--- Binary-verified 1.0.2.1 blip hashes (docs/re-shards/hud-ui-camera-1.0.2.1.md).
--- Styles passed to BlipMgr::CreateBlip; colours to HudColorMgr::GetColorByHash.
-local BLIP_STYLE_NORTH = 0xA41C8E01 -- joaat32("BLIP_STYLE_NORTH")
-local BLIP_STYLE_DEBUG_PINK = 0x9A7FB0BF -- joaat32("BLIP_STYLE_DEBUG_PINK")
+-- The only style this build draws as a world marker is the player waypoint
+-- style (read from [g_minimapMgr+0x118] at runtime; joaat32 of
+-- "BLIP_STYLE_WAYPOINT"). BLIP_STYLE_NORTH is the radar compass and
+-- BLIP_STYLE_DEBUG_PINK is debug-only: both create a handle but draw nothing.
+-- Colours go to HudColorMgr::GetColorByHash.
+local BLIP_STYLE_WAYPOINT = 0x85C4987B -- joaat32("BLIP_STYLE_WAYPOINT")
 local COLOR_WHITE = 0x41DD2EAF -- joaat32("COLOR_WHITE")
 local COLOR_YELLOW = 0x96085F9C -- joaat32("COLOR_YELLOW")
 local COLOR_RED = 0x333FC632 -- joaat32("COLOR_RED")
@@ -834,7 +836,7 @@ end
 -- ---------------------------------------------------------------------------
 
 -- Adds a minimap blip at `coords = { x, y, z }` or on an `entity` handle.
--- `style` is a joaat blip style (default 0x9A7FB0BF); `color` and `sprite` are
+-- `style` is a joaat blip style (default BLIP_STYLE_WAYPOINT); `color` and `sprite` are
 -- joaat hashes; `scale` is a positive number.
 function GameUI.blip(opts: BlipOptions): (number?, string?)
     if type(opts) ~= "table" then
@@ -887,11 +889,12 @@ function GameUI.blip(opts: BlipOptions): (number?, string?)
         return nil, "the game made no blip"
     end
 
-    if opts.color ~= nil then
-        pcall(vise.native.call, "MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", id, true, opts.color)
-    end
     if opts.sprite ~= nil then
         pcall(vise.native.call, "MAP::SET_BLIP_SPRITE", "i32,u32,b->", id, opts.sprite, true)
+    end
+    -- After the sprite: setting a sprite resets the colour override.
+    if opts.color ~= nil then
+        pcall(vise.native.call, "MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", id, true, opts.color)
     end
     if opts.scale ~= nil then
         pcall(vise.native.call, "HUD::SET_BLIP_SCALE", "i32,f32->b", id, opts.scale)
@@ -960,11 +963,11 @@ local map = {}
 GameUI.map = map
 
 local categories: { [string]: MapCategory } = {
-    shops = { style = BLIP_STYLE_NORTH, color = COLOR_YELLOW },
-    services = { style = BLIP_STYLE_NORTH, color = COLOR_WHITE },
-    activities = { style = BLIP_STYLE_DEBUG_PINK, color = COLOR_RED },
-    collectibles = { style = BLIP_STYLE_DEBUG_PINK, color = COLOR_YELLOW },
-    custom = { style = BLIP_STYLE_NORTH, color = COLOR_WHITE },
+    shops = { style = BLIP_STYLE_WAYPOINT, color = COLOR_YELLOW },
+    services = { style = BLIP_STYLE_WAYPOINT, color = COLOR_WHITE },
+    activities = { style = BLIP_STYLE_WAYPOINT, color = COLOR_RED },
+    collectibles = { style = BLIP_STYLE_WAYPOINT, color = COLOR_YELLOW },
+    custom = { style = BLIP_STYLE_WAYPOINT, color = COLOR_WHITE },
 }
 
 local pois: { MapEntry } = {}
@@ -1064,7 +1067,7 @@ function map.category(name: string, opts: MapCategoryOptions?): (boolean, string
     end
     local key = string.lower(name)
     local current = categories[key]
-    local style = if current ~= nil then current.style else BLIP_STYLE_NORTH
+    local style = if current ~= nil then current.style else BLIP_STYLE_WAYPOINT
     local color = if current ~= nil then current.color else nil
     local sprite = if current ~= nil then current.sprite else nil
     local scale = if current ~= nil then current.scale else nil

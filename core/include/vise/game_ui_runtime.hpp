@@ -90,6 +90,10 @@ struct GameUiGame {
     void (*pause_attach)(void* node, void* root, uint8_t first) = nullptr;
     void (*pause_send)(void* widget, void* message) = nullptr;
     int (*pause_route)(void* router, void* event) = nullptr;
+    // The title's source-element attribute lookup (the stack-panel type test).
+    void* (*pause_find_attribute)(void* element, const char* name) = nullptr;
+    // The title's own panel test: returns the widget when it can hold children.
+    void* (*pause_is_panel)(void* node) = nullptr;
 
     // Settings rows: the native rows builder (byte-checked before use).
     int (*settings_section_count)(void* rows, uint32_t* count) = nullptr;
@@ -99,6 +103,26 @@ struct GameUiGame {
     void (*settings_value_change)(void* page, void* address) = nullptr;
     void (*settings_row_refresh)(void* row) = nullptr;
     void (*settings_row_labels)(void* row) = nullptr;
+
+    // Radio registry (audRadioAudioEntity, byte-checked before use). The
+    // wheel reads this table; the parsed StationList is not the draw source.
+    void** radio_manager_global = nullptr;
+    void* (*radio_station_alloc)(uint64_t size) = nullptr;
+    void* (*radio_station_ctor)(void* station, const void* descriptor) = nullptr;
+    void (*radio_station_init)(void* station) = nullptr;
+
+    // Phone script objects (byte-checked before use). Every field address is
+    // the object's class pointer plus 8; the hooks supply the home object.
+    void* phone_lock_object = nullptr;
+    void (*phone_lock)(void*) = nullptr;
+    void (*phone_unlock)(void*) = nullptr;
+    void (*phone_notify_field)(void*) = nullptr;
+    void (*phone_notify_cleared)(void*) = nullptr;
+    void (*phone_notify_appended)(void*) = nullptr;
+    void (*phone_notify_removed)(void*, uint32_t) = nullptr;
+    void (*phone_new)(void** out, void* klass) = nullptr;
+    void (*phone_array_store)(void* array, uint32_t index, void* value) = nullptr;
+    void* (*phone_new_array)(uint32_t length, uint32_t room, void* klass) = nullptr;
 };
 
 struct GameUiRuntime;
@@ -182,6 +206,26 @@ struct GameUiRuntime {
     uint32_t next_settings_id = 0x4C415300u; // outside the text hash range
     uint32_t next_pause_id = 0x4C415200u;
 
+    // Phone: the home object found by its _REGISTER_OBJECT name, the picture
+    // key to keep writing into home+0x50, and our tracked grid apps.
+    struct PhoneApp {
+        uint32_t id = 0u;
+        uint32_t name_hash = 0u;
+        uint32_t label_hash = 0u;
+        uint64_t icon_key = 0u;
+        bool active = false;
+        bool added = false;
+    };
+    bool phone_symbols_ok = false;
+    bool phone_ready = false;
+    std::atomic<bool> phone_disabled{false};
+    std::atomic<uint64_t> phone_home{0u};
+    std::atomic<uint64_t> phone_wallpaper{0u};
+    std::atomic<bool> phone_fill_active{false};
+    std::mutex phone_mutex; // guards the fields below
+    std::array<PhoneApp, 8> phone_apps{};
+    uint32_t next_phone_app_id = 0x4C415001u;
+
     struct NoticeEntry {
         uint32_t id = 0u;
         uint32_t type = 0u;
@@ -233,6 +277,8 @@ struct GameUiRuntime {
     std::vector<uint8_t> radio_title_entries; // cached 0x18-byte title entries
     uint32_t radio_title_count = 0u;
     void* radio_object = nullptr;
+    bool radio_registry_ok = false; // audRadioAudioEntity symbols verified
+    uint32_t radio_published = 0u;  // registry slots replaced by our stations
 
     std::array<char, 768> status_text{};
     uint32_t status_hud_verified = 0u;
@@ -241,6 +287,7 @@ struct GameUiRuntime {
     uint32_t status_picture_verified = 0u;
     uint32_t status_page_verified = 0u;
     uint32_t status_radio_verified = 0u;
+    uint32_t status_phone_verified = 0u;
     uint32_t status_pause_verified = 0u;
     uint32_t status_settings_verified = 0u;
     vise_gameui_api_v1 api{};
@@ -299,6 +346,13 @@ void game_ui_pause_hook_install(
     void* send_original,
     void* route_original) noexcept;
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept;
+void game_ui_phone_hook_install(
+    void* register_original,
+    void* unregister_original,
+    void* field_original,
+    void* cleared_original,
+    void* text_original) noexcept;
+void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 void game_ui_page_events_reset() noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
@@ -328,6 +382,11 @@ extern "C" void* VISE_CALL game_ui_text_lookup(
     uint8_t exact,
     void* table_found) noexcept;
 extern "C" void VISE_CALL game_ui_button_event(void* manager, void* payload) noexcept;
+extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void* context) noexcept;
+extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void* context) noexcept;
+extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void* context) noexcept;
+extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void* context) noexcept;
+extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void* context) noexcept;
 
 } // namespace vise::core
 

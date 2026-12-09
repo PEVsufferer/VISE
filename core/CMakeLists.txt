@@ -14,6 +14,7 @@ add_library(vise_offline_core STATIC
     src/native_registry.cpp
     src/offline_core.cpp
     src/pattern_scanner.cpp
+    src/ped_spawn.cpp
     src/process_scanner.cpp
     src/profile.cpp
     src/text_labels.cpp

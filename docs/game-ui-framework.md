@@ -323,7 +323,7 @@ GameUI.sound(path) -> boolean
 cleared or the game exits; `close_all` clears labels this module set.
 
 `blip` takes exactly one of `coords = { x, y, z }` or `entity = <16-byte
-handle>`, plus optional `style` (default `0x9A7FB0BF`), `color`, `sprite` and
+handle>`, plus optional `style` (default `0x85C4987B`), `color`, `sprite` and
 `scale`. `color`/`sprite` are joaat hashes. `remove_blip` passes the id through a
 4-byte buffer because `MAP::REMOVE_BLIP` takes an `i32*` out-ref and zeroes it.
 
@@ -357,19 +357,23 @@ Built-in categories and their verified hashes:
 
 | Category | Style | Colour | Sprite |
 | :--- | :--- | :--- | :--- |
-| `shops` | `BLIP_STYLE_NORTH` `0xA41C8E01` | `COLOR_YELLOW` `0x96085F9C` | none |
-| `services` | `BLIP_STYLE_NORTH` `0xA41C8E01` | `COLOR_WHITE` `0x41DD2EAF` | none |
-| `activities` | `BLIP_STYLE_DEBUG_PINK` `0x9A7FB0BF` | `COLOR_RED` `0x333FC632` | none |
-| `collectibles` | `BLIP_STYLE_DEBUG_PINK` `0x9A7FB0BF` | `COLOR_YELLOW` `0x96085F9C` | none |
-| `custom` | `BLIP_STYLE_NORTH` `0xA41C8E01` | `COLOR_WHITE` `0x41DD2EAF` | none |
+| `shops` | `BLIP_STYLE_WAYPOINT` `0x85C4987B` | `COLOR_YELLOW` `0x96085F9C` | none |
+| `services` | `BLIP_STYLE_WAYPOINT` `0x85C4987B` | `COLOR_WHITE` `0x41DD2EAF` | none |
+| `activities` | `BLIP_STYLE_WAYPOINT` `0x85C4987B` | `COLOR_RED` `0x333FC632` | none |
+| `collectibles` | `BLIP_STYLE_WAYPOINT` `0x85C4987B` | `COLOR_YELLOW` `0x96085F9C` | none |
+| `custom` | `BLIP_STYLE_WAYPOINT` `0x85C4987B` | `COLOR_WHITE` `0x41DD2EAF` | none |
 
-The two styles and three colours were read out of the binary (passed to
-`BlipMgr::CreateBlip` and `HudColorMgr::GetColorByHash`). No shop, service or
-activity sprite hash is verified in 1.0.2.1; the only verified sprites are the
-four compass sprites (`BLIP_COMPASS_NORTH` `0xE6BBF69D`, `..._SOUTH`
-`0xD2A0A319`, `..._EAST` `0xB1974EAE`, `..._WEST` `0x490F931E`). Those are not
-POI icons, so the built-in categories set no sprite. Pass your own verified
-hash to `map.category` if you have one.
+`BLIP_STYLE_WAYPOINT` is the player waypoint style the game loads from its map
+metadata (read from `[g_minimapMgr+0x118]`); it is the one style proven to draw
+a world marker. `BLIP_STYLE_NORTH` is the radar compass and
+`BLIP_STYLE_DEBUG_PINK` is debug-only: both return a handle but draw nothing.
+The three colours were read out of the binary (passed to
+`HudColorMgr::GetColorByHash`). No shop, service or activity sprite hash is
+verified in 1.0.2.1; the only verified sprites are the four compass sprites
+(`BLIP_COMPASS_NORTH` `0xE6BBF69D`, `..._SOUTH` `0xD2A0A319`, `..._EAST`
+`0xB1974EAE`, `..._WEST` `0x490F931E`). Those are not POI icons, so the built-in
+categories set no sprite. Pass your own verified hash to `map.category` if you
+have one.
 
 Verified blip natives used or documented (build 1.0.2.1):
 

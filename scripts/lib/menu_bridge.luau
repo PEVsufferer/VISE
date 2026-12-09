@@ -426,6 +426,12 @@ end
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
+-- Menus are shared across bridge instances: a sync from one script must not
+-- replace another script's registered pages. Dispatch stays per instance, so a
+-- command is only handled by the bridge that owns its menu id.
+local shared_menus: { any } = {}
+local shared_menus_by_id: { [string]: any } = {}
+
 function BridgeMethods:add_menu(id: string, title: string, description: string?)
     local clean_id = MenuBridge.sanitize_id(id)
     local clean_title = MenuBridge.sanitize_text(title, 80)
@@ -442,13 +448,17 @@ function BridgeMethods:add_menu(id: string, title: string, description: string?)
     }, PageMethods)
     table.insert(self._menus, page)
     self._menus_by_id[clean_id] = page
+    if shared_menus_by_id[clean_id] == nil then
+        table.insert(shared_menus, page)
+        shared_menus_by_id[clean_id] = page
+    end
     self._dirty = true
     return page
 end
 
 function BridgeMethods:to_json(): string
     local menu_chunks: { string } = {}
-    for i, page in ipairs(self._menus) do
+    for i, page in ipairs(self._shared) do
         local item_chunks: { string } = {}
         for j, item in ipairs(page._items) do
             if item.kind == "toggle" then
@@ -545,6 +555,7 @@ function MenuBridge.new()
     return setmetatable({
         _menus = {},
         _menus_by_id = {},
+        _shared = shared_menus,
         _dirty = true,
         _last_seq = 0,
     }, BridgeMethods)

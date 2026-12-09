@@ -4,6 +4,10 @@ The public interface is `sdk/include/vise.h`. `vise.hpp` is a header-only C++20 
 
 Current version: **1.1** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 1`). ABI 1.1 is strictly append-only and remains backward compatible with compiled ABI 1.0 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
 
+## Game UI bridge
+
+The native Game UI bridge is a separate versioned table (`vise_gameui_api_v1`) in `core/include/vise/game_ui.hpp`; it does not change `sdk/include/vise.h` or the host/plugin ABI above. Its surfaces, result codes and per-surface entry points are documented in [docs/ui/c-abi.md](ui/c-abi.md).
+
 ## Versioning
 
 - `abi_major` must match on both sides. A mismatch is `VISE_ERR_ABI_MISMATCH`.
