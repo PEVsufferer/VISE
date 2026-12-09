@@ -553,18 +553,33 @@ end)
 
 ## Sounds
 
-`vise.audio.play(path)` plays a WAV file, relative to `<scripts_dir>`, through
-Windows WinMM. It is asynchronous and callable from `vise.on_tick` or a UI
-callback; a second call replaces the first. Keep sounds short and mono for a
-small package.
+`vise.audio.play(path)` plays a WAV or Ogg Opus file, relative to
+`<scripts_dir>`, through Windows WinMM. It is asynchronous and callable from
+`vise.on_tick` or a UI callback; a second call replaces the first. Keep sounds
+short and mono for a small package.
 
 ```luau
 vise.audio.play("earnedit_sounds/steam.wav")
+vise.audio.play("earnedit_sounds/steam.opus")
 ```
 
-The path is sandboxed like images; only `.wav` is accepted. It returns `false`
-for a missing file, a path outside `scripts`, a non-WAV file, on Linux, or when
-Windows rejects the file.
+The path is sandboxed like images; only `.wav` and `.opus` are accepted. It
+returns `false` for a missing file, a path outside `scripts`, any other file
+type, on Linux, or when Windows rejects the file.
+
+An `.opus` file is far smaller than a WAV of the same sound: speech at
+12 kbit/s is about a sixtieth of 48 kHz 16-bit PCM. It is decoded in full, with
+the Opus decoder that ships with Windows 10 and 11, when `play` is called,
+then played from memory, so nothing extra has to be installed (an N edition
+of Windows needs its Media Feature Pack). Limits: one mono or stereo stream,
+at most 4 MiB and three minutes. Decoding takes a millisecond or two per
+second of sound on the calling thread; for a long sound from a tick, a WAV
+avoids that.
+
+| File | `play` returns `false` when |
+|------|-----------------------------|
+| `.wav` | Windows cannot play its format |
+| `.opus` | it is not a valid Ogg Opus stream, it is over the limits, or the system has no Opus decoder |
 
 ---
 

@@ -40,6 +40,7 @@ add_library(vise_luau_plugin SHARED
     src/directory_watch.cpp
     src/guarded_read.cpp
     src/luau_config.cpp
+    src/opus_audio.cpp
     src/storage.cpp
     src/input_keys.cpp
     src/input_pad.cpp
@@ -114,6 +115,7 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         src/directory_watch.cpp
         src/guarded_read.cpp
         src/luau_config.cpp
+        src/opus_audio.cpp
         src/storage.cpp
         src/input_keys.cpp
         src/input_pad.cpp
@@ -141,7 +143,7 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config menu_bridge_and_libs list_menu_helpers directory_watch unload)
+    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}
