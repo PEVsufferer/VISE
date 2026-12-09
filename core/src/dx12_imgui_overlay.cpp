@@ -994,6 +994,31 @@ bool Dx12ImGuiOverlay::installed() const noexcept
     return installed_.load(std::memory_order_acquire);
 }
 
+void Dx12ImGuiOverlay::set_cursor_visible(bool visible) noexcept
+{
+    cursor_visible_.store(visible, std::memory_order_release);
+}
+
+void Dx12ImGuiOverlay::set_text_input_active(bool active) noexcept
+{
+    text_input_active_.store(active, std::memory_order_release);
+}
+
+void Dx12ImGuiOverlay::set_status_toggle_key(UINT vk) noexcept
+{
+    status_toggle_vk_.store(vk, std::memory_order_release);
+}
+
+void Dx12ImGuiOverlay::set_status_visible(bool visible) noexcept
+{
+    status_visible_.store(visible, std::memory_order_release);
+}
+
+void Dx12ImGuiOverlay::set_input_swallow(bool swallow) noexcept
+{
+    swallow_keys_.store(swallow, std::memory_order_release);
+}
+
 void Dx12ImGuiOverlay::set_visible(bool visible) noexcept
 {
     visible_.store(visible, std::memory_order_release);
@@ -1438,7 +1463,8 @@ bool resolve_font_file(const std::filesystem::path& asset_root,
 } // namespace
 #endif
 
-uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float size_px)
+uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float size_px,
+                                     float rasterizer_density)
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     (void)relative_path;
@@ -1448,6 +1474,13 @@ uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float siz
     const float rounded = normalize_font_px(size_px);
     if (rounded == 0.0f)
         return 0u;
+    // >1 rasterises the glyphs at that multiple of size_px without changing
+    // layout metrics: crisp text when the draw data is later scaled up.
+    float density = rasterizer_density;
+    if (!std::isfinite(density) || density < 0.5f)
+        density = 1.0f;
+    if (density > 4.0f)
+        density = 4.0f;
     std::filesystem::path target;
     if (!resolve_font_file(asset_root_, relative_path, target))
         return 0u;
@@ -1461,7 +1494,8 @@ uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float siz
 
     std::lock_guard<std::mutex> lock(font_mutex_);
     for (const FontEntry& entry : fonts_) {
-        if (entry.canonical_utf8 == key && std::fabs(entry.size_px - rounded) < 0.01f)
+        if (entry.canonical_utf8 == key && std::fabs(entry.size_px - rounded) < 0.01f &&
+            std::fabs(entry.rasterizer_density - density) < 0.01f)
             return entry.handle;
     }
     if (fonts_.size() >= max_custom_fonts)
@@ -1470,10 +1504,16 @@ uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float siz
     entry.handle = static_cast<uint32_t>(fonts_.size() + 1u);
     entry.canonical_utf8 = key;
     entry.size_px = rounded;
+    entry.rasterizer_density = density;
     fonts_.push_back(std::move(entry));
     fonts_dirty_ = true;
     return fonts_.back().handle;
 #endif
+}
+
+ImFont* Dx12ImGuiOverlay::custom_font(uint32_t font_id)
+{
+    return reinterpret_cast<ImFont*>(find_custom_font(font_id));
 }
 
 void* Dx12ImGuiOverlay::find_custom_font(uint32_t font_id)
@@ -1615,7 +1655,10 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
                 entry.failed = true;
                 continue;
             }
-            ImFont* font = io.Fonts->AddFontFromMemoryTTF(owned, font_bytes, entry.size_px);
+            ImFontConfig font_config{};
+            font_config.RasterizerDensity = entry.rasterizer_density;
+            ImFont* font =
+                io.Fonts->AddFontFromMemoryTTF(owned, font_bytes, entry.size_px, &font_config);
             if (font == nullptr) {
                 entry.failed = true;
                 continue;
@@ -1962,6 +2005,10 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         io.IniFilename = nullptr;
         io.LogFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        // The overlay never needs the OS pointer: it draws its own when a menu is
+        // open, and the game owns the cursor otherwise. Without this the backend
+        // answers WM_SETCURSOR and the runner's hidden pointer reappears.
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         apply_vise_dark_theme();
 
         if (!ImGui_ImplWin32_Init(sc_desc.OutputWindow)) {
@@ -2137,7 +2184,8 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
     const bool f2_enabled = (secondary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
     bool open = true;
     const ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoCollapse;
-    if (ImGui::Begin("VISE Overlay", &open, window_flags)) {
+    const bool show_status = status_visible_.load(std::memory_order_acquire);
+    if (show_status && ImGui::Begin("VISE Overlay", &open, window_flags)) {
         // Status bar summary.
         ImGui::TextColored(
             ImVec4(0.45f, 0.74f, 1.00f, 1.00f),
@@ -2171,6 +2219,14 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
             reported_buffer_count_.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(frames_rendered_.load(std::memory_order_relaxed)));
 
+        if (ui_scale_ > 1.001f) {
+            const ImGuiIO& io = ImGui::GetIO();
+            ImGui::TextDisabled("UI: %ux%u layout, scaled x%.2f onto the backbuffer",
+                                static_cast<unsigned>(io.DisplaySize.x),
+                                static_cast<unsigned>(io.DisplaySize.y),
+                                static_cast<double>(ui_scale_));
+        }
+
         ImGui::Separator();
 
         if (core != nullptr) {
@@ -2182,28 +2238,31 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
             }
         }
 
-        if (c_callback != nullptr) {
-            try {
-                c_callback(c_callback_user);
-            } catch (...) {
-            }
-        }
+    }
+    if (show_status) {
+        ImGui::End();
+    }
 
-        if (cpp_render_fn) {
-            try {
-                cpp_render_fn();
-            } catch (...) {
-            }
-        }
-        if (g_bridge_style_color_depth > 0) {
-            ImGui::PopStyleColor(g_bridge_style_color_depth);
-            g_bridge_style_color_depth = 0;
+    // Plugin UI is independent of the status window.
+    if (c_callback != nullptr) {
+        try {
+            c_callback(c_callback_user);
+        } catch (...) {
         }
     }
-    ImGui::End();
+    if (cpp_render_fn) {
+        try {
+            cpp_render_fn();
+        } catch (...) {
+        }
+    }
+    if (g_bridge_style_color_depth > 0) {
+        ImGui::PopStyleColor(g_bridge_style_color_depth);
+        g_bridge_style_color_depth = 0;
+    }
 
-    if (!open)
-        visible_.store(false, std::memory_order_release);
+    if (show_status && !open)
+        status_visible_.store(false, std::memory_order_release);
 #endif
 }
 
@@ -2272,12 +2331,33 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         ImGui_ImplWin32_NewFrame();
 
         ImGuiIO& io = ImGui::GetIO();
-        io.MouseDrawCursor = visible_.load(std::memory_order_acquire);
+        // The status window needs the pointer to be usable; plugin menus that do
+        // not use the mouse leave cursor_visible_ off.
+        io.MouseDrawCursor = visible_.load(std::memory_order_acquire) &&
+                             (status_visible_.load(std::memory_order_acquire) ||
+                              cursor_visible_.load(std::memory_order_acquire));
         const uint32_t target_w = width_.load(std::memory_order_relaxed);
         const uint32_t target_h = height_.load(std::memory_order_relaxed);
-        if (target_w > 0u && target_h > 0u) {
-            io.DisplaySize = ImVec2(static_cast<float>(target_w), static_cast<float>(target_h));
+
+        // ImGui_ImplWin32_NewFrame leaves io.DisplaySize at the window's client
+        // size and feeds the mouse in that space. When the swap chain is larger
+        // (larp runs the title at 3840x2160 and presents it to a 1080p window),
+        // keep that smaller design space for layout and input, then scale the
+        // draw data up onto the real surface below. Overriding DisplaySize with
+        // the surface here instead put every window, the HUD and the cursor in
+        // the top-left quarter.
+        float ui_scale = 1.0f;
+        if (target_w > 0u && target_h > 0u && io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f) {
+            const float sx = static_cast<float>(target_w) / io.DisplaySize.x;
+            const float sy = static_cast<float>(target_h) / io.DisplaySize.y;
+            ui_scale = std::min(sx, sy);
+            if (!(ui_scale > 0.25f)) {
+                ui_scale = 0.25f;
+            } else if (ui_scale > 4.0f) {
+                ui_scale = 4.0f;
+            }
         }
+        ui_scale_ = ui_scale;
 
         ImGui::NewFrame();
         imgui_in_frame_ = true;
@@ -2285,7 +2365,28 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         ImGui::Render();
         imgui_in_frame_ = false;
 
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), command_list_.Get());
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        if (draw_data != nullptr && std::fabs(ui_scale - 1.0f) > 0.001f) {
+            for (int list = 0; list < draw_data->CmdListsCount; ++list) {
+                ImDrawList* cmd_list = draw_data->CmdLists[list];
+                for (ImDrawVert& v : cmd_list->VtxBuffer) {
+                    v.pos.x *= ui_scale;
+                    v.pos.y *= ui_scale;
+                }
+                for (ImDrawCmd& cmd : cmd_list->CmdBuffer) {
+                    cmd.ClipRect.x *= ui_scale;
+                    cmd.ClipRect.y *= ui_scale;
+                    cmd.ClipRect.z *= ui_scale;
+                    cmd.ClipRect.w *= ui_scale;
+                }
+            }
+            draw_data->DisplaySize =
+                ImVec2(static_cast<float>(target_w), static_cast<float>(target_h));
+            draw_data->DisplayPos = ImVec2(0.0f, 0.0f);
+            draw_data->FramebufferScale = ImVec2(1.0f, 1.0f);
+        }
+
+        ImGui_ImplDX12_RenderDrawData(draw_data, command_list_.Get());
     }
 
     D3D12_RESOURCE_BARRIER to_present{};
@@ -2474,6 +2575,56 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                                          WPARAM wparam,
                                          LPARAM lparam)
 {
+    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+        const UINT status_key = status_toggle_vk_.load(std::memory_order_relaxed);
+        if (status_key != 0u && static_cast<UINT>(wparam) == status_key) {
+            // Auto-repeat keydowns (bit 30 of lparam) are consumed but do not toggle.
+            if ((lparam & (static_cast<LPARAM>(1) << 30)) == 0) {
+                status_visible_.store(!status_visible_.load(std::memory_order_relaxed),
+                                      std::memory_order_release);
+            }
+            return 1;
+        }
+    }
+
+    if (swallow_keys_.load(std::memory_order_acquire)) {
+        // Only the keys an open menu owns: arrows/WASD, Enter, Space, Tab,
+        // Backspace, Escape and the page/home/end keys. Toggle keys, F9/F10 and
+        // everything else still reach the game.
+        switch (message) {
+            case WM_CHAR:
+            case WM_SYSCHAR:
+            case WM_DEADCHAR:
+            case WM_UNICHAR:
+                return 1;
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP: {
+                const UINT vk = static_cast<UINT>(wparam);
+                if (text_input_active_.load(std::memory_order_relaxed) &&
+                    ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
+                     (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_SPACE ||
+                     (vk >= VK_OEM_1 && vk <= VK_OEM_3) || (vk >= VK_OEM_4 && vk <= VK_OEM_7))) {
+                    return 1;
+                }
+                switch (vk) {
+                    case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+                    case 'W': case 'A': case 'S': case 'D':
+                    case VK_RETURN: case VK_SPACE: case VK_TAB:
+                    case VK_BACK: case VK_ESCAPE:
+                    case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END:
+                        return 1;
+                    default:
+                        break;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
     if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
         const bool is_repeat = (lparam & (static_cast<LPARAM>(1) << 30)) != 0;
         if (!is_repeat) {

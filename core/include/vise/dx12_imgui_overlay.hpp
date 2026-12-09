@@ -32,6 +32,7 @@
 #include <wrl/client.h>
 
 struct ImGuiContext;
+struct ImFont;
 struct ImGui_ImplDX12_InitInfo;
 
 namespace vise::core {
@@ -165,10 +166,30 @@ public:
     bool installed() const noexcept;
 
     void set_visible(bool visible) noexcept;
+
+    // While set, keyboard messages are swallowed before the game sees them (for
+    // an overlay that owns input, e.g. a menu drawn by a plugin).
+    void set_input_swallow(bool swallow) noexcept;
+
+    // Whether the overlay draws ImGui's software mouse cursor. Defaults to true
+    // for the status window; a plugin menu can turn it on only while it is open.
+    void set_cursor_visible(bool visible) noexcept;
+
+    // While a plugin menu has a text field focused, printable keys are swallowed
+    // as well (the game must not receive what is being typed into the overlay).
+    void set_text_input_active(bool active) noexcept;
     void toggle_visible() noexcept;
     bool visible() const noexcept;
 
     void set_toggle_keys(UINT primary_vk, UINT secondary_vk = VK_F2) noexcept;
+
+    // Optional key that shows/hides the overlay's own status window (plugin menus
+    // keep drawing). 0 (the default) means no separate toggle.
+    void set_status_toggle_key(UINT vk) noexcept;
+
+    // Whether the overlay's own status window is shown (plugin menus are not
+    // affected). Hidden at start if a status toggle key is configured.
+    void set_status_visible(bool visible) noexcept;
 
     void set_status(const Dx12OverlayStatus& status);
     void set_status_provider(StatusProvider provider);
@@ -189,12 +210,17 @@ public:
 
     // Registers a .ttf/.otf under the asset root. Handle is 1-based. The atlas
     // rebuilds on the render thread before the next NewFrame. 0 means rejected.
-    uint32_t load_font(const std::string& relative_path, float size_px);
+    uint32_t load_font(const std::string& relative_path, float size_px,
+                       float rasterizer_density = 1.0f);
     int push_font(uint32_t font_id);
     void pop_font();
     void measure_text(const char* text, uint32_t font_id, float* out_w, float* out_h);
     void draw_text_ex(float x, float y, const char* text,
                       float r, float g, float b, float a, uint32_t font_id);
+
+    // ImFont* registered under a handle from load_font(), or null until the atlas
+    // has been rebuilt. Valid while the overlay's ImGui context is current.
+    ImFont* custom_font(uint32_t font_id);
 
 private:
     struct FrameSlot {
@@ -331,6 +357,7 @@ private:
         uint32_t handle = 0;
         std::string canonical_utf8;
         float size_px = 0.0f;
+        float rasterizer_density = 1.0f;
         void* font_ptr = nullptr;
         bool loaded = false;
         bool failed = false;
@@ -340,10 +367,16 @@ private:
     std::vector<FontEntry> fonts_{};
     bool fonts_dirty_ = false;
     bool imgui_in_frame_ = false;
+    float ui_scale_ = 1.0f;
 
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};
     std::atomic<bool> visible_{false};
+    std::atomic<bool> swallow_keys_{false};
+    std::atomic<bool> text_input_active_{false};
+    std::atomic<bool> cursor_visible_{false};
+    std::atomic<UINT> status_toggle_vk_{0u};
+    std::atomic<bool> status_visible_{true};
     std::atomic<UINT> primary_toggle_vk_{VK_INSERT};
     std::atomic<UINT> secondary_toggle_vk_{VK_F2};
 

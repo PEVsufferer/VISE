@@ -24,8 +24,16 @@ if(NOT WIN32 OR NOT VISE_BUILD_MENU_PLUGIN)
     return()
 endif()
 
-include(FetchContent)
+if(NOT VISE_ENABLE_IMGUI_OVERLAY)
+    message(FATAL_ERROR "vise-menu needs Dear ImGui: configure with -DVISE_ENABLE_IMGUI_OVERLAY=ON")
+endif()
+if(NOT TARGET vise::dx12_overlay)
+    message(FATAL_ERROR "vise-menu needs the DX12 overlay: configure with -DVISE_BUILD_CORE=ON")
+endif()
 
+# The D3D11 backend still serves Windows runners; reuse the core's Dear ImGui
+# (linked through vise::dx12_overlay) so both overlays share one instance.
+include(FetchContent)
 FetchContent_GetProperties(vise_imgui)
 if(NOT vise_imgui_POPULATED)
     FetchContent_Declare(vise_imgui
@@ -37,32 +45,29 @@ if(NOT vise_imgui_POPULATED)
     FetchContent_MakeAvailable(vise_imgui)
 endif()
 
-add_library(vise_menu_imgui STATIC
-    "${vise_imgui_SOURCE_DIR}/imgui.cpp"
-    "${vise_imgui_SOURCE_DIR}/imgui_draw.cpp"
-    "${vise_imgui_SOURCE_DIR}/imgui_tables.cpp"
-    "${vise_imgui_SOURCE_DIR}/imgui_widgets.cpp"
-    "${vise_imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp"
+add_library(vise_menu_dx11_backend STATIC
     "${vise_imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp"
 )
-target_include_directories(vise_menu_imgui SYSTEM PUBLIC
+target_include_directories(vise_menu_dx11_backend SYSTEM PUBLIC
     "${vise_imgui_SOURCE_DIR}"
     "${vise_imgui_SOURCE_DIR}/backends"
 )
-target_compile_definitions(vise_menu_imgui PRIVATE IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
-target_link_libraries(vise_menu_imgui PUBLIC d3d11 dxgi user32 dwmapi)
-target_compile_features(vise_menu_imgui PUBLIC cxx_std_11)
-set_target_properties(vise_menu_imgui PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
+target_compile_definitions(vise_menu_dx11_backend PRIVATE IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
+target_link_libraries(vise_menu_dx11_backend PUBLIC d3d11 dxgi)
+target_compile_features(vise_menu_dx11_backend PUBLIC cxx_std_11)
+set_target_properties(vise_menu_dx11_backend PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
 if(MSVC)
-    target_compile_options(vise_menu_imgui PRIVATE /W0 /utf-8)
+    target_compile_options(vise_menu_dx11_backend PRIVATE /W0 /utf-8)
 else()
-    target_compile_options(vise_menu_imgui PRIVATE -w)
+    target_compile_options(vise_menu_dx11_backend PRIVATE -w)
 endif()
 
 add_library(vise_menu_asi SHARED
     src/plugin_entry.cpp
     src/menu_ui.cpp
+    src/menu_overlay.cpp
     src/overlay_d3d11.cpp
+    src/overlay_dx12.cpp
     src/scarlett_runtime.cpp
     src/trainer.cpp
 )
@@ -82,12 +87,15 @@ target_compile_definitions(vise_menu_asi PRIVATE
 
 target_link_libraries(vise_menu_asi PRIVATE
     vise::sdk
-    vise_menu_imgui
+    vise::dx12_overlay
+    vise_menu_dx11_backend
     d3d11
+    d3d12
     dxgi
     dwmapi
     user32
     gdi32
+    d3dcompiler
 )
 
 target_compile_features(vise_menu_asi PRIVATE cxx_std_20)
@@ -125,7 +133,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         WIN32_LEAN_AND_MEAN
         NOMINMAX
     )
-    target_link_libraries(vise_menu_ui_tests PRIVATE vise::sdk vise_menu_imgui)
+    target_link_libraries(vise_menu_ui_tests PRIVATE vise::sdk vise::dx12_overlay vise_menu_dx11_backend)
     target_compile_features(vise_menu_ui_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(vise_menu_ui_tests PRIVATE /W4 /permissive- /utf-8 /bigobj)
@@ -182,7 +190,8 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         NOMINMAX
     )
     target_link_libraries(vise_menu_render_preview PRIVATE
-        vise_menu_imgui
+        vise::dx12_overlay
+        vise_menu_dx11_backend
         d3d11
         dxgi
         ole32
