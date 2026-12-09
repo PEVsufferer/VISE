@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`VISE::_CREATE_VEHICLE` (Putting a Vehicle in the World):** puts a vehicle of any loaded model in the world (`"u64,v3,f32->i32"`: model, position, heading in radians). The game's own create native hands back a script task a mod can't make or wait on, so VISE hands the request to the game's vehicle create queue directly, under the fault guard. Returns `1` when the game took the request, `0` when its queue was busy and `-1` when it refused it. Found through `hooks.vehicle_create` in `profiles/1.0.2.1.json`, with the `vise.offline.core.vehicle_create` tests and a section in `docs/luau-cookbook.md`.
+
 ---
 
 ## [0.3.2] - 2026-12-09
