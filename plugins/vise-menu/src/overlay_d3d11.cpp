@@ -1517,7 +1517,8 @@ OverlayD3D11::~OverlayD3D11() {
 
 bool OverlayD3D11::start(MenuUi* ui,
                          std::function<HudState()> hud_provider,
-                         std::function<void()> on_quick_waypoint) {
+                         std::function<void()> on_quick_waypoint,
+                         std::function<void()> on_worker_exit) {
     if (!ui) {
         return false;
     }
@@ -1535,6 +1536,7 @@ bool OverlayD3D11::start(MenuUi* ui,
     ui_ = ui;
     hud_provider_ = std::move(hud_provider);
     on_quick_waypoint_ = std::move(on_quick_waypoint);
+    on_worker_exit_ = std::move(on_worker_exit);
     stop_requested_.store(false, std::memory_order_release);
     overlay_hwnd_.store(0, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -1542,6 +1544,15 @@ bool OverlayD3D11::start(MenuUi* ui,
     try {
         worker_ = std::thread([this]() {
             thread_main();
+            // Every way out of thread_main() ends here, including the overlay
+            // window being closed from outside stop(). start() and stop() join
+            // this thread before touching on_worker_exit_ again.
+            if (on_worker_exit_) {
+                try {
+                    on_worker_exit_();
+                } catch (...) {
+                }
+            }
         });
     } catch (...) {
         running_.store(false, std::memory_order_release);

@@ -33,7 +33,6 @@
 namespace {
 
 // Optional vise-menu.asi C11 extension table (menu_ext.hpp).
-using vise_mnk::menu_ext_compatible;
 using vise_mnk::vise_menu_action_fn;
 using vise_mnk::vise_menu_ext_handle_t;
 using vise_mnk::vise_menu_ext_v1;
@@ -161,7 +160,10 @@ struct MnkRuntime {
     // ABI 1.1), for the poll thread. False without vise-menu or on older builds.
     std::atomic<bool> menu_reported_open{false};
 
-    // Optional vise-menu extension handles (mutated strictly on the VISE host thread)
+    // Optional vise-menu extension handles (mutated strictly on the VISE host thread).
+    // menu_query is any compatible table, kept even when the submenu could not be
+    // registered; menu_ext is set once the submenu is registered.
+    const vise_menu_ext_v1* menu_query = nullptr;
     const vise_menu_ext_v1* menu_ext = nullptr;
     vise_menu_ext_handle_t submenu_handle = 0u;
     std::vector<vise_menu_ext_handle_t> menu_item_handles{};
@@ -965,25 +967,29 @@ void try_attach_vise_menu(MnkRuntime& rt) {
         return;
     }
 #ifdef _WIN32
-    HMODULE menu_mod = GetModuleHandleW(L"vise-menu.asi");
-    if (menu_mod == nullptr) {
-        return;
-    }
-    auto getter = reinterpret_cast<vise_menu_get_ext_v1_fn>(
-        GetProcAddress(menu_mod, "vise_menu_get_ext_v1"));
-    if (getter == nullptr) {
-        return;
-    }
-    const vise_menu_ext_v1* ext = getter();
-    if (!menu_ext_compatible(ext)) {
-        return;
+    const vise_menu_ext_v1* ext = rt.menu_query;
+    if (ext == nullptr) {
+        HMODULE menu_mod = GetModuleHandleW(L"vise-menu.asi");
+        if (menu_mod == nullptr) {
+            return;
+        }
+        auto getter = reinterpret_cast<vise_menu_get_ext_v1_fn>(
+            GetProcAddress(menu_mod, "vise_menu_get_ext_v1"));
+        if (getter == nullptr) {
+            return;
+        }
+        ext = getter();
     }
 
-    if (ext->register_submenu(
+    // Keeps the table for the open-state query even if the submenu can't be
+    // registered yet; the tick retries the registration.
+    if (!vise_mnk::attach_menu_ext(
+            ext,
+            rt.menu_query,
             kMenuPageId,
             "PC Mouse & Keyboard (vise-mnk)",
             "Universal PC MnK -> virtual SDL3/XInput gamepad (X=Xbox X QTE fix, F2=Mouse Look, RMB=ADS mult).",
-            &rt.submenu_handle) != VISE_OK) {
+            rt.submenu_handle)) {
         return;
     }
 
@@ -996,6 +1002,8 @@ void try_attach_vise_menu(MnkRuntime& rt) {
 }
 
 void detach_vise_menu(MnkRuntime& rt) noexcept {
+    rt.menu_query = nullptr;
+    rt.menu_reported_open.store(false, std::memory_order_release);
     if (rt.menu_ext == nullptr) {
         return;
     }
@@ -1014,7 +1022,6 @@ void detach_vise_menu(MnkRuntime& rt) noexcept {
     rt.last_menu_status_label.clear();
     rt.submenu_handle = 0u;
     rt.menu_ext = nullptr;
-    rt.menu_reported_open.store(false, std::memory_order_release);
 }
 
 void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
@@ -1053,7 +1060,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->menu_ext == nullptr && probe_slot) {
         try_attach_vise_menu(*rt);
     }
-    rt->menu_reported_open.store(vise_mnk::menu_ext_reports_open(rt->menu_ext),
+    rt->menu_reported_open.store(vise_mnk::menu_ext_reports_open(rt->menu_query),
                                  std::memory_order_release);
 
     // Keep live status row and numeric values synchronized in vise-menu without per-frame churn.

@@ -320,7 +320,8 @@ void attach_vise_menu()
     auto get_ext = reinterpret_cast<vise_menu_get_ext_v1_fn>(
         GetProcAddress(mod, "vise_menu_get_ext_v1"));
     const vise_menu_ext_v1* ext = get_ext ? get_ext() : nullptr;
-    if (!ext || ext->size < sizeof(vise_menu_ext_v1) ||
+    // offsetof, not sizeof: a 1.0 vise-menu (no is_menu_open) is still fine here.
+    if (!ext || ext->size < offsetof(vise_menu_ext_v1, is_menu_open) ||
         ext->abi_major != VISE_MENU_EXT_ABI_MAJOR)
         return;
 

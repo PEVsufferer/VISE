@@ -1040,7 +1040,14 @@ namespace menu_ext_stubs {
 
 bool g_open = false;
 
-vise_status_t VISE_CALL register_submenu(const char*, const char*, const char*, uint64_t*) { return VISE_OK; }
+vise_status_t g_register_status = VISE_OK;
+
+vise_status_t VISE_CALL register_submenu(const char*, const char*, const char*, uint64_t* out) {
+    if (g_register_status == VISE_OK && out != nullptr) {
+        *out = 7u;
+    }
+    return g_register_status;
+}
 vise_status_t VISE_CALL unregister_submenu(uint64_t) { return VISE_OK; }
 vise_status_t VISE_CALL register_action(const char*, const char*, const char*,
                                         vise_mnk::vise_menu_action_fn, void*, uint64_t*) { return VISE_OK; }
@@ -1104,6 +1111,42 @@ void test_menu_ext_reports_vise_menu_open_state() {
     menu_ext_stubs::g_open = false;
 }
 
+void test_menu_ext_attach_keeps_the_query_when_registration_fails() {
+    using vise_mnk::attach_menu_ext;
+    using vise_mnk::menu_ext_reports_open;
+
+    auto table = menu_ext_stubs::table();
+    const vise_mnk::vise_menu_ext_v1* query = nullptr;
+    vise_mnk::vise_menu_ext_handle_t submenu = 0u;
+
+    // The registry is full: no submenu, but the open-state query still works.
+    menu_ext_stubs::g_register_status = VISE_ERR_OUT_OF_MEMORY;
+    EXPECT(!attach_menu_ext(&table, query, "page", "Title", "Desc", submenu));
+    EXPECT(query == &table);
+    EXPECT(submenu == 0u);
+    menu_ext_stubs::g_open = true;
+    EXPECT(menu_ext_reports_open(query));
+    menu_ext_stubs::g_open = false;
+    EXPECT(!menu_ext_reports_open(query));
+
+    // A later attempt registers once there is room.
+    menu_ext_stubs::g_register_status = VISE_OK;
+    EXPECT(attach_menu_ext(&table, query, "page", "Title", "Desc", submenu));
+    EXPECT(query == &table);
+    EXPECT(submenu == 7u);
+
+    // An incompatible table is neither kept nor registered with.
+    auto other_major = menu_ext_stubs::table();
+    other_major.abi_major = 2u;
+    const vise_mnk::vise_menu_ext_v1* none = nullptr;
+    vise_mnk::vise_menu_ext_handle_t none_submenu = 0u;
+    EXPECT(!attach_menu_ext(&other_major, none, "page", "Title", "Desc", none_submenu));
+    EXPECT(none == nullptr);
+    EXPECT(none_submenu == 0u);
+    EXPECT(!attach_menu_ext(nullptr, none, "page", "Title", "Desc", none_submenu));
+    EXPECT(none == nullptr);
+}
+
 int main() {
     test_x_key_fixes_qte_and_never_fires_trigger();
     test_lmb_and_rmb_triggers();
@@ -1125,6 +1168,7 @@ int main() {
     test_native_mnk_runner_auto_standby();
     test_idle_virtual_pad_stays_plugged_in_at_rest();
     test_menu_ext_reports_vise_menu_open_state();
+    test_menu_ext_attach_keeps_the_query_when_registration_fails();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_mnk_tests FAILED (%d failure(s))\n", g_failures);

@@ -137,7 +137,7 @@ void register_my_menu() {
 
 Clean up in `vise_plugin_shutdown()` with `ext->unregister_item(...)` and `ext->unregister_submenu(g_submenu)`. Up to **64** extension submenus and **512** items are supported.
 
-To know whether the menu is open (so your plugin can leave the keyboard and pad alone while it is), call `ext->is_menu_open()`. It returns `1` while the vise-menu overlay is open and `0` otherwise, and is safe from any thread. It was appended in menu extension ABI **1.1**: before calling it on a vise-menu that may be older, check `ext->size >= offsetof(vise_menu_ext_v1, is_menu_open) + sizeof(void*)`.
+To know whether the menu is open (so your plugin can leave the keyboard and pad alone while it is), call `ext->is_menu_open()`. It returns `1` while the vise-menu overlay is open and `0` otherwise, and is safe from any thread. It was appended in menu extension ABI **1.1**: before calling it on a vise-menu that may be older, check `vise_menu_ext_has_is_menu_open(ext)` (in the sample), which tests that `ext->size` covers the entry.
 
 ### Option B: Luau Scripts (`require("menu_bridge")` / `vise.menu.sync` & `poll_cmd`)
 

@@ -85,4 +85,21 @@ using vise_menu_get_ext_v1_fn = const vise_menu_ext_v1* (VISE_CALL*)(void);
     return ext->is_menu_open() != 0;
 }
 
+// One attempt to join vise-menu. Keeps any compatible table in `query` first,
+// so the open-state query works even when vise-mnk's own submenu cannot be
+// registered (vise-menu holds 64 submenus). Returns true once the submenu is
+// registered; call it again later to retry the registration.
+[[nodiscard]] inline bool attach_menu_ext(const vise_menu_ext_v1* ext,
+                                          const vise_menu_ext_v1*& query,
+                                          const char* page_id,
+                                          const char* title,
+                                          const char* description,
+                                          vise_menu_ext_handle_t& submenu) noexcept {
+    if (!menu_ext_compatible(ext)) {
+        return false;
+    }
+    query = ext;
+    return ext->register_submenu(page_id, title, description, &submenu) == VISE_OK;
+}
+
 } // namespace vise_mnk
