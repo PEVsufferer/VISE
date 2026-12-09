@@ -560,12 +560,17 @@ short and mono for a small package.
 
 ```luau
 vise.audio.play("earnedit_sounds/steam.wav")
-vise.audio.play("earnedit_sounds/steam.opus")
 ```
 
 The path is sandboxed like images; only `.wav` and `.opus` are accepted. It
 returns `false` for a missing file, a path outside `scripts`, any other file
 type, on Linux, or when Windows rejects the file.
+
+The same call takes an Ogg Opus file:
+
+```luau
+vise.audio.play("earnedit_sounds/steam.opus")
+```
 
 An `.opus` file is far smaller than a WAV of the same sound: speech at
 12 kbit/s is about a sixtieth of 48 kHz 16-bit PCM. It is decoded in full, with
@@ -579,7 +584,7 @@ avoids that.
 | File | `play` returns `false` when |
 |------|-----------------------------|
 | `.wav` | Windows cannot play its format |
-| `.opus` | it is not a valid Ogg Opus stream, it is over the limits, or the system has no Opus decoder |
+| `.opus` | it is not one complete, valid Ogg Opus stream, it is over the limits, or the system has no Opus decoder |
 
 ---
 

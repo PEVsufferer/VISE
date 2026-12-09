@@ -4907,6 +4907,27 @@ bool audio_opus_tests()
         CHECK(samples({0x0B, 0x00}) == 0u);    // no frames
         CHECK(samples({0x1B, 0x03}) == 0u);    // 180 ms: more than a packet may hold
         CHECK(samples({}) == 0u);
+
+        // The frames a packet says it holds must fit in it (RFC 6716, section 3.2).
+        CHECK(samples({0x09, 0xAA}) == 0u);             // two equal frames cannot share one byte
+        CHECK(samples({0x09, 0xAA, 0xBB}) == 1920u);
+        CHECK(samples({0x0A}) == 0u);                   // two frames: the first one's length is missing
+        CHECK(samples({0x0A, 0x00}) == 1920u);          // two empty frames
+        CHECK(samples({0x0A, 0x01, 0xAA}) == 1920u);
+        CHECK(samples({0x0A, 0x02, 0xAA}) == 0u);       // the first frame runs past the end
+        CHECK(samples({0x0A, 0xFC}) == 0u);             // a two-byte length cut short
+        CHECK(samples({0x0B, 0x03, 0xAA}) == 0u);       // one byte is not three equal frames
+        CHECK(samples({0x0B, 0x03, 0xAA, 0xBB, 0xCC}) == 2880u);
+        CHECK(samples({0x0B, 0x43}) == 0u);             // padding flagged, its length missing
+        CHECK(samples({0x0B, 0x43, 0x02, 0x00, 0x00}) == 2880u);
+        CHECK(samples({0x0B, 0x43, 0x03, 0x00, 0x00}) == 0u); // more padding than packet
+        CHECK(samples({0x0B, 0x82}) == 0u);             // written lengths: the first is missing
+        CHECK(samples({0x0B, 0x82, 0x01, 0xAA}) == 1920u);
+        CHECK(samples({0x0B, 0x82, 0x02, 0xAA}) == 0u); // the first frame runs past the end
+        std::vector<std::uint8_t> one_frame(1276u, std::uint8_t{0x08});
+        CHECK(vise::luau::opus_packet_samples(one_frame) == 960u); // 1275 bytes: the largest frame
+        one_frame.push_back(0x08);
+        CHECK(vise::luau::opus_packet_samples(one_frame) == 0u);
     }
 
     // A packet of one empty 20 ms frame: valid, and decodes to silence.
@@ -4937,10 +4958,19 @@ bool audio_opus_tests()
         CHECK(tone && tone->channels == 1 && tone->pre_skip == 312 && tone->sizes.size() == 13u);
         CHECK(tone->samples == 12000u);
 
-        // Bytes after the last page are not part of the stream.
-        std::vector<std::uint8_t> padded = good;
-        padded.insert(padded.end(), {1u, 2u, 3u});
-        CHECK(parse_ogg_opus(padded).has_value());
+        // A stream cut out of a longer one starts above zero: its first sound page says by how
+        // much, and the last page's position counts from there (RFC 7845, section 4.5).
+        {
+            const std::vector<std::uint8_t> tags = {0x4F, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 0, 0, 0, 0, 0, 0, 0, 0};
+            std::vector<std::uint8_t> file;
+            for (const auto& page : {ogg_page(0x02, 0, test_opus_serial, 0, {19u}, head),
+                                     ogg_page(0x00, 0, test_opus_serial, 1, {16u}, tags),
+                                     ogg_page(0x00, 1960u, test_opus_serial, 2, {1u}, silent_packet),
+                                     ogg_page(0x04, 2800u, test_opus_serial, 3, {1u}, silent_packet)})
+                file.insert(file.end(), page.begin(), page.end());
+            const auto cut_out = parse_ogg_opus(file);
+            CHECK(cut_out && cut_out->samples == 2800u - 1000u - 312u);
+        }
 
         // A packet that runs over two pages comes back in one piece.
         std::vector<std::uint8_t> big = {0x08};
@@ -4974,6 +5004,24 @@ bool audio_opus_tests()
             const std::vector<std::uint8_t> cut(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(length));
             CHECK(!parse_ogg_opus(cut));
         }
+        // A file that lost its last page whole: every page left is sound, but the stream never ends.
+        {
+            const std::vector<std::uint8_t> long_file =
+                ogg_opus_file(head, std::vector<std::vector<std::uint8_t>>(300u, silent_packet));
+            CHECK(parse_ogg_opus(long_file).has_value());
+            const char magic[] = {0x4F, 0x67, 0x67, 0x53};
+            const auto last_page = std::find_end(long_file.begin(), long_file.end(), std::begin(magic), std::end(magic));
+            CHECK(last_page != long_file.end() && last_page != long_file.begin());
+            CHECK(!parse_ogg_opus(std::vector<std::uint8_t>(long_file.begin(), last_page)));
+        }
+        // The file is one stream and nothing else: no bytes after it, no second stream.
+        std::vector<std::uint8_t> longer = good;
+        longer.insert(longer.end(), {1u, 2u, 3u});
+        CHECK(!parse_ogg_opus(longer));
+        longer = good;
+        longer.insert(longer.end(), good.begin(), good.end());
+        CHECK(!parse_ogg_opus(longer));
+
         std::vector<std::uint8_t> damaged = good;
         damaged.back() ^= 0x01u; // the page checksum no longer fits
         CHECK(!parse_ogg_opus(damaged));

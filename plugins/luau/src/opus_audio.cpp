@@ -41,8 +41,9 @@ constexpr std::size_t page_header_bytes = 27u;
 constexpr std::uint8_t page_continued = 0x01u;
 constexpr std::uint8_t page_first = 0x02u;
 constexpr std::uint8_t page_last = 0x04u;
-// RFC 6716: one packet holds at most 120 ms.
+// RFC 6716: one packet holds at most 120 ms, one frame at most 1275 bytes.
 constexpr std::uint32_t max_packet_samples = 5760u;
+constexpr std::size_t max_frame_bytes = 1275u;
 
 std::uint32_t read_u32(const std::uint8_t* p) noexcept
 {
@@ -53,6 +54,78 @@ std::uint32_t read_u32(const std::uint8_t* p) noexcept
 std::uint64_t read_u64(const std::uint8_t* p) noexcept
 {
     return static_cast<std::uint64_t>(read_u32(p)) | (static_cast<std::uint64_t>(read_u32(p + 4)) << 32);
+}
+
+// A frame length as a packet writes it: one byte, or two from 252 up.
+bool read_frame_length(std::span<const std::uint8_t> packet, std::size_t& at, std::size_t& length) noexcept
+{
+    if (at >= packet.size())
+        return false;
+    length = packet[at++];
+    if (length < 252u)
+        return true;
+    if (at >= packet.size())
+        return false;
+    length += 4u * static_cast<std::size_t>(packet[at++]);
+    return true;
+}
+
+// RFC 6716, section 3.2: how many frames a packet (not empty) says it holds,
+// and whether they fit in it.
+bool frames_fit(std::span<const std::uint8_t> packet, std::uint32_t& frames) noexcept
+{
+    const std::size_t size = packet.size();
+    switch (packet[0] & 3u) {
+    case 0u: // one frame
+        frames = 1u;
+        return size - 1u <= max_frame_bytes;
+    case 1u: // two frames of one size
+        frames = 2u;
+        return (size - 1u) % 2u == 0u && (size - 1u) / 2u <= max_frame_bytes;
+    case 2u: { // two frames, the first with its length written
+        frames = 2u;
+        std::size_t at = 1u;
+        std::size_t first = 0;
+        if (!read_frame_length(packet, at, first) || first > size - at)
+            return false;
+        return size - at - first <= max_frame_bytes;
+    }
+    default: { // a counted number of frames
+        if (size < 2u)
+            return false;
+        const std::uint8_t count = packet[1];
+        frames = count & 0x3Fu;
+        if (frames == 0u)
+            return false;
+        std::size_t at = 2u;
+        std::size_t padding = 0;
+        if ((count & 0x40u) != 0u) {
+            std::uint8_t byte = 255u;
+            while (byte == 255u) {
+                if (at >= size)
+                    return false;
+                byte = packet[at++];
+                padding += byte == 255u ? 254u : byte;
+            }
+        }
+        if (padding > size - at)
+            return false;
+        const std::size_t rest = size - at - padding;
+        if ((count & 0x80u) == 0u) // frames of one size
+            return rest % frames == 0u && rest / frames <= max_frame_bytes;
+        // Every frame but the last has its length written.
+        std::size_t written = 0;
+        for (std::uint32_t i = 1u; i < frames; ++i) {
+            std::size_t length = 0;
+            if (!read_frame_length(packet, at, length))
+                return false;
+            written += length;
+        }
+        if (padding > size - at || written > size - at - padding)
+            return false;
+        return size - at - padding - written <= max_frame_bytes;
+    }
+    }
 }
 
 bool starts_with(const std::vector<std::uint8_t>& packet, const char* magic) noexcept
@@ -72,8 +145,10 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
     std::size_t page_index = 0;
     std::uint32_t serial = 0;
     std::uint64_t granule = 0;
-    std::uint64_t held = 0; // 48 kHz samples in the sound packets, pre-skip included
-    bool open = false;      // the packet being read goes on in the next page
+    std::uint64_t held = 0;   // 48 kHz samples in the sound packets, pre-skip included
+    std::uint64_t origin = 0; // where the stream's first sample stands; not zero in a stream cut from a longer one
+    bool origin_known = false;
+    bool open = false;        // the packet being read goes on in the next page
     bool ended = false;
 
     while (!ended && at < file.size()) {
@@ -146,18 +221,29 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
 
         // A page no packet ends on carries -1 here.
         const std::uint64_t page_granule = read_u64(header + 6);
-        if (page_granule != std::numeric_limits<std::uint64_t>::max())
+        if (page_granule != std::numeric_limits<std::uint64_t>::max()) {
+            // RFC 7845, section 4.5: the first page a sound packet ends on stands at more
+            // than its packets hold when the stream was cut from a longer one.
+            if (!origin_known && held != 0u) {
+                origin = page_granule > held ? page_granule - held : 0u;
+                origin_known = true;
+            }
             granule = page_granule;
+        }
         ended = (flags & page_last) != 0u;
         at += page_bytes;
         ++page_index;
     }
 
-    if (open || stream.sizes.empty() || held <= stream.pre_skip)
+    // The file is the whole stream and nothing else: its last page is marked as
+    // the last, and no byte follows it (a second stream would not be played).
+    if (!ended || at != file.size() || open || stream.sizes.empty() || held <= stream.pre_skip)
         return std::nullopt;
-    // The last page says where the sound ends; the packets cannot hold more than they hold.
-    const std::uint64_t playable = held - stream.pre_skip;
-    stream.samples = granule > stream.pre_skip ? std::min(granule - stream.pre_skip, playable) : playable;
+    // The last page says where the sound ends, counted from the stream's first
+    // sample with the pre-skip in it; the packets cannot hold more than they hold.
+    if (granule <= origin || granule - origin <= stream.pre_skip)
+        return std::nullopt;
+    stream.samples = std::min(granule - origin - stream.pre_skip, held - stream.pre_skip);
     return stream;
 }
 
@@ -184,6 +270,7 @@ constexpr GUID audio_format_float = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x
 constexpr HRESULT mf_not_accepting = static_cast<HRESULT>(0xC00D36B5L);
 constexpr HRESULT mf_need_more_input = static_cast<HRESULT>(0xC00D6D72L);
 constexpr std::uint32_t opus_rate = 48000u;
+constexpr std::size_t held_back_samples = 480u; // the 10 ms the decoder keeps until more input comes
 
 template <class T>
 class ComPtr {
@@ -301,8 +388,14 @@ bool pull(IMFTransform* decoder, IMFSample* sample, IMFMediaBuffer* buffer, Deco
         DWORD length = 0;
         if (FAILED(buffer->Lock(&bytes, nullptr, &length)))
             return false;
-        out.append(bytes, length);
-        buffer->Unlock();
+        {
+            // Unlocked also when the copy cannot get its memory.
+            struct Unlock {
+                IMFMediaBuffer* locked;
+                ~Unlock() { locked->Unlock(); }
+            } unlock{buffer};
+            out.append(bytes, length);
+        }
         if (out.pcm.size() > limit)
             return false;
     }
@@ -428,7 +521,8 @@ std::optional<std::vector<std::int16_t>> decode(const OggOpusStream& stream)
     }
     // The decoder keeps the last 10 ms back until more input comes. One empty
     // frame of the last packet's kind brings it out; what that frame itself
-    // decodes to lies past the stream's end and is cut below.
+    // decodes to lies past the stream's end and is cut below. A decoder that
+    // will not take the empty frame costs those 10 ms and no more.
     if (out.pcm.size() < wanted) {
         const std::uint8_t empty_frame = static_cast<std::uint8_t>(last_toc & 0xFCu);
         (void)push(mf, decoder.get(), std::span<const std::uint8_t>(&empty_frame, 1u), time, 0, out_sample.get(),
@@ -436,8 +530,13 @@ std::optional<std::vector<std::int16_t>> decode(const OggOpusStream& stream)
     }
     (void)decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0u);
     (void)decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0u);
-    (void)pull(decoder.get(), out_sample.get(), out_buffer.get(), out, limit);
+    if (!pull(decoder.get(), out_sample.get(), out_buffer.get(), out, limit))
+        return std::nullopt;
 
+    // A sound short by more than those 10 ms did not decode: it is not handed
+    // on as a shorter one filled up with silence.
+    if (out.pcm.size() + held_back_samples * stream.channels < wanted)
+        return std::nullopt;
     // Exactly as long as the stream says, whatever the decoder held back or added.
     out.pcm.resize(wanted, 0);
     return std::move(out.pcm);
@@ -488,17 +587,9 @@ std::uint32_t opus_packet_samples(std::span<const std::uint8_t> packet) noexcept
     } else {
         frame = 120u << (config & 3u);
     }
-    std::uint32_t frames = 2u;
-    switch (packet[0] & 3u) {
-    case 0u:
-        frames = 1u;
-        break;
-    case 3u:
-        frames = packet.size() > 1u ? packet[1] & 0x3Fu : 0u;
-        break;
-    default:
-        break;
-    }
+    std::uint32_t frames = 0;
+    if (!frames_fit(packet, frames))
+        return 0u;
     const std::uint32_t samples = frame * frames;
     return samples <= max_packet_samples ? samples : 0u;
 }

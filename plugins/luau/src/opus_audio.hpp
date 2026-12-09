@@ -30,11 +30,13 @@ struct OggOpusStream {
 [[nodiscard]] std::uint32_t ogg_page_crc(std::span<const std::uint8_t> page) noexcept;
 
 // 48 kHz samples one Opus packet holds, read from its first bytes (RFC 6716,
-// section 3). 0 for a packet that is not valid.
+// section 3). 0 for a packet that is not valid: empty, over 120 ms, or with
+// frames that do not fit in it.
 [[nodiscard]] std::uint32_t opus_packet_samples(std::span<const std::uint8_t> packet) noexcept;
 
 // Reads one mono or stereo Ogg Opus stream. Empty for anything else: a bad
-// page checksum, a cut-off file, more than one stream, a file over
+// page checksum, a cut-off file (the last page must be marked as the last),
+// bytes or a second stream after it, a packet that is not valid, a file over
 // max_opus_file_bytes or a sound over max_opus_samples.
 [[nodiscard]] std::optional<OggOpusStream> parse_ogg_opus(std::span<const std::uint8_t> file) noexcept;
 
