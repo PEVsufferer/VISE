@@ -752,7 +752,7 @@ end)
 - `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` is the apply native's name in VISE's native map (other tools call it `APPLY_OUTFIT_REQUEST_TO_PED`). Its last argument was `false` in every test.
 - Release a collection you made only after the ped is dressed: releasing it drops its request.
 - A collection the game owns, such as the handle `PERSCHAR::_GET_HANDLE_OF_PERSCHAR_OUTFIT` gives for one of a story character's stored outfits, can be loaded and applied the same way. Don't release it.
-- Tested in game 1.0.2.1: the player put on a police officer's full uniform copied from the officer, then their own clothes from a copy made beforehand, and an outfit stored in the character's record.
+- Tested in game 1.0.2.1: the player put on the full outfit of a ped nearby (cap, shirt, belt and all), copied from that ped, then their own clothes from a copy made beforehand, and an outfit stored in the character's record.
 - After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
 - Offered when the game's profile has `hooks.outfit_collections` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 
