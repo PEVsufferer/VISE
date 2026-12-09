@@ -5,6 +5,7 @@
 #include <vise.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -27,7 +28,7 @@ extern "C" {
 #endif
 
 #define VISE_MENU_EXT_ABI_MAJOR 1
-#define VISE_MENU_EXT_ABI_MINOR 0
+#define VISE_MENU_EXT_ABI_MINOR 1
 
 typedef uint64_t vise_menu_ext_handle_t;
 
@@ -77,6 +78,14 @@ typedef struct vise_menu_ext_v1 {
     vise_status_t (VISE_CALL *set_toggle_state)(
         vise_menu_ext_handle_t handle,
         int32_t enabled);
+
+    /* --- Appended in menu extension ABI 1.1 --- */
+
+    /* 1 while the vise-menu overlay is open (it takes the keyboard and pad
+     * then), 0 while it is closed or not running. Safe to call from any
+     * thread. Check ext->size covers this field before calling it on a
+     * vise-menu that may be older. */
+    int32_t (VISE_CALL *is_menu_open)(void);
 } vise_menu_ext_v1;
 
 static inline int vise_menu_ext_compatible(const vise_menu_ext_v1* ext)
@@ -569,6 +578,16 @@ public:
         return !submenus_.empty() || !items_.empty();
     }
 
+    // The overlay thread publishes the menu's open state here every frame;
+    // vise_menu_ext_v1::is_menu_open reads it from any thread.
+    void set_menu_open(bool open) noexcept {
+        menu_open_.store(open, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool menu_open() const noexcept {
+        return menu_open_.load(std::memory_order_acquire);
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lk(mutex_);
         submenus_.clear();
@@ -873,6 +892,7 @@ private:
     }
 
     mutable std::mutex mutex_;
+    std::atomic<bool> menu_open_{false};
     vise_menu_ext_handle_t next_handle_ = 1u;
     std::vector<SubmenuEntry> submenus_;
     std::vector<ItemEntry> items_;
@@ -954,6 +974,10 @@ inline vise_status_t VISE_CALL ext_set_toggle_state(vise_menu_ext_handle_t handl
     return global_plugin_menu_registry().set_toggle_state(handle, enabled != 0);
 }
 
+inline int32_t VISE_CALL ext_is_menu_open(void) {
+    return global_plugin_menu_registry().menu_open() ? 1 : 0;
+}
+
 } // namespace plugin_menu_abi_trampolines
 
 [[nodiscard]] inline const vise_menu_ext_v1* global_plugin_menu_ext_v1() noexcept {
@@ -967,6 +991,7 @@ inline vise_status_t VISE_CALL ext_set_toggle_state(vise_menu_ext_handle_t handl
         &plugin_menu_abi_trampolines::ext_register_toggle,
         &plugin_menu_abi_trampolines::ext_unregister_item,
         &plugin_menu_abi_trampolines::ext_set_toggle_state,
+        &plugin_menu_abi_trampolines::ext_is_menu_open,
     };
     return &kTable;
 }

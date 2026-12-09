@@ -42,6 +42,7 @@ if(BUILD_TESTING)
     target_include_directories(vise_mnk_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
+    target_link_libraries(vise_mnk_tests PRIVATE vise::sdk)
     target_compile_features(vise_mnk_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(vise_mnk_tests PRIVATE /W4 /permissive- /utf-8)

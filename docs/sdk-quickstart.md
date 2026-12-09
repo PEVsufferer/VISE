@@ -264,7 +264,7 @@ You do not need to build a custom D3D11 overlay to add toggles and buttons. `vis
 // C11 extension vtable matching vise-menu.asi (see sdk/examples/custom_menu_plugin.cpp)
 extern "C" {
 #define VISE_MENU_EXT_ABI_MAJOR 1
-#define VISE_MENU_EXT_ABI_MINOR 0
+#define VISE_MENU_EXT_ABI_MINOR 1
 
 typedef uint64_t vise_menu_ext_handle_t;
 typedef void (VISE_CALL *vise_menu_action_fn)(void* user);
@@ -287,6 +287,8 @@ typedef struct vise_menu_ext_v1 {
                                                vise_menu_ext_handle_t* out_handle);
     vise_status_t (VISE_CALL *unregister_item)(vise_menu_ext_handle_t handle);
     vise_status_t (VISE_CALL *set_toggle_state)(vise_menu_ext_handle_t handle, int32_t enabled);
+    /* Appended in menu extension ABI 1.1: 1 while the menu is open, any thread. */
+    int32_t (VISE_CALL *is_menu_open)(void);
 } vise_menu_ext_v1;
 
 typedef const vise_menu_ext_v1* (VISE_CALL *vise_menu_get_ext_v1_fn)(void);

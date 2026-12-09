@@ -1,3 +1,4 @@
+#include "menu_ext.hpp"
 #include "mnk_config.hpp"
 #include "mnk_mapper.hpp"
 #include "sdl3_bridge.hpp"
@@ -31,64 +32,13 @@
 
 namespace {
 
-// Optional vise-menu.asi C11 extension ABI v1.0
-constexpr uint16_t kMenuExtAbiMajor = 1u;
-
-using vise_menu_ext_handle_t = uint64_t;
-using vise_menu_action_fn = void (VISE_CALL*)(void* user);
-using vise_menu_toggle_fn = void (VISE_CALL*)(void* user, int32_t enabled);
-
-struct vise_menu_ext_v1 {
-    uint32_t size;
-    uint16_t abi_major;
-    uint16_t abi_minor;
-
-    vise_status_t (VISE_CALL* register_submenu)(
-        const char* page_id,
-        const char* title,
-        const char* description,
-        vise_menu_ext_handle_t* out_handle);
-
-    vise_status_t (VISE_CALL* unregister_submenu)(
-        vise_menu_ext_handle_t handle);
-
-    vise_status_t (VISE_CALL* register_action)(
-        const char* page_id,
-        const char* label,
-        const char* description,
-        vise_menu_action_fn fn,
-        void* user,
-        vise_menu_ext_handle_t* out_handle);
-
-    vise_status_t (VISE_CALL* register_toggle)(
-        const char* page_id,
-        const char* label,
-        const char* description,
-        int32_t initial_value,
-        vise_menu_toggle_fn fn,
-        void* user,
-        vise_menu_ext_handle_t* out_handle);
-
-    vise_status_t (VISE_CALL* unregister_item)(
-        vise_menu_ext_handle_t handle);
-
-    vise_status_t (VISE_CALL* set_toggle_state)(
-        vise_menu_ext_handle_t handle,
-        int32_t enabled);
-};
-
-using vise_menu_get_ext_v1_fn = const vise_menu_ext_v1* (VISE_CALL*)(void);
-
-[[maybe_unused]] bool menu_ext_compatible(const vise_menu_ext_v1* ext) noexcept {
-    return ext != nullptr &&
-           ext->size >= sizeof(vise_menu_ext_v1) &&
-           ext->abi_major == kMenuExtAbiMajor &&
-           ext->register_submenu != nullptr &&
-           ext->unregister_submenu != nullptr &&
-           ext->register_action != nullptr &&
-           ext->register_toggle != nullptr &&
-           ext->unregister_item != nullptr;
-}
+// Optional vise-menu.asi C11 extension table (menu_ext.hpp).
+using vise_mnk::menu_ext_compatible;
+using vise_mnk::vise_menu_action_fn;
+using vise_mnk::vise_menu_ext_handle_t;
+using vise_mnk::vise_menu_ext_v1;
+using vise_mnk::vise_menu_get_ext_v1_fn;
+using vise_mnk::vise_menu_toggle_fn;
 
 constexpr const char* kMenuPageId = "vise_mnk";
 
@@ -206,6 +156,10 @@ struct MnkRuntime {
     std::thread poll_thread{};
     std::atomic<bool> poll_running{false};
 #endif
+
+    // What vise-menu's is_menu_open said on the last host tick (menu extension
+    // ABI 1.1), for the poll thread. False without vise-menu or on older builds.
+    std::atomic<bool> menu_reported_open{false};
 
     // Optional vise-menu extension handles (mutated strictly on the VISE host thread)
     const vise_menu_ext_v1* menu_ext = nullptr;
@@ -480,7 +434,10 @@ void poll_thread_main(MnkRuntime* rt) {
         const bool xinput_physical_pad = rt->bridge.has_physical_pad(0u);
         rt->xinput_physical_pad_detected.store(xinput_physical_pad, std::memory_order_release);
         const bool physical_pad = xinput_physical_pad || sdl_physical_pad;
-        const bool menu_open = (rt->bridge.suppress_mask() != 0u);
+        // The XInput proxy's suppress mask is only set when the proxy is loaded;
+        // vise-menu's own report also covers the SDL3-only path.
+        const bool menu_open = (rt->bridge.suppress_mask() != 0u) ||
+                               rt->menu_reported_open.load(std::memory_order_acquire);
 
         const HWND fg = GetForegroundWindow();
         DWORD fg_pid = 0u;
@@ -1057,6 +1014,7 @@ void detach_vise_menu(MnkRuntime& rt) noexcept {
     rt.last_menu_status_label.clear();
     rt.submenu_handle = 0u;
     rt.menu_ext = nullptr;
+    rt.menu_reported_open.store(false, std::memory_order_release);
 }
 
 void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
@@ -1095,6 +1053,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->menu_ext == nullptr && probe_slot) {
         try_attach_vise_menu(*rt);
     }
+    rt->menu_reported_open.store(vise_mnk::menu_ext_reports_open(rt->menu_ext),
+                                 std::memory_order_release);
 
     // Keep live status row and numeric values synchronized in vise-menu without per-frame churn.
     if (rt->menu_ext != nullptr) {

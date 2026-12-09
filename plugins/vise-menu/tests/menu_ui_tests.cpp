@@ -5264,6 +5264,18 @@ void test_plugin_menu_registry_and_json_bridge() {
     CHECK(ext->register_action != nullptr && ext->register_toggle != nullptr);
     CHECK(ext->unregister_item != nullptr && ext->set_toggle_state != nullptr);
 
+    // 1b. Menu extension ABI 1.1 appends is_menu_open after set_toggle_state.
+    // It reports the open state vise-menu publishes from its overlay thread.
+    CHECK(VISE_MENU_EXT_ABI_MINOR >= 1);
+    CHECK(offsetof(vise_menu_ext_v1, is_menu_open) ==
+          offsetof(vise_menu_ext_v1, set_toggle_state) + sizeof(void*));
+    CHECK(ext->is_menu_open != nullptr);
+    CHECK(ext->is_menu_open() == 0);
+    global_plugin_menu_registry().set_menu_open(true);
+    CHECK(ext->is_menu_open() == 1);
+    global_plugin_menu_registry().set_menu_open(false);
+    CHECK(ext->is_menu_open() == 0);
+
     // 2. Register, duplicate rejection, invoke action/toggle, re-entrant callback, unregister.
     PluginMenuRegistry reg{};
     vise_menu_ext_handle_t sub_h = 0u;

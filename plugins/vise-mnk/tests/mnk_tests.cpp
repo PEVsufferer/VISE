@@ -1,8 +1,10 @@
+#include "menu_ext.hpp"
 #include "mnk_config.hpp"
 #include "mnk_mapper.hpp"
 #include "sdl3_bridge.hpp"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1034,6 +1036,74 @@ void test_idle_virtual_pad_stays_plugged_in_at_rest() {
     EXPECT(rest.has_value() && mapper.update(vise_mnk::MnkInputSnapshot{}, cfg) == *rest);
 }
 
+namespace menu_ext_stubs {
+
+bool g_open = false;
+
+vise_status_t VISE_CALL register_submenu(const char*, const char*, const char*, uint64_t*) { return VISE_OK; }
+vise_status_t VISE_CALL unregister_submenu(uint64_t) { return VISE_OK; }
+vise_status_t VISE_CALL register_action(const char*, const char*, const char*,
+                                        vise_mnk::vise_menu_action_fn, void*, uint64_t*) { return VISE_OK; }
+vise_status_t VISE_CALL register_toggle(const char*, const char*, const char*, int32_t,
+                                        vise_mnk::vise_menu_toggle_fn, void*, uint64_t*) { return VISE_OK; }
+vise_status_t VISE_CALL unregister_item(uint64_t) { return VISE_OK; }
+vise_status_t VISE_CALL set_toggle_state(uint64_t, int32_t) { return VISE_OK; }
+int32_t VISE_CALL is_menu_open() { return g_open ? 1 : 0; }
+
+vise_mnk::vise_menu_ext_v1 table() {
+    vise_mnk::vise_menu_ext_v1 t{};
+    t.size = static_cast<uint32_t>(sizeof(t));
+    t.abi_major = vise_mnk::kMenuExtAbiMajor;
+    t.abi_minor = 1u;
+    t.register_submenu = &register_submenu;
+    t.unregister_submenu = &unregister_submenu;
+    t.register_action = &register_action;
+    t.register_toggle = &register_toggle;
+    t.unregister_item = &unregister_item;
+    t.set_toggle_state = &set_toggle_state;
+    t.is_menu_open = &is_menu_open;
+    return t;
+}
+
+} // namespace menu_ext_stubs
+
+void test_menu_ext_reports_vise_menu_open_state() {
+    using vise_mnk::menu_ext_compatible;
+    using vise_mnk::menu_ext_reports_open;
+
+    EXPECT(!menu_ext_compatible(nullptr));
+    EXPECT(!menu_ext_reports_open(nullptr));
+
+    // Menu extension ABI 1.1: is_menu_open follows vise-menu.
+    auto current = menu_ext_stubs::table();
+    EXPECT(menu_ext_compatible(&current));
+    menu_ext_stubs::g_open = false;
+    EXPECT(!menu_ext_reports_open(&current));
+    menu_ext_stubs::g_open = true;
+    EXPECT(menu_ext_reports_open(&current));
+
+    // A vise-menu from before ABI 1.1 has a shorter table: still usable, never reports open.
+    auto older = menu_ext_stubs::table();
+    older.size = static_cast<uint32_t>(offsetof(vise_mnk::vise_menu_ext_v1, is_menu_open));
+    older.abi_minor = 0u;
+    EXPECT(menu_ext_compatible(&older));
+    EXPECT(!menu_ext_reports_open(&older));
+
+    // A 1.1 table with no function behind the entry never reports open either.
+    auto missing = menu_ext_stubs::table();
+    missing.is_menu_open = nullptr;
+    EXPECT(!menu_ext_reports_open(&missing));
+
+    // Too short for the 1.0 entries, or another major: not compatible.
+    auto truncated = menu_ext_stubs::table();
+    truncated.size = static_cast<uint32_t>(offsetof(vise_mnk::vise_menu_ext_v1, set_toggle_state));
+    EXPECT(!menu_ext_compatible(&truncated));
+    auto other_major = menu_ext_stubs::table();
+    other_major.abi_major = 2u;
+    EXPECT(!menu_ext_compatible(&other_major));
+    menu_ext_stubs::g_open = false;
+}
+
 int main() {
     test_x_key_fixes_qte_and_never_fires_trigger();
     test_lmb_and_rmb_triggers();
@@ -1054,6 +1124,7 @@ int main() {
     test_ini_bom_sections_overflow_and_paths();
     test_native_mnk_runner_auto_standby();
     test_idle_virtual_pad_stays_plugged_in_at_rest();
+    test_menu_ext_reports_vise_menu_open_state();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_mnk_tests FAILED (%d failure(s))\n", g_failures);
