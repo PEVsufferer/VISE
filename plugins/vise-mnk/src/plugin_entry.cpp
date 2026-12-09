@@ -543,13 +543,14 @@ void poll_thread_main(MnkRuntime* rt) {
         if (!cfg.enabled || physical_pad) {
             set_raw_mouse_capture(false);
             mapper.reset();
-            if (virtual_pad_active) {
-                rt->bridge.set_virtual_pad(nullptr, false);
-                virtual_pad_active = false;
+            // Stay plugged in, at rest: unplugging the game's only controller pauses it with
+            // "controller disconnected". The bridges unplug at shutdown (below).
+            if (const auto rest = vise_mnk::idle_virtual_pad(virtual_pad_active); rest && rt->bridge.available()) {
+                rt->bridge.set_virtual_pad(&*rest, true);
             }
-            if (sdl_virtual_pad_active) {
-                rt->sdl_bridge.set_virtual_pad(nullptr, false);
-                sdl_virtual_pad_active = false;
+            if (const auto rest = vise_mnk::idle_virtual_pad(sdl_virtual_pad_active);
+                rest && rt->sdl_bridge.available()) {
+                rt->sdl_bridge.set_virtual_pad(&*rest, true);
             }
             continue;
         }

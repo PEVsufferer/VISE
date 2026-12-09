@@ -9,6 +9,7 @@ and Linux (xmem/Linux Vesper).
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import math
@@ -72,6 +73,39 @@ LUAU_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "max_storage_bytes": (LUAU_MIN_STORAGE_BYTES, LUAU_MAX_STORAGE_BYTES_UPPER),
 }
 MAX_CONFIG_BYTES = 256 * 1024
+
+CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "tick_hz": (1, 240),
+    "poll_interval_ms": (5, 1000),
+}
+ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
+    "tick_hz",
+    "poll_interval_ms",
+    "log_level",
+    "enable_luau_watch",
+    "enable_overlay",
+    "profiles_dir",
+    "plugins_dir",
+    "scripts_dir",
+    "max_scripts",
+    "max_source_bytes",
+    "max_storage_bytes",
+)
+INI_KEY_ALIAS_HINTS: Dict[str, str] = {
+    "tick_rate": "tick_hz",
+    "tickrate": "tick_hz",
+    "tick_fps": "tick_hz",
+    "poll_ms": "poll_interval_ms",
+    "poll_interval": "poll_interval_ms",
+    "max_script_bytes": "max_source_bytes",
+    "max_script_size": "max_source_bytes",
+    "script_max_bytes": "max_source_bytes",
+    "max_scripts_count": "max_scripts",
+    "storage_max_bytes": "max_storage_bytes",
+    "overlay": "enable_overlay",
+    "luau_watch": "enable_luau_watch",
+    "loglevel": "log_level",
+}
 
 WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -235,7 +269,9 @@ class ConfigParseResult:
     file_found: bool = False
     config: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_CONFIG))
     errors: List[str] = field(default_factory=list)
+    error_details: List[Dict[str, Any]] = field(default_factory=list)
     explicit_keys: Dict[str, str] = field(default_factory=dict)
+    duplicate_keys: List[Dict[str, Any]] = field(default_factory=list)
     clamped_limits: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -247,11 +283,44 @@ def _strip_inline_comment(line: str) -> str:
     return line.strip(" \t\r")
 
 
+def _suggest_vise_ini_key(raw_key: str) -> Optional[str]:
+    lower = raw_key.lower()
+    if lower in INI_KEY_ALIAS_HINTS:
+        return INI_KEY_ALIAS_HINTS[lower]
+    matches = difflib.get_close_matches(lower, ALL_KNOWN_INI_KEYS, n=1, cutoff=0.6)
+    return matches[0] if matches else None
+
+
 def parse_vise_ini_text(text: str) -> ConfigParseResult:
+    result = ConfigParseResult(ok=True, file_found=True, config=dict(DEFAULT_CONFIG))
+
+    def _add_error(kind: str, line_no: int, message: str, fix: str, key: Optional[str] = None) -> None:
+        result.ok = False
+        full_msg = f"line {line_no}: {message}"
+        result.errors.append(full_msg)
+        result.error_details.append(
+            {
+                "kind": kind,
+                "line": line_no,
+                "key": key,
+                "message": full_msg,
+                "fix": fix,
+            }
+        )
+
+    if "\x00" in text:
+        _add_error(
+            "nul_byte",
+            1,
+            "unexpected NUL byte in config",
+            "Save vise.ini as plain UTF-8 text without binary NUL bytes.",
+        )
+        return result
+
     if text.startswith("\ufeff"):
         text = text[1:]
 
-    result = ConfigParseResult(ok=True, file_found=True, config=dict(DEFAULT_CONFIG))
+    seen_keys: Dict[str, Tuple[int, str]] = {}
     lines = text.split("\n")
     for line_no, raw_line in enumerate(lines, start=1):
         line = _strip_inline_comment(raw_line)
@@ -260,55 +329,109 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
 
         if line.startswith("["):
             if not line.endswith("]") or len(line) < 2:
-                result.ok = False
-                result.errors.append(f"line {line_no}: malformed section header")
+                _add_error(
+                    "malformed_section",
+                    line_no,
+                    "malformed section header",
+                    "Use a properly closed '[vise]' section header in vise.ini.",
+                )
                 continue
             section = line[1:-1].strip(" \t\r")
             if section.lower() != "vise":
-                result.ok = False
-                result.errors.append(f"line {line_no}: unsupported section '[{section}]'")
+                if section.lower() == "luau":
+                    fix_hint = (
+                        "Move Luau limit keys under [vise]; core_config.cpp rejects non-[vise] "
+                        "sections in vise.ini."
+                    )
+                else:
+                    fix_hint = (
+                        f"Remove unsupported section '[{section}]' and place valid keys under [vise]."
+                    )
+                _add_error(
+                    "unknown_section",
+                    line_no,
+                    f"unsupported section '[{section}]'",
+                    fix_hint,
+                )
             continue
 
         if "=" not in line:
-            result.ok = False
-            result.errors.append(f"line {line_no}: expected 'key = value'")
+            _add_error(
+                "syntax",
+                line_no,
+                "expected 'key = value'",
+                "Format each entry as 'key = value' or comment it out with '#' or ';'.",
+            )
             continue
 
         raw_key, raw_val = line.split("=", 1)
         raw_key = raw_key.strip(" \t\r")
         value = raw_val.strip(" \t\r")
         if not raw_key:
-            result.ok = False
-            result.errors.append(f"line {line_no}: empty key name")
+            _add_error(
+                "syntax",
+                line_no,
+                "empty key name",
+                "Provide a valid vise.ini key name before '=' or remove the line.",
+            )
             continue
         if not value:
-            result.ok = False
-            result.errors.append(f"line {line_no}: empty value for key '{raw_key}'")
+            _add_error(
+                "empty_value",
+                line_no,
+                f"empty value for key '{raw_key}'",
+                f"Assign a valid value to '{raw_key}' or remove the line to use the default.",
+                key=raw_key.lower(),
+            )
             continue
 
         key = raw_key.lower()
+        if key in seen_keys:
+            first_line, first_value = seen_keys[key]
+            result.duplicate_keys.append(
+                {
+                    "key": key,
+                    "first_line": first_line,
+                    "line": line_no,
+                    "first_value": first_value,
+                    "value": value,
+                }
+            )
+        else:
+            seen_keys[key] = (line_no, value)
         result.explicit_keys[key] = value
 
-        if key == "tick_hz":
-            if not value.isdigit() or not (1 <= int(value) <= 240):
-                result.ok = False
-                result.errors.append(f"line {line_no}: tick_hz must be an integer in [1, 240]")
+        if key in CORE_INT_BOUNDS:
+            min_v, max_v = CORE_INT_BOUNDS[key]
+            if re.fullmatch(r"[+-]?\d+", value):
+                parsed_int = int(value)
+                if not value.isdigit() or not (min_v <= parsed_int <= max_v):
+                    _add_error(
+                        "out_of_range",
+                        line_no,
+                        f"{key}={value} is out of range [{min_v}, {max_v}]",
+                        f"Set {key} in vise.ini to an integer between {min_v} and {max_v} (default {DEFAULT_CONFIG[key]}).",
+                        key=key,
+                    )
+                else:
+                    result.config[key] = parsed_int
             else:
-                result.config["tick_hz"] = int(value)
-        elif key == "poll_interval_ms":
-            if not value.isdigit() or not (5 <= int(value) <= 1000):
-                result.ok = False
-                result.errors.append(
-                    f"line {line_no}: poll_interval_ms must be an integer in [5, 1000]"
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid integer for {key}: '{value}' (expected integer in [{min_v}, {max_v}])",
+                    f"Set {key} in vise.ini to a plain integer between {min_v} and {max_v} (default {DEFAULT_CONFIG[key]}).",
+                    key=key,
                 )
-            else:
-                result.config["poll_interval_ms"] = int(value)
         elif key == "log_level":
             lower = value.lower()
             if lower not in VALID_LOG_LEVELS:
-                result.ok = False
-                result.errors.append(
-                    f"line {line_no}: log_level must be one of trace, debug, info, warn, error"
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid log_level '{value}' (must be one of trace, debug, info, warn, error)",
+                    "Set log_level in vise.ini to one of: trace, debug, info, warn, error.",
+                    key=key,
                 )
             else:
                 result.config["log_level"] = lower
@@ -319,68 +442,139 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             elif lower in ("false", "0"):
                 result.config[key] = False
             else:
-                result.ok = False
-                result.errors.append(f"line {line_no}: {key} must be true, false, 1, or 0")
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid boolean for {key}: '{value}' (must be true, false, 1, or 0)",
+                    f"Set {key} in vise.ini to true, false, 1, or 0.",
+                    key=key,
+                )
         elif key in ("profiles_dir", "plugins_dir", "scripts_dir"):
             if not is_safe_relative_subdir(value):
-                result.ok = False
-                result.errors.append(f"line {line_no}: {key} must be a safe relative subdirectory")
+                _add_error(
+                    "invalid_path",
+                    line_no,
+                    f"{key}='{value}' must be a safe relative subdirectory",
+                    f"Set {key} to a relative folder inside the runner directory (e.g. '{DEFAULT_CONFIG[key]}').",
+                    key=key,
+                )
             else:
                 result.config[key] = value
         elif key in LUAU_LIMIT_BOUNDS:
             min_v, max_v = LUAU_LIMIT_BOUNDS[key]
-            if not value.isdigit():
-                result.ok = False
-                result.errors.append(
-                    f"line {line_no}: {key} must be an integer in [{min_v}, {max_v}]"
-                )
-            else:
+            if re.fullmatch(r"[+-]?\d+", value):
                 raw_int = int(value)
-                if not (min_v <= raw_int <= max_v):
-                    clamped_val = max(min_v, min(max_v, raw_int))
-                    result.ok = False
-                    result.errors.append(
-                        f"line {line_no}: {key} must be an integer in [{min_v}, {max_v}]"
+                if not value.isdigit() or not (min_v <= raw_int <= max_v):
+                    _add_error(
+                        "out_of_range",
+                        line_no,
+                        f"{key}={value} is out of range [{min_v}, {max_v}]",
+                        f"Set {key} in vise.ini to an integer in [{min_v}, {max_v}] (default {DEFAULT_CONFIG[key]}).",
+                        key=key,
                     )
-                    result.config[key] = clamped_val
-                    result.clamped_limits.append(
-                        {
-                            "key": key,
-                            "line": line_no,
-                            "configured": raw_int,
-                            "clamped": clamped_val,
-                            "min": min_v,
-                            "max": max_v,
-                        }
-                    )
+                    if value.isdigit():
+                        clamped_val = max(min_v, min(max_v, raw_int))
+                        result.config[key] = clamped_val
+                        result.clamped_limits.append(
+                            {
+                                "key": key,
+                                "line": line_no,
+                                "configured": raw_int,
+                                "clamped": clamped_val,
+                                "min": min_v,
+                                "max": max_v,
+                            }
+                        )
                 else:
                     result.config[key] = raw_int
+            else:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid integer for {key}: '{value}' (expected integer in [{min_v}, {max_v}])",
+                    f"Set {key} in vise.ini to a plain integer in [{min_v}, {max_v}] (default {DEFAULT_CONFIG[key]}).",
+                    key=key,
+                )
         else:
-            result.ok = False
-            result.errors.append(f"line {line_no}: unknown key '{raw_key}'")
+            suggestion = _suggest_vise_ini_key(raw_key)
+            if suggestion:
+                fix_hint = f"Replace unknown key '{raw_key}' with '{suggestion}' in vise.ini."
+            else:
+                fix_hint = (
+                    f"Remove unknown key '{raw_key}' from vise.ini (valid keys: "
+                    + ", ".join(ALL_KNOWN_INI_KEYS)
+                    + ")."
+                )
+            _add_error(
+                "unknown_key",
+                line_no,
+                f"unknown key '{raw_key}'",
+                fix_hint,
+                key=key,
+            )
 
     return result
 
 
 def load_vise_ini(path: Path) -> ConfigParseResult:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return ConfigParseResult(ok=True, file_found=False, config=dict(DEFAULT_CONFIG))
-    if not path.is_file():
+    if path.is_symlink() and not path.exists():
+        msg = "vise.ini is a broken symlink"
         return ConfigParseResult(
             ok=False,
             file_found=True,
             config=dict(DEFAULT_CONFIG),
-            errors=["vise.ini path is not a regular file"],
+            errors=[msg],
+            error_details=[
+                {
+                    "kind": "broken_symlink",
+                    "line": 0,
+                    "key": None,
+                    "message": msg,
+                    "fix": "Remove the broken vise.ini symlink or regenerate it with 'vise-manage install --force-config'.",
+                }
+            ],
+        )
+    if not path.is_file():
+        msg = "vise.ini path is not a regular file"
+        return ConfigParseResult(
+            ok=False,
+            file_found=True,
+            config=dict(DEFAULT_CONFIG),
+            errors=[msg],
+            error_details=[
+                {
+                    "kind": "not_regular_file",
+                    "line": 0,
+                    "key": None,
+                    "message": msg,
+                    "fix": "Ensure vise.ini is a regular UTF-8 text file.",
+                }
+            ],
         )
     size = path.stat().st_size
     if size > MAX_CONFIG_BYTES:
+        msg = f"vise.ini exceeds maximum allowed size ({MAX_CONFIG_BYTES} bytes)"
         return ConfigParseResult(
             ok=False,
             file_found=True,
             config=dict(DEFAULT_CONFIG),
-            errors=[f"vise.ini exceeds maximum allowed size ({MAX_CONFIG_BYTES} bytes)"],
+            errors=[msg],
+            error_details=[
+                {
+                    "kind": "file_size",
+                    "line": 0,
+                    "key": None,
+                    "message": msg,
+                    "fix": f"Trim vise.ini below {MAX_CONFIG_BYTES:,} bytes.",
+                }
+            ],
         )
-    text = path.read_text(encoding="utf-8", errors="replace")
+    raw_bytes = path.read_bytes()
+    if b"\x00" in raw_bytes:
+        return parse_vise_ini_text("\x00")
+    text = raw_bytes.decode("utf-8", errors="replace")
     return parse_vise_ini_text(text)
 
 
@@ -706,6 +900,13 @@ def inspect_binary_file(path: Path) -> BinaryInfo:
     except OSError as exc:
         return BinaryInfo(format="UNKNOWN", valid=False, arch="unknown", error=str(exc))
 
+    if len(data) == 0:
+        return BinaryInfo(
+            format="EMPTY",
+            valid=False,
+            arch="unknown",
+            error="zero-byte binary file",
+        )
     if data[:2] == b"MZ":
         return inspect_pe64_bytes(data)
     if data[:4] == b"\x7fELF":
@@ -1797,6 +1998,256 @@ def _scan_plugins(plugins_dir: Path) -> List[Dict[str, Any]]:
     return results
 
 
+def _inspect_plugins_layout(plugins_dir: Path) -> Dict[str, Any]:
+    """Inspect plugins/ and plugins/.disabled/ for basename collisions, broken symlinks, and zero-byte binaries."""
+    info: Dict[str, Any] = {
+        "broken_symlinks": [],
+        "zero_byte_plugins": [],
+        "basename_conflicts": [],
+        "enabled_disabled_conflicts": [],
+    }
+    if not plugins_dir.is_dir():
+        return info
+
+    enabled_by_stem: Dict[str, List[Path]] = {}
+    enabled_by_lower_name: Dict[str, Path] = {}
+    pairs = [(plugins_dir, "enabled"), (plugins_dir / ".disabled", "disabled")]
+
+    for directory, state in pairs:
+        if not directory.is_dir():
+            continue
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            is_sym = entry.is_symlink()
+            if is_sym and not entry.exists():
+                try:
+                    link_target = os.readlink(entry)
+                except OSError:
+                    link_target = "<unreadable>"
+                info["broken_symlinks"].append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "target": link_target,
+                        "state": state,
+                    }
+                )
+                continue
+            if not entry.is_file():
+                continue
+            ext = entry.suffix.lower()
+            if ext not in (".asi", ".so"):
+                continue
+            try:
+                size_bytes = entry.stat().st_size
+            except OSError:
+                size_bytes = 0
+            if size_bytes == 0:
+                info["zero_byte_plugins"].append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "state": state,
+                    }
+                )
+            if state == "enabled":
+                enabled_by_stem.setdefault(entry.stem.lower(), []).append(entry)
+                enabled_by_lower_name[entry.name.lower()] = entry
+            else:
+                if entry.name.lower() in enabled_by_lower_name:
+                    info["enabled_disabled_conflicts"].append(
+                        {
+                            "name": entry.name,
+                            "enabled_path": str(enabled_by_lower_name[entry.name.lower()]),
+                            "disabled_path": str(entry),
+                        }
+                    )
+
+    for stem_lower, group in sorted(enabled_by_stem.items()):
+        if len(group) < 2:
+            continue
+        ext_counts: Dict[str, int] = {}
+        for item in group:
+            e = item.suffix.lower()
+            ext_counts[e] = ext_counts.get(e, 0) + 1
+        same_extension = any(cnt >= 2 for cnt in ext_counts.values())
+        info["basename_conflicts"].append(
+            {
+                "stem": stem_lower,
+                "names": [item.name for item in group],
+                "paths": [str(item) for item in group],
+                "same_extension": same_extension,
+                "severity": "error" if same_extension else "warn",
+            }
+        )
+
+    return info
+
+
+def _extract_luau_require_calls(raw_bytes: bytes) -> List[Tuple[int, str]]:
+    """Extract string-literal require(...) targets from Luau source, ignoring comments."""
+    if b"\x00" in raw_bytes:
+        return []
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    if text.startswith("\ufeff"):
+        text = text[1:]
+
+    # Strip comments while preserving newlines so line numbers stay exact.
+    out_chars: List[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            long_open = _match_long_bracket_open(text, i + 2)
+            if long_open is not None:
+                eq_count, body_start = long_open
+                close_tok = "]" + ("=" * eq_count) + "]"
+                close_pos = text.find(close_tok, body_start)
+                if close_pos == -1:
+                    out_chars.append("\n" * text[i:].count("\n"))
+                    break
+                seg = text[i : close_pos + len(close_tok)]
+                out_chars.append("\n" * seg.count("\n"))
+                i = close_pos + len(close_tok)
+                continue
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            out_chars.append(" ")
+            i = nl
+            continue
+        if ch == "[":
+            long_open = _match_long_bracket_open(text, i)
+            if long_open is not None:
+                eq_count, body_start = long_open
+                close_tok = "]" + ("=" * eq_count) + "]"
+                close_pos = text.find(close_tok, body_start)
+                if close_pos == -1:
+                    out_chars.append(text[i:])
+                    break
+                out_chars.append(text[i : close_pos + len(close_tok)])
+                i = close_pos + len(close_tok)
+                continue
+        if ch in ('"', "'"):
+            quote = ch
+            start_i = i
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "\n":
+                    break
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            out_chars.append(text[start_i:i])
+            continue
+        out_chars.append(ch)
+        i += 1
+
+    stripped = "".join(out_chars)
+    calls: List[Tuple[int, str]] = []
+    pattern = re.compile(
+        r"""(?<!\.)\brequire\s*(?:\(\s*["']([^"'\n]*)["']\s*\)|["']([^"'\n]*)["'])"""
+    )
+    for match in pattern.finditer(stripped):
+        target = match.group(1) if match.group(1) is not None else match.group(2)
+        line_no = stripped.count("\n", 0, match.start()) + 1
+        calls.append((line_no, target))
+    return calls
+
+
+def _validate_luau_require_target(scripts_dir: Path, target: str) -> Optional[Dict[str, str]]:
+    """Validate a Luau require() module name and check its resolution under scripts/lib/<target>.luau.
+
+    Mirrors plugins/luau/src/luau_config.cpp resolve_module_path().
+    Returns None when valid and resolvable, otherwise a dict with 'reason' and 'fix'.
+    """
+    if not target:
+        return {
+            "reason": "empty module name",
+            "fix": "Pass a non-empty module name inside scripts/lib/ to require().",
+        }
+    if len(target.encode("utf-8", errors="replace")) > LUAU_MAX_MODULE_NAME_BYTES:
+        return {
+            "reason": f"module name exceeds {LUAU_MAX_MODULE_NAME_BYTES}-byte limit",
+            "fix": f"Shorten the require() module name below {LUAU_MAX_MODULE_NAME_BYTES} UTF-8 bytes.",
+        }
+    if (
+        "\x00" in target
+        or "\\" in target
+        or ":" in target
+        or target.startswith("/")
+        or target.endswith("/")
+    ):
+        return {
+            "reason": "unsafe module path rejected by vise-luau require() sandbox",
+            "fix": "Use a relative '/'-separated module name inside scripts/lib/ (no '..', '\\', ':', or leading/trailing '/').",
+        }
+
+    segments = target.split("/")
+    if len(segments) > LUAU_MAX_MODULE_DEPTH:
+        return {
+            "reason": f"module nesting depth ({len(segments)}) exceeds limit of {LUAU_MAX_MODULE_DEPTH}",
+            "fix": f"Flatten the module path under scripts/lib/ to at most {LUAU_MAX_MODULE_DEPTH} segments.",
+        }
+    for seg in segments:
+        if not _is_valid_luau_module_segment(seg):
+            return {
+                "reason": f"invalid module path segment '{seg}'",
+                "fix": "Use only ASCII letters, digits, '_', '-', '.' (no '..', leading/trailing '.', or Windows reserved names).",
+            }
+
+    lib_dir = scripts_dir / "lib"
+    if lib_dir.is_symlink():
+        return {
+            "reason": "scripts/lib/ is a symlink (rejected by vise-luau require() sandbox)",
+            "fix": "Replace scripts/lib/ with a regular directory.",
+        }
+    if not lib_dir.is_dir():
+        return {
+            "reason": f"missing module 'scripts/lib/{target}.luau' (scripts/lib/ directory does not exist)",
+            "fix": f"Create 'scripts/lib/{target}.luau' or fix the require('{target}') target.",
+        }
+
+    current = lib_dir
+    for seg in segments[:-1]:
+        current = current / seg
+        if current.is_symlink():
+            return {
+                "reason": f"module directory '{current.relative_to(scripts_dir).as_posix()}' is a symlink (rejected by sandbox)",
+                "fix": "Replace symlinked subdirectories under scripts/lib/ with regular directories.",
+            }
+        if not current.is_dir():
+            return {
+                "reason": f"missing module 'scripts/lib/{target}.luau'",
+                "fix": f"Create 'scripts/lib/{target}.luau' or fix the require('{target}') target.",
+            }
+
+    mod_path = current / f"{segments[-1]}.luau"
+    if mod_path.is_symlink():
+        return {
+            "reason": f"module 'scripts/lib/{target}.luau' is a symlink (rejected by vise-luau require() sandbox)",
+            "fix": f"Replace symlink 'scripts/lib/{target}.luau' with a regular .luau file.",
+        }
+    if not mod_path.is_file():
+        return {
+            "reason": f"missing module 'scripts/lib/{target}.luau'",
+            "fix": f"Create 'scripts/lib/{target}.luau' or update require('{target}') to an existing module.",
+        }
+    return None
+
+
 def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYTES) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     pairs = [(scripts_dir, "enabled"), (scripts_dir / ".disabled", "disabled")]
@@ -1804,9 +2255,37 @@ def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYT
         if not directory.is_dir():
             continue
         for entry in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
-            if not entry.is_file() or entry.suffix.lower() != ".luau":
+            if entry.suffix.lower() != ".luau":
                 continue
-            size = entry.stat().st_size
+            is_sym = entry.is_symlink()
+            broken_sym = is_sym and not entry.exists()
+            if not is_sym and not entry.is_file():
+                continue
+            if broken_sym:
+                size = 0
+                broken_requires: List[Dict[str, Any]] = []
+            else:
+                try:
+                    size = entry.stat().st_size
+                except OSError:
+                    size = 0
+                broken_requires = []
+                if state == "enabled" and not is_sym:
+                    try:
+                        raw = entry.read_bytes()
+                    except OSError:
+                        raw = b""
+                    for req_line, req_target in _extract_luau_require_calls(raw):
+                        issue = _validate_luau_require_target(scripts_dir, req_target)
+                        if issue is not None:
+                            broken_requires.append(
+                                {
+                                    "line": req_line,
+                                    "target": req_target,
+                                    "reason": issue["reason"],
+                                    "fix": issue["fix"],
+                                }
+                            )
             results.append(
                 {
                     "name": entry.name,
@@ -1814,6 +2293,9 @@ def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYT
                     "path": str(entry),
                     "size_bytes": size,
                     "over_size_limit": size > max_source_bytes,
+                    "is_symlink": is_sym,
+                    "broken_symlink": broken_sym,
+                    "broken_requires": broken_requires,
                 }
             )
     return results
@@ -2144,8 +2626,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     platform = detect_platform(args.platform, target_dir)
     checks: List[Dict[str, Any]] = []
 
-    def add_check(check_id: str, status: str, message: str, fix: Optional[str] = None) -> None:
-        item: Dict[str, Any] = {"id": check_id, "status": status, "message": message}
+    def add_check(
+        check_id: str,
+        status: str,
+        message: str,
+        fix: Optional[str] = None,
+        path: Optional[str] = None,
+    ) -> None:
+        item: Dict[str, Any] = {
+            "id": check_id,
+            "status": status,
+            "severity": status,
+            "message": message,
+        }
+        if path:
+            item["path"] = path
         if fix:
             item["fix"] = fix
         checks.append(item)
@@ -2342,6 +2837,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "config.vise_ini",
             "ok",
             "vise.ini not present (runtime will use built-in defaults; enable_overlay=false)",
+            path=str(ini_path),
         )
     elif cfg_result.ok:
         add_check(
@@ -2353,6 +2849,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"enable_luau_watch={str(cfg_result.config['enable_luau_watch']).lower()}, "
                 f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()})"
             ),
+            path=str(ini_path),
         )
         if any(k in cfg_result.explicit_keys for k in LUAU_LIMIT_BOUNDS):
             add_check(
@@ -2363,6 +2860,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     f"max_source_bytes={cfg_result.config['max_source_bytes']}, "
                     f"max_storage_bytes={cfg_result.config['max_storage_bytes']})"
                 ),
+                path=str(ini_path),
             )
         if cfg_result.config["enable_overlay"]:
             add_check(
@@ -2370,15 +2868,39 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "warn",
                 "enable_overlay=true is enabled in vise.ini (opt-in DX12 overlay)",
                 "Set enable_overlay = false if you only use vise-menu.asi or hit DX12 swapchain issues.",
+                path=str(ini_path),
             )
     else:
-        for err in cfg_result.errors:
-            add_check(
-                "config.vise_ini",
-                "error",
-                f"vise.ini error: {err}",
-                "Fix the invalid line in vise.ini or run 'vise-manage install --force-config'.",
-            )
+        if cfg_result.error_details:
+            for detail in cfg_result.error_details:
+                add_check(
+                    "config.vise_ini",
+                    "error",
+                    f"vise.ini error: {detail['message']}",
+                    detail["fix"],
+                    path=str(ini_path),
+                )
+        else:
+            for err in cfg_result.errors:
+                add_check(
+                    "config.vise_ini",
+                    "error",
+                    f"vise.ini error: {err}",
+                    "Fix the invalid line in vise.ini or run 'vise-manage install --force-config'.",
+                    path=str(ini_path),
+                )
+
+    for dup in cfg_result.duplicate_keys:
+        add_check(
+            f"config.vise_ini.duplicate_key.{dup['key']}",
+            "warn",
+            (
+                f"vise.ini duplicate key '{dup['key']}' on line {dup['line']} "
+                f"(overrides line {dup['first_line']}: '{dup['first_value']}' -> '{dup['value']}')"
+            ),
+            f"Remove the duplicate '{dup['key']}' entry in vise.ini and keep a single definition under [vise].",
+            path=str(ini_path),
+        )
 
     for clamped in cfg_result.clamped_limits:
         add_check(
@@ -2390,6 +2912,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"{clamped['clamped']} by vise-luau"
             ),
             f"Set {clamped['key']} in vise.ini to an integer in [{clamped['min']}, {clamped['max']}].",
+            path=str(ini_path),
         )
 
     cfg = cfg_result.config
@@ -2469,8 +2992,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "Reinstall profiles/natives.1.0.2.1.json via 'vise-manage install'.",
         )
 
-    # 4. Plugins inventory & PE64/ELF64 + vise_plugin_init checks
+    # 4. Plugins inventory, conflict/layout & PE64/ELF64 + vise_plugin_init checks
     plugins = _scan_plugins(plugins_dir)
+    plugins_layout = _inspect_plugins_layout(plugins_dir)
     expected_format = "PE64" if platform == "windows" else "ELF64"
     expected_ext = ".asi" if platform == "windows" else ".so"
     enabled_plugins = [p for p in plugins if p["state"] == "enabled"]
@@ -2483,17 +3007,69 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "warn",
             f"Plugins directory '{cfg['plugins_dir']}' does not exist",
             f"Create '{plugins_dir}' or run 'vise-manage install'.",
+            path=str(plugins_dir),
         )
     else:
+        for bsym in plugins_layout["broken_symlinks"]:
+            if bsym["state"] == "enabled":
+                add_check(
+                    f"plugins.broken_symlink.{bsym['name']}",
+                    "error",
+                    f"Broken symlink in plugins/: '{bsym['name']}' -> '{bsym['target']}'",
+                    f"Remove the broken symlink '{bsym['path']}' or point it to a valid {expected_ext} plugin binary.",
+                    path=bsym["path"],
+                )
+            else:
+                add_check(
+                    f"plugins.broken_symlink.disabled.{bsym['name']}",
+                    "warn",
+                    f"Broken symlink in plugins/.disabled/: '{bsym['name']}' -> '{bsym['target']}'",
+                    f"Remove the stale broken symlink '{bsym['path']}'.",
+                    path=bsym["path"],
+                )
+
+        for conflict in plugins_layout["basename_conflicts"]:
+            add_check(
+                f"plugins.conflict.basename.{conflict['stem']}",
+                conflict["severity"],
+                (
+                    f"Colliding plugin basenames in plugins/ for '{conflict['stem']}': "
+                    + ", ".join(conflict["names"])
+                ),
+                (
+                    f"Remove or disable duplicate plugin binaries so only one '{conflict['stem']}' "
+                    "plugin remains active in plugins/."
+                ),
+                path=str(plugins_dir),
+            )
+
+        for ed_conflict in plugins_layout["enabled_disabled_conflicts"]:
+            add_check(
+                f"plugins.conflict.enabled_disabled.{ed_conflict['name'].lower()}",
+                "warn",
+                f"Plugin '{ed_conflict['name']}' exists in both plugins/ and plugins/.disabled/",
+                f"Remove the stale copy '{ed_conflict['disabled_path']}' so 'vise-manage plugins enable/disable' works cleanly.",
+                path=ed_conflict["disabled_path"],
+            )
+
         for p in enabled_plugins:
             if p["exports_vise_luau_watch"]:
                 has_enabled_luau_plugin = True
-            if not p["name"].lower().endswith(expected_ext):
+            if p["size_bytes"] == 0:
+                add_check(
+                    f"plugins.zero_byte.{p['name']}",
+                    "error",
+                    f"Plugin '{p['name']}' is a 0-byte empty binary",
+                    f"Remove the empty file or reinstall '{p['name']}' from a valid VISE/mod build.",
+                    path=p["path"],
+                )
+            elif not p["name"].lower().endswith(expected_ext):
                 add_check(
                     f"plugin.{p['name']}",
                     "warn",
                     f"Plugin '{p['name']}' does not match {platform} extension '{expected_ext}'",
                     f"Disable or replace with a {platform} ({expected_ext}) build.",
+                    path=p["path"],
                 )
             elif not p["valid_binary"] or p["format"] != expected_format:
                 add_check(
@@ -2501,6 +3077,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     "error",
                     f"Plugin '{p['name']}' is not a valid {expected_format} binary ({p['binary_error'] or p['format']})",
                     f"Rebuild or disable with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
+                    path=p["path"],
                 )
             elif not p["exports_vise_plugin_init"]:
                 add_check(
@@ -2508,12 +3085,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     "error",
                     f"Plugin '{p['name']}' is valid {expected_format} but does not export 'vise_plugin_init'",
                     f"Export VISE_PLUGIN_ENTRY / vise_plugin_init or disable with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
+                    path=p["path"],
                 )
             else:
                 add_check(
                     f"plugin.{p['name']}",
                     "ok",
                     f"Plugin '{p['name']}' valid ({p['format']} {p['arch']}, exports vise_plugin_init)",
+                    path=p["path"],
+                )
+
+        for p in disabled_plugins:
+            if p["size_bytes"] == 0:
+                add_check(
+                    f"plugins.zero_byte.disabled.{p['name']}",
+                    "warn",
+                    f"Disabled plugin '{p['name']}' in plugins/.disabled/ is a 0-byte empty file",
+                    f"Remove the empty file '{p['path']}' so it is not accidentally re-enabled.",
+                    path=p["path"],
                 )
 
         if not enabled_plugins:
@@ -2521,15 +3110,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "plugins.inventory",
                 "ok",
                 f"No active plugins installed ({len(disabled_plugins)} disabled)",
+                path=str(plugins_dir),
             )
 
-    # 5. Luau scripts inventory (using effective limits from vise.ini)
+    # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
     effective_max_source_bytes = int(cfg["max_source_bytes"])
     effective_directory_limit = max(LUAU_MAX_DIRECTORY_ENTRIES, effective_max_scripts * 4)
 
+    if scripts_dir.is_symlink():
+        add_check(
+            "scripts.dir_symlink",
+            "error",
+            f"Scripts directory '{cfg['scripts_dir']}' is a symlink; DirectoryWatch rejects symlinked script directories",
+            f"Replace '{scripts_dir}' with a regular directory containing .luau scripts.",
+            path=str(scripts_dir),
+        )
+
     scripts = _scan_scripts(scripts_dir, max_source_bytes=effective_max_source_bytes)
     enabled_scripts = [s for s in scripts if s["state"] == "enabled"]
+    regular_enabled_scripts = [s for s in enabled_scripts if not s.get("is_symlink")]
     disabled_scripts = [s for s in scripts if s["state"] == "disabled"]
 
     if enabled_scripts:
@@ -2537,6 +3137,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "scripts.inventory",
             "ok",
             f"Found {len(enabled_scripts)} active Luau script(s), {len(disabled_scripts)} disabled",
+            path=str(scripts_dir),
         )
         if not has_enabled_luau_plugin:
             expected_luau = "vise-luau.asi" if platform == "windows" else "libvise-luau.so"
@@ -2545,6 +3146,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "warn",
                 f"Active Luau scripts found, but no enabled Luau plugin ({expected_luau}) exporting vise_luau_watch_directory",
                 f"Install or enable {expected_luau} so scripts/*.luau will execute.",
+                path=str(plugins_dir),
             )
         if not cfg["enable_luau_watch"]:
             add_check(
@@ -2552,15 +3154,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "warn",
                 "Active Luau scripts found, but enable_luau_watch=false in vise.ini",
                 "Set enable_luau_watch = true in vise.ini to run scripts automatically.",
+                path=str(ini_path),
             )
-        if len(enabled_scripts) > effective_max_scripts:
+        if len(regular_enabled_scripts) > effective_max_scripts:
             add_check(
                 "scripts.count_limit",
                 "warn",
-                f"{len(enabled_scripts)} active Luau scripts exceed the watcher limit of {effective_max_scripts}",
+                f"{len(regular_enabled_scripts)} active Luau scripts exceed the watcher limit of {effective_max_scripts}",
                 "Disable unused scripts with 'vise-manage scripts disable <name> --target <runner_dir>' or raise max_scripts in vise.ini.",
+                path=str(scripts_dir),
             )
         for s in enabled_scripts:
+            if s.get("broken_symlink"):
+                add_check(
+                    f"script.{s['name']}.symlink",
+                    "error",
+                    f"Script '{s['name']}' is a broken symlink (rejected by DirectoryWatch)",
+                    f"Remove the broken symlink '{s['path']}' or replace it with a regular .luau file.",
+                    path=s["path"],
+                )
+                continue
+            if s.get("is_symlink"):
+                add_check(
+                    f"script.{s['name']}.symlink",
+                    "warn",
+                    f"Script '{s['name']}' is a symlink; DirectoryWatch skips symlinked .luau scripts",
+                    f"Replace the symlink '{s['path']}' with a regular .luau file inside scripts/.",
+                    path=s["path"],
+                )
             if s["over_size_limit"]:
                 add_check(
                     f"script.{s['name']}",
@@ -2573,12 +3194,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         f"Trim script size below {effective_max_source_bytes:,} bytes, split shared code into "
                         "scripts/lib/, or raise max_source_bytes in vise.ini."
                     ),
+                    path=s["path"],
+                )
+            broken_reqs = s.get("broken_requires") or []
+            if broken_reqs:
+                summary_parts = [
+                    f"line {r['line']}: require('{r['target']}') ({r['reason']})"
+                    for r in broken_reqs[:5]
+                ]
+                extra = f" (+{len(broken_reqs) - 5} more)" if len(broken_reqs) > 5 else ""
+                add_check(
+                    f"script.{s['name']}.require",
+                    "error",
+                    (
+                        f"Script '{s['name']}' has {len(broken_reqs)} broken require() target(s): "
+                        + "; ".join(summary_parts)
+                        + extra
+                    ),
+                    broken_reqs[0]["fix"],
+                    path=s["path"],
                 )
     else:
         add_check(
             "scripts.inventory",
             "ok",
             f"No active Luau scripts ({len(disabled_scripts)} disabled)",
+            path=str(scripts_dir),
         )
 
     legacy_demos: List[str] = []
@@ -2976,6 +3617,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "ok": cfg_result.ok,
             "values": cfg_result.config,
             "errors": cfg_result.errors,
+            "duplicate_keys": cfg_result.duplicate_keys,
             "clamped_limits": cfg_result.clamped_limits,
         },
         "profiles": {
@@ -2986,6 +3628,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "natives_catalog": nat_data if nat_ok else None,
         },
         "plugins": plugins,
+        "plugins_layout": plugins_layout,
         "scripts": scripts,
         "lib_dir": lib_dir_info,
         "lib_modules": lib_modules,
