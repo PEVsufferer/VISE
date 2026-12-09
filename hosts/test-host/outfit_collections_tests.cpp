@@ -188,6 +188,46 @@ bool test_fault_disables()
     return true;
 }
 
+// A core restart inside the same game builds a new state; the latch it is
+// given keeps the native off after a fault, and a fresh latch starts it on.
+bool test_fault_latch_outlives_the_state()
+{
+#if defined(_WIN32) && defined(_MSC_VER)
+    reset_fake();
+    std::atomic<bool> latch{false};
+    {
+        OutfitCollectionsNative first;
+        make_native(first);
+        first.fault_latch = &latch;
+        g_fake.fault = true;
+        NativeCallContext ctx;
+        push_call(ctx, 1);
+        CHECK(outfit_collection_load_native(&first, ctx) == VISE_ERR_INTERNAL);
+        CHECK(latch.load());
+    }
+
+    reset_fake();
+    OutfitCollectionsNative restarted;
+    make_native(restarted);
+    restarted.fault_latch = &latch;
+    NativeCallContext again;
+    push_call(again, 1);
+    CHECK(outfit_collection_load_native(&restarted, again) == VISE_ERR_UNAVAILABLE);
+    CHECK(g_fake.calls == 0);
+
+    reset_fake();
+    std::atomic<bool> fresh{false};
+    OutfitCollectionsNative first_boot;
+    make_native(first_boot);
+    first_boot.fault_latch = &fresh;
+    NativeCallContext ok;
+    push_call(ok, 1);
+    CHECK(outfit_collection_load_native(&first_boot, ok) == VISE_OK);
+    CHECK(g_fake.calls == 1);
+#endif
+    return true;
+}
+
 bool test_resolve()
 {
     OutfitCollectionsHook hook{};
@@ -241,6 +281,7 @@ int main()
         {"wrong_thread", test_wrong_thread},
         {"not_set_up", test_not_set_up},
         {"fault_disables", test_fault_disables},
+        {"fault_latch_outlives_the_state", test_fault_latch_outlives_the_state},
         {"resolve", test_resolve},
         {"from_located", test_from_located},
     };

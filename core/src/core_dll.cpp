@@ -681,6 +681,10 @@ std::string offer_interaction_text(const vise::core::InteractionTextHook& hook,
     return {};
 }
 
+// VISE::_LOAD_OUTFIT_COLLECTION's fault latch: one for the whole process, so a
+// core restart inside the same game keeps the native off after a fault.
+std::atomic<bool> g_outfit_collections_faulted{false};
+
 // VISE::_LOAD_OUTFIT_COLLECTION turns itself off after a fault; this says so.
 void log_outfit_collections_fault(const void* target,
                                   const vise::core::FaultReport& report) noexcept
@@ -712,6 +716,7 @@ std::string offer_outfit_collections(const vise::core::OutfitCollectionsHook& ho
     }
     state.thread_ready = &has_valid_title_thread_tls;
     state.on_fault = &log_outfit_collections_fault;
+    state.fault_latch = &g_outfit_collections_faulted;
     if (registry.contains(vise::core::outfit_collection_load_native_hash) ||
         registry.register_native(vise::core::outfit_collection_load_native_hash,
                                  &vise::core::outfit_collection_load_native, &state,

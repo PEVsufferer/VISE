@@ -727,9 +727,23 @@ local function release(coll: number)
     vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
 end
 
+type Loading = { coll: number, req: string?, waited: number }
+
 local GIVE_UP_S = 5 -- seconds a load may take before the copy is let go
 local kept: number? = nil -- the copy: an outfit collection
-local loading: { coll: number, req: string?, waited: number }? = nil
+local loading: Loading? = nil
+
+-- One look at a load: true once the copy is on the player.
+local function poll(l: Loading): boolean
+    -- The request: 12 bytes, carried as a 16-byte "h" value.
+    local req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
+    l.req = req
+    if not vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", req) then
+        return false
+    end
+    vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", player(), req, false)
+    return true
+end
 
 -- A reload or removal drops these variables, so let the copy go with them.
 vise.on_unload(function(reason: string)
@@ -778,23 +792,26 @@ vise.on_tick(function(dt: number)
     if l == nil then
         return
     end
-    -- The request: 12 bytes, carried as a 16-byte "h" value.
-    l.req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
     l.waited += dt
-    if vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", l.req) then
-        vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", player(), l.req, false)
-        release(l.coll)
-        loading = nil
-    elseif l.waited > GIVE_UP_S then
-        vise.log("the copy did not load in time")
-        release(l.coll)
-        loading = nil
+    -- An error in a tick handler turns the handler off for good, so the load is
+    -- polled under pcall: on an error the copy is let go and the keys keep working.
+    local ok, done = pcall(poll, l)
+    if ok and not done and l.waited <= GIVE_UP_S then
+        return -- still loading
     end
+    if not ok then
+        vise.log("the copy could not be put on: " .. tostring(done))
+    elseif not done then
+        vise.log("the copy did not load in time")
+    end
+    pcall(release, l.coll)
+    loading = nil
 end)
 ```
 
 - It returns `true` when the game took the load, and `false` for a handle that is not a live collection with something in it.
 - In game 1.0.2.1 the request was ready on the same tick and streamed in within one to four ticks. The example gives up after five seconds and releases the collection, so a load that never finishes doesn't block the keys.
+- VISE turns a tick handler off for good when it raises, so the example polls under `pcall`: when a native call fails, it logs why, releases the collection and keeps listening for the keys.
 - A collection you made stays alive until you release it, even when the script that made it reloads, so the example releases its copy in `vise.on_unload` as well.
 - `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` is the apply native's name in VISE's native map (other tools call it `APPLY_OUTFIT_REQUEST_TO_PED`). Its last argument was `false` in every test.
 - Release a collection you made only after the ped is dressed: releasing it drops its request.

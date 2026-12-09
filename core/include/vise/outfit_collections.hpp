@@ -68,6 +68,11 @@ struct OutfitCollectionsNative {
     void (*on_fault)(const void* target, const FaultReport& report) noexcept = nullptr;
     // Set after a fault: the native then refuses every call.
     std::atomic<bool> disabled{false};
+    // Optional, and outlives this state: a fault sets it too, and while it is
+    // set this state refuses every call as well. The core points it at one
+    // flag for the whole process, so a vise_core_shutdown() and a new
+    // vise_core_bootstrap() inside the same game keep a faulted native off.
+    std::atomic<bool>* fault_latch = nullptr;
 };
 
 vise_status_t outfit_collection_load_native(void* user, NativeCallContext& ctx) noexcept;

@@ -40,7 +40,8 @@ vise_status_t outfit_collection_load_native(void* user, NativeCallContext& ctx) 
     auto* const native = static_cast<OutfitCollectionsNative*>(user);
     if (!native || !native->thread_ready || !native->game.request)
         return VISE_ERR_INTERNAL;
-    if (native->disabled.load(std::memory_order_acquire))
+    if (native->disabled.load(std::memory_order_acquire) ||
+        (native->fault_latch && native->fault_latch->load(std::memory_order_acquire)))
         return VISE_ERR_UNAVAILABLE;
     if (ctx.arg_count != outfit_collection_load_native_args)
         return VISE_ERR_INVALID_ARG;
@@ -51,6 +52,8 @@ vise_status_t outfit_collection_load_native(void* user, NativeCallContext& ctx) 
     const FaultReport report = invoke_guarded(request_thunk, &call);
     if (report.faulted) {
         native->disabled.store(true, std::memory_order_release);
+        if (native->fault_latch)
+            native->fault_latch->store(true, std::memory_order_release);
         if (native->on_fault)
             native->on_fault(reinterpret_cast<const void*>(native->game.request), report);
         return VISE_ERR_INTERNAL;
