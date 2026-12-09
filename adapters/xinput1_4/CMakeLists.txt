@@ -29,6 +29,18 @@ if(WIN32 AND BUILD_TESTING)
         target_compile_options(vise_xinput_proxy_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
+    add_executable(vise_xinput_pad_merge_tests
+        tests/pad_merge_tests.cpp
+    )
+    target_compile_features(vise_xinput_pad_merge_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_xinput_pad_merge_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_xinput_pad_merge_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME vise.adapter.xinput_pad_merge COMMAND vise_xinput_pad_merge_tests)
+    set_tests_properties(vise.adapter.xinput_pad_merge PROPERTIES TIMEOUT 10)
+
     add_test(NAME vise.adapter.xinput_proxy
         COMMAND vise_xinput_proxy_tests "$<TARGET_FILE:vise_adapter_xinput1_4>")
     set_tests_properties(vise.adapter.xinput_proxy PROPERTIES

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -1987,6 +1989,292 @@ class ViseManageTests(unittest.TestCase):
             self.assertNotIn("ancient fault", fault_checks["log.runtime_health"]["message"])
             self.assertEqual(faulted["status"], "warnings")
 
+
+    def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            # 1. Duplicate keys (case-insensitive) warn without failing exit code when values are valid.
+            (target / "vise.ini").write_text(
+                "[vise]\n"
+                "tick_hz = 60\n"
+                "TICK_HZ = 120\n"
+                "poll_interval_ms = 25\n"
+                "enable_overlay = false\n",
+                encoding="utf-8",
+            )
+            res_dup = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_dup.returncode, 0, res_dup.stdout + res_dup.stderr)
+            rep_dup = json.loads(res_dup.stdout)
+            self.assertEqual(rep_dup["status"], "warnings")
+            self.assertEqual(len(rep_dup["config"]["duplicate_keys"]), 1)
+            dup_chk = next(c for c in rep_dup["checks"] if c["id"] == "config.vise_ini.duplicate_key.tick_hz")
+            self.assertEqual(dup_chk["severity"], "warn")
+            self.assertEqual(dup_chk["status"], "warn")
+            self.assertEqual(dup_chk["path"], str(target / "vise.ini"))
+            self.assertIn("duplicate", dup_chk["message"].lower())
+            self.assertTrue(dup_chk["fix"])
+
+            # 2. Unknown section, unknown keys with typo suggestions, invalid types, and out-of-range bounds.
+            (target / "vise.ini").write_text(
+                "[luau]\n"
+                "tick_rate = 60\n"
+                "max_script_bytes = 65536\n"
+                "instruction_limit = 500000\n"
+                "[vise]\n"
+                "tick_hz = fast\n"
+                "poll_interval_ms = 2\n"
+                "log_level = verbose\n"
+                "enable_overlay = maybe\n"
+                "max_source_bytes = 2048\n"
+                "max_storage_bytes = huge\n",
+                encoding="utf-8",
+            )
+            res_bad = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_bad.returncode, 1)
+            rep_bad = json.loads(res_bad.stdout)
+            self.assertEqual(rep_bad["status"], "unhealthy")
+            self.assertFalse(rep_bad["config"]["ok"])
+            ini_checks = [c for c in rep_bad["checks"] if c["id"] == "config.vise_ini"]
+            self.assertGreaterEqual(len(ini_checks), 10)
+            for chk in ini_checks:
+                self.assertEqual(chk["severity"], "error")
+                self.assertEqual(chk["path"], str(target / "vise.ini"))
+                self.assertTrue(chk["fix"])
+
+            combined_fixes = "\n".join(c["fix"] for c in ini_checks)
+            combined_msgs = "\n".join(c["message"] for c in ini_checks)
+            self.assertIn("core_config.cpp", combined_fixes)
+            self.assertIn("tick_hz", combined_fixes)
+            self.assertIn("max_source_bytes", combined_fixes)
+            self.assertIn("instruction_limit", combined_msgs)
+            self.assertIn("invalid integer for tick_hz", combined_msgs)
+            self.assertIn("poll_interval_ms=2 is out of range [5, 1000]", combined_msgs)
+            self.assertIn("invalid log_level", combined_msgs)
+            self.assertIn("invalid boolean for enable_overlay", combined_msgs)
+            self.assertIn("invalid integer for max_storage_bytes", combined_msgs)
+
+            # 3. Embedded NUL byte rejected like core_config.cpp.
+            (target / "vise.ini").write_bytes(b"[vise]\ntick_hz = 60\x00\n")
+            res_nul = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_nul.returncode, 1)
+            rep_nul = json.loads(res_nul.stdout)
+            nul_chk = next(c for c in rep_nul["checks"] if c["id"] == "config.vise_ini")
+            self.assertEqual(nul_chk["severity"], "error")
+            self.assertIn("NUL", nul_chk["message"])
+            self.assertEqual(nul_chk["path"], str(target / "vise.ini"))
+            self.assertTrue(nul_chk["fix"])
+
+    def test_doctor_plugin_conflicts_broken_symlinks_and_zero_byte_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            plugins_dir = target / "plugins"
+            disabled_dir = plugins_dir / ".disabled"
+            disabled_dir.mkdir(exist_ok=True)
+
+            valid_pe = build_minimal_pe64(["vise_plugin_init", "vise_plugin_shutdown"])
+            valid_elf = build_minimal_elf64(["vise_plugin_init", "vise_plugin_shutdown"])
+
+            # Case-insensitive colliding .asi basenames (same extension -> error)
+            (plugins_dir / "MyMod.asi").write_bytes(valid_pe)
+            (plugins_dir / "mymod.asi").write_bytes(valid_pe)
+
+            # Cross-extension basename collision (.asi + .so -> warn)
+            (plugins_dir / "crossmod.asi").write_bytes(valid_pe)
+            (plugins_dir / "crossmod.so").write_bytes(valid_elf)
+
+            # Enabled + disabled duplicate name collision (warn)
+            (disabled_dir / "vise-menu.asi").write_bytes(valid_pe)
+
+            # Zero-byte active & disabled plugin binaries
+            (plugins_dir / "empty_mod.asi").write_bytes(b"")
+            (disabled_dir / "empty_disabled.asi").write_bytes(b"")
+
+            # Broken symlinks in plugins/ (error) and plugins/.disabled/ (warn)
+            os.symlink(str(root / "nonexistent_plugin.asi"), plugins_dir / "dead_link.asi")
+            os.symlink(str(root / "nonexistent_disabled.asi"), disabled_dir / "dead_disabled.asi")
+
+            res = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res.returncode, 1)
+            report = json.loads(res.stdout)
+            checks = {c["id"]: c for c in report["checks"]}
+
+            # Case-insensitive same-extension collision
+            self.assertEqual(checks["plugins.conflict.basename.mymod"]["severity"], "error")
+            self.assertEqual(checks["plugins.conflict.basename.mymod"]["path"], str(plugins_dir))
+            self.assertIn("MyMod.asi", checks["plugins.conflict.basename.mymod"]["message"])
+            self.assertIn("mymod.asi", checks["plugins.conflict.basename.mymod"]["message"])
+            self.assertTrue(checks["plugins.conflict.basename.mymod"]["fix"])
+
+            # Cross-extension basename collision
+            self.assertEqual(checks["plugins.conflict.basename.crossmod"]["severity"], "warn")
+            self.assertEqual(checks["plugins.conflict.basename.crossmod"]["path"], str(plugins_dir))
+            self.assertTrue(checks["plugins.conflict.basename.crossmod"]["fix"])
+
+            # Enabled + disabled collision
+            self.assertEqual(checks["plugins.conflict.enabled_disabled.vise-menu.asi"]["severity"], "warn")
+            self.assertEqual(
+                checks["plugins.conflict.enabled_disabled.vise-menu.asi"]["path"],
+                str(disabled_dir / "vise-menu.asi"),
+            )
+            self.assertTrue(checks["plugins.conflict.enabled_disabled.vise-menu.asi"]["fix"])
+
+            # Zero-byte binaries
+            self.assertEqual(checks["plugins.zero_byte.empty_mod.asi"]["severity"], "error")
+            self.assertEqual(checks["plugins.zero_byte.empty_mod.asi"]["path"], str(plugins_dir / "empty_mod.asi"))
+            self.assertTrue(checks["plugins.zero_byte.empty_mod.asi"]["fix"])
+            self.assertEqual(checks["plugins.zero_byte.disabled.empty_disabled.asi"]["severity"], "warn")
+            self.assertEqual(
+                checks["plugins.zero_byte.disabled.empty_disabled.asi"]["path"],
+                str(disabled_dir / "empty_disabled.asi"),
+            )
+
+            # Broken symlinks
+            self.assertEqual(checks["plugins.broken_symlink.dead_link.asi"]["severity"], "error")
+            self.assertEqual(
+                checks["plugins.broken_symlink.dead_link.asi"]["path"],
+                str(plugins_dir / "dead_link.asi"),
+            )
+            self.assertTrue(checks["plugins.broken_symlink.dead_link.asi"]["fix"])
+            self.assertEqual(checks["plugins.broken_symlink.disabled.dead_disabled.asi"]["severity"], "warn")
+
+            # Structured plugins_layout summary
+            layout = report["plugins_layout"]
+            self.assertEqual(len(layout["broken_symlinks"]), 2)
+            self.assertEqual(len(layout["zero_byte_plugins"]), 2)
+            self.assertEqual(len(layout["basename_conflicts"]), 2)
+            self.assertEqual(len(layout["enabled_disabled_conflicts"]), 1)
+
+    def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            scripts_dir = target / "scripts"
+            lib_dir = scripts_dir / "lib"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "good_helper.luau").write_text("return { ok = true }\n", encoding="utf-8")
+
+            # Valid require() + commented-out require() should produce zero require errors.
+            (scripts_dir / "clean_req.luau").write_text(
+                '-- local nope = require("commented_missing")\n'
+                '--[[ local also_nope = require("block_comment_missing") ]]\n'
+                'local H = require("good_helper")\n'
+                'vise.log(tostring(H.ok))\n',
+                encoding="utf-8",
+            )
+
+            # Oversized script exceeding 65,536 B watcher cap.
+            (scripts_dir / "oversized_script.luau").write_text(
+                "-- " + ("X" * 70000) + "\nvise.log('big')\n",
+                encoding="utf-8",
+            )
+
+            # Broken local require() targets (missing module + unsafe traversal).
+            (scripts_dir / "broken_req.luau").write_text(
+                'local A = require("does_not_exist")\n'
+                'local B = require("../escape")\n',
+                encoding="utf-8",
+            )
+
+            # Valid symlinked script (DirectoryWatch skips symlinks -> warn) and broken symlink (-> error).
+            external_script = root / "external_mod.luau"
+            external_script.write_text("vise.log('ext')\n", encoding="utf-8")
+            os.symlink(str(external_script), scripts_dir / "linked_mod.luau")
+            os.symlink(str(root / "missing_script.luau"), scripts_dir / "dead_link.luau")
+
+            res = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res.returncode, 1)
+            report = json.loads(res.stdout)
+            checks = {c["id"]: c for c in report["checks"]}
+
+            # Clean script with valid require() and commented require() has no require error.
+            self.assertNotIn("script.clean_req.luau.require", checks)
+
+            # Oversized script flagged with path and fix hint.
+            oversized_chk = checks["script.oversized_script.luau"]
+            self.assertEqual(oversized_chk["severity"], "warn")
+            self.assertEqual(oversized_chk["path"], str(scripts_dir / "oversized_script.luau"))
+            self.assertIn("65536", oversized_chk["message"])
+            self.assertTrue(oversized_chk["fix"])
+
+            # Broken local require() targets flagged as error with path and fix hint.
+            req_chk = checks["script.broken_req.luau.require"]
+            self.assertEqual(req_chk["severity"], "error")
+            self.assertEqual(req_chk["path"], str(scripts_dir / "broken_req.luau"))
+            self.assertIn("does_not_exist", req_chk["message"])
+            self.assertIn("../escape", req_chk["message"])
+            self.assertTrue(req_chk["fix"])
+            broken_script_rec = next(s for s in report["scripts"] if s["name"] == "broken_req.luau")
+            self.assertEqual(len(broken_script_rec["broken_requires"]), 2)
+
+            # Symlinked scripts flagged accurately.
+            sym_chk = checks["script.linked_mod.luau.symlink"]
+            self.assertEqual(sym_chk["severity"], "warn")
+            self.assertEqual(sym_chk["path"], str(scripts_dir / "linked_mod.luau"))
+            self.assertIn("DirectoryWatch", sym_chk["message"])
+            self.assertTrue(sym_chk["fix"])
+
+            dead_sym_chk = checks["script.dead_link.luau.symlink"]
+            self.assertEqual(dead_sym_chk["severity"], "error")
+            self.assertEqual(dead_sym_chk["path"], str(scripts_dir / "dead_link.luau"))
+            self.assertTrue(dead_sym_chk["fix"])
+
+            # Symlinked scripts/ directory itself flagged as error.
+            real_scripts = root / "real_scripts_dir"
+            real_scripts.mkdir()
+            shutil.rmtree(scripts_dir)
+            os.symlink(str(real_scripts), scripts_dir)
+            res_dir_sym = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_dir_sym.returncode, 1)
+            rep_dir_sym = json.loads(res_dir_sym.stdout)
+            dir_sym_checks = {c["id"]: c for c in rep_dir_sym["checks"]}
+            self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["severity"], "error")
+            self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["path"], str(scripts_dir))
+            self.assertTrue(dir_sym_checks["scripts.dir_symlink"]["fix"])
+
+    def test_doctor_json_checks_always_include_severity_and_actionable_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+            res = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            report = json.loads(res.stdout)
+            self.assertTrue(report["checks"])
+            for chk in report["checks"]:
+                self.assertIn(chk["severity"], ("ok", "warn", "error"))
+                self.assertEqual(chk["severity"], chk["status"])
+                self.assertTrue(chk["id"])
+                self.assertTrue(chk["message"])
+                if chk["severity"] != "ok":
+                    self.assertTrue(chk.get("fix"), f"missing fix hint on {chk['id']}")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

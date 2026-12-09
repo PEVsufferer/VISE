@@ -78,6 +78,11 @@ using GetSuppressMaskFn = std::uint32_t(__cdecl*)(void);
 using GetRawStateFn = DWORD(WINAPI*)(DWORD, void*);
 using SetVirtualPadFn = void(__cdecl*)(const XInputGamepadRaw*, std::int32_t);
 using HasPhysicalPadFn = std::int32_t(__cdecl*)(std::uint32_t);
+using SetVirtualPadModeFn = std::int32_t(__cdecl*)(std::uint32_t);
+using GetVirtualPadModeFn = std::uint32_t(__cdecl*)(void);
+
+constexpr std::uint32_t kVirtualPadModeFallback = 0u;
+constexpr std::uint32_t kVirtualPadModeMerge = 1u;
 
 constexpr std::uint16_t kBtnDpadUp = 0x0001u;
 constexpr std::uint16_t kBtnDpadDown = 0x0002u;
@@ -182,6 +187,8 @@ int main(int argc, char** argv)
     GetRawStateFn get_raw_state = nullptr;
     SetVirtualPadFn set_virtual_pad = nullptr;
     HasPhysicalPadFn has_physical_pad = nullptr;
+    SetVirtualPadModeFn set_virtual_pad_mode = nullptr;
+    GetVirtualPadModeFn get_virtual_pad_mode = nullptr;
 
     if (!resolve_export(proxy.handle, "XInputGetState", get_state) ||
         !resolve_export(proxy.handle, "XInputSetState", set_state) ||
@@ -194,7 +201,9 @@ int main(int argc, char** argv)
         !resolve_export(proxy.handle, "vise_xinput_get_suppress_mask", get_suppress_mask) ||
         !resolve_export(proxy.handle, "vise_xinput_get_raw_state", get_raw_state) ||
         !resolve_export(proxy.handle, "vise_xinput_set_virtual_pad", set_virtual_pad) ||
-        !resolve_export(proxy.handle, "vise_xinput_has_physical_pad", has_physical_pad)) {
+        !resolve_export(proxy.handle, "vise_xinput_has_physical_pad", has_physical_pad) ||
+        !resolve_export(proxy.handle, "vise_xinput_set_virtual_pad_mode", set_virtual_pad_mode) ||
+        !resolve_export(proxy.handle, "vise_xinput_get_virtual_pad_mode", get_virtual_pad_mode)) {
         return fail("missing expected named export on xinput1_4.dll");
     }
 
@@ -252,6 +261,17 @@ int main(int argc, char** argv)
         }
     }
 
+    // 1b. Virtual pad mode: fallback by default, merge on request, unknown modes refused.
+    if (get_virtual_pad_mode() != kVirtualPadModeFallback)
+        return fail("the virtual pad mode must start as 0 (fallback: a real pad on slot 0 wins)");
+    if (set_virtual_pad_mode(2u) != 0 || get_virtual_pad_mode() != kVirtualPadModeFallback)
+        return fail("vise_xinput_set_virtual_pad_mode must refuse unknown modes and change nothing");
+    if (set_virtual_pad_mode(kVirtualPadModeMerge) != 1 || get_virtual_pad_mode() != kVirtualPadModeMerge)
+        return fail("vise_xinput_set_virtual_pad_mode(1) must switch to merge mode");
+    if (set_virtual_pad_mode(kVirtualPadModeFallback) != 1 ||
+        get_virtual_pad_mode() != kVirtualPadModeFallback)
+        return fail("vise_xinput_set_virtual_pad_mode(0) must switch back to fallback mode");
+
     // 2. Detect whether a real physical controller is plugged into slot 0 on this host.
     XInputStateRaw probe{};
     const DWORD raw_slot0 = get_raw_state(0u, &probe);
@@ -262,6 +282,28 @@ int main(int argc, char** argv)
             return fail("vise_xinput_has_physical_pad(0) must report 1 after physical ERROR_SUCCESS");
         }
         std::printf("note: physical controller detected on slot 0; verifying physical priority & suppress mask\n");
+
+        // Merge mode adds the virtual pad to the real one: X and a pulled right trigger
+        // show whatever the real pad does.
+        XInputGamepadRaw merge_pad{};
+        merge_pad.wButtons = kBtnX;
+        merge_pad.bRightTrigger = 200u;
+        set_virtual_pad(&merge_pad, 1);
+        set_virtual_pad_mode(kVirtualPadModeMerge);
+        XInputStateRaw merged{};
+        if (get_state(0u, &merged) != ERROR_SUCCESS || (merged.Gamepad.wButtons & kBtnX) == 0u ||
+            merged.Gamepad.bRightTrigger < 200u) {
+            return fail("merge mode must add the virtual pad to the real pad on slot 0");
+        }
+        merge_pad.wButtons = kBtnY;
+        set_virtual_pad(&merge_pad, 1);
+        XInputStateRaw merged_next{};
+        if (get_state(0u, &merged_next) != ERROR_SUCCESS || (merged_next.Gamepad.wButtons & kBtnY) == 0u ||
+            merged_next.dwPacketNumber == merged.dwPacketNumber) {
+            return fail("in merge mode a virtual pad change must show and advance dwPacketNumber");
+        }
+        set_virtual_pad_mode(kVirtualPadModeFallback);
+        set_virtual_pad(nullptr, 0);
     } else {
         if (has_physical_pad(0u) != 0) {
             return fail("vise_xinput_has_physical_pad(0) must report 0 when no physical controller is connected");
@@ -328,6 +370,15 @@ int main(int argc, char** argv)
         if (get_state(0u, &st_same) != ERROR_SUCCESS || st_same.dwPacketNumber != pkt1) {
             return fail("dwPacketNumber must remain stable when virtual pad state is unchanged");
         }
+
+        // Merge mode with no real pad on slot 0 returns the virtual pad alone.
+        set_virtual_pad_mode(kVirtualPadModeMerge);
+        XInputStateRaw st_merge_alone{};
+        if (get_state(0u, &st_merge_alone) != ERROR_SUCCESS || st_merge_alone.Gamepad.wButtons != kBtnX ||
+            st_merge_alone.Gamepad.bRightTrigger != 0u || st_merge_alone.Gamepad.sThumbLX != 0) {
+            return fail("merge mode with an empty slot 0 must return the virtual pad alone");
+        }
+        set_virtual_pad_mode(kVirtualPadModeFallback);
 
         XInputGamepadRaw full_pad{};
         full_pad.wButtons = static_cast<std::uint16_t>(kBtnA | kBtnY | kBtnDpadUp | kBtnGuide);
@@ -513,6 +564,12 @@ int main(int argc, char** argv)
             return fail("XInputGetCapabilities(0) must return ERROR_DEVICE_NOT_CONNECTED after disabling virtual pad");
         if (set_state(0u, &vib) != ERROR_DEVICE_NOT_CONNECTED)
             return fail("XInputSetState(0) must return ERROR_DEVICE_NOT_CONNECTED after disabling virtual pad");
+
+        // Merge mode does not connect an empty slot 0 by itself.
+        set_virtual_pad_mode(kVirtualPadModeMerge);
+        if (get_state(0u, &st) != ERROR_DEVICE_NOT_CONNECTED)
+            return fail("merge mode with the virtual pad off must leave an empty slot 0 disconnected");
+        set_virtual_pad_mode(kVirtualPadModeFallback);
     }
 
     // 9. Suppress mask round-trip always works even if physical pad is present.

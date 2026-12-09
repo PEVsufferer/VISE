@@ -2354,6 +2354,88 @@ bool runtime_diagnostics_and_telemetry()
         host.plugin.stop();
     }
 
+    // Part 3b2: game code reads and writes vector out-params with aligned 16-byte moves
+    // (movaps), so every buf argument reaches the native 16-byte aligned, whatever the size of
+    // the Luau buffer, and what the native wrote there is in the Luau buffer afterwards. One
+    // buffer passed twice is one address, as it always was.
+    {
+        struct AlignSeen {
+            unsigned calls = 0;
+            unsigned misaligned = 0;
+            unsigned twice_calls = 0;
+            unsigned twice_apart = 0;
+        } aligned_seen;
+        auto mock_aligned = [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+            auto& s = *static_cast<AlignSeen*>(u);
+            ++s.calls;
+            const auto vec_addr = static_cast<std::uintptr_t>(ctx.arg_u64(0));
+            const auto word_addr = static_cast<std::uintptr_t>(ctx.arg_u64(1));
+            if ((vec_addr & 15u) != 0u || (word_addr & 15u) != 0u) {
+                ++s.misaligned;
+                return VISE_OK;
+            }
+            auto* vec = reinterpret_cast<float*>(vec_addr);
+            const float in = vec[0];
+            vec[0] = in + 1.0f;
+            vec[1] = 2.0f;
+            vec[2] = 3.0f;
+            vec[3] = 0.0f;
+            *reinterpret_cast<uint32_t*>(word_addr) = 0xABCD1234u;
+            return VISE_OK;
+        };
+        // Writes through its first argument only.
+        auto mock_twice = [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+            auto& s = *static_cast<AlignSeen*>(u);
+            ++s.twice_calls;
+            const auto first = static_cast<std::uintptr_t>(ctx.arg_u64(0));
+            if (first != static_cast<std::uintptr_t>(ctx.arg_u64(1)))
+                ++s.twice_apart;
+            *reinterpret_cast<float*>(first) = 7.0f;
+            return VISE_OK;
+        };
+
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(0x3434343434343434ULL, mock_aligned, &aligned_seen,
+                                  "TEST::ALIGNED_OUT") == VISE_OK);
+        CHECK(reg.register_native(0x3535353535353535ULL, mock_twice, &aligned_seen,
+                                  "TEST::SAME_TWICE") == VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.on_tick(function()
+                for _, size in { 16, 20, 24, 28, 32, 40, 1500 } do
+                    local v = buffer.create(size)
+                    local w = buffer.create(4)
+                    buffer.writef32(v, 0, 41)
+                    if size > 16 then
+                        buffer.writeu8(v, 16, 0x5A)
+                    end
+                    vise.native.call("TEST::ALIGNED_OUT", "buf,buf->", v, w)
+                    assert(buffer.readf32(v, 0) == 42 and buffer.readf32(v, 4) == 2 and buffer.readf32(v, 8) == 3)
+                    assert(buffer.readu32(w, 0) == 0xABCD1234)
+                    if size > 16 then
+                        assert(buffer.readu8(v, 16) == 0x5A)
+                    end
+                end
+                for _, size in { 16, 20, 24 } do
+                    local v = buffer.create(size)
+                    vise.native.call("TEST::SAME_TWICE", "buf,buf->", v, v)
+                    assert(buffer.readf32(v, 0) == 7)
+                end
+                vise.log("native_buf_aligned_ok")
+            end)
+        )") == VISE_OK);
+
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.last_info() == "native_buf_aligned_ok");
+        CHECK(aligned_seen.calls == 7u && aligned_seen.misaligned == 0u);
+        CHECK(aligned_seen.twice_calls == 3u && aligned_seen.twice_apart == 0u);
+        host.plugin.stop();
+    }
+
 #if defined(_WIN32) || defined(__linux__)
     // Part 3c: str arguments pass a private NUL-terminated copy of a Luau string; str returns
     // read the C string a native points at, and answer nil when there is none to read.

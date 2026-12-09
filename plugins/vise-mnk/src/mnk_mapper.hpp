@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 namespace vise_mnk {
 
@@ -93,6 +94,20 @@ struct MnkInputSnapshot {
     bool key_left = false;
     bool key_right = false;
 };
+
+// The pad a bridge's virtual controller sends while vise-mnk is idle (disabled in
+// vise-menu or vise-mnk.ini, or standing aside for a physical controller). Once the
+// virtual controller has been plugged in, it is never unplugged mid-session: when it is
+// the game's only controller, unplugging it pauses the game with "controller
+// disconnected". It stays connected at rest instead. A physical controller still takes
+// over: the XInput proxy prefers a real pad on slot 0, and SDL runners join pads, to
+// which a pad at rest adds nothing. `nullopt` leaves a never-plugged bridge untouched.
+[[nodiscard]] constexpr std::optional<VirtualGamepad> idle_virtual_pad(bool was_plugged_in) noexcept {
+    if (!was_plugged_in) {
+        return std::nullopt;
+    }
+    return VirtualGamepad{};
+}
 
 class MnkMapper {
 public:

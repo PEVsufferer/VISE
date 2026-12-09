@@ -77,6 +77,23 @@ In `vise-mnk.asi`, **`X` (and `Space`) maps strictly to Xbox `X` (`0x4000`)** fo
 
 ---
 
+## For Plugin Authors: The XInput Proxy's Virtual Pad
+
+Any plugin can drive the slot-0 virtual pad through `plugins/vise-mnk/src/xinput_bridge.hpp` (`XInputVirtualBridge`) or the proxy's exports directly. By default a real controller on slot 0 wins and the virtual pad only fills an empty slot, which is why `vise-mnk` steps aside when a pad is plugged in. On runners without `SDL3.dll` that means keyboard input is dropped while a controller is connected. A plugin that wants both at once can opt in to merge mode:
+
+| `xinput1_4.dll` export | Bridge method | What it does |
+| :--- | :--- | :--- |
+| `vise_xinput_set_virtual_pad(pad, enabled)` | `set_virtual_pad(pad, enabled)` | Sets or clears the virtual pad on slot 0. |
+| `vise_xinput_set_virtual_pad_mode(mode)` | `set_virtual_pad_merge(merge)` | `0` (default): the real pad wins. `1`: merge, while a real pad is on slot 0 the game reads both, with buttons ORed, the stronger of each trigger, and sticks added and clamped. Returns `0` for an unknown mode. The bridge remembers the request, applies it again on `attach()`, and puts the proxy back to `0` on `detach()`. |
+| `vise_xinput_get_virtual_pad_mode()` | — | The current mode. |
+| `vise_xinput_get_raw_state(slot, state)` | `get_raw_state(slot, out)` | The real pad on a slot, without the virtual pad or the menu's suppress mask, so plugins don't have to load the system `xinput1_4.dll` themselves. |
+| `vise_xinput_has_physical_pad(slot)` | `has_physical_pad(slot)` | Whether a real pad answered on that slot in the last 2 s. |
+| `vise_xinput_get_suppress_mask()` | `suppress_mask()` | Buttons VISE Menu holds back from the game while it is open. |
+
+The menu's suppress mask applies to the merged result too. `vise-mnk` itself keeps the default and still yields to a physical controller.
+
+---
+
 ## Tuning Live In-Game (`vise-menu.asi`)
 
 Press **`F4`** (or **`Insert`**) in-game and open:

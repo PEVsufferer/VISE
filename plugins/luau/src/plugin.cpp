@@ -426,6 +426,8 @@ std::string_view trim_ascii(std::string_view text) noexcept
 //   - v3 / vec3 spans 2 consecutive 64-bit slots (lo = x|y<<32, hi = z|0<<32; 3 Lua numbers).
 //   - buf / buffer (arguments only) is a non-empty Luau buffer; its slot holds the address of
 //     the buffer's bytes, valid for the duration of the call (game strings, structs, out-arrays).
+//     The address is always 16-byte aligned: a buffer whose bytes are not is passed as an
+//     aligned copy that goes back into the buffer after the call.
 //   - str / string is text. As an argument, a Luau string; its slot holds the address of a
 //     private NUL-terminated copy, valid for the duration of the call. As a return, the slot
 //     is read as a `const char*`: a Luau string, or nil when it points at nothing readable.
@@ -1856,8 +1858,41 @@ int Script::native_handle_valid(lua_State* vm)
     return 1;
 }
 
+// Game code reads and writes vector arguments with aligned 16-byte moves (movaps), which
+// fault on anything less, and a Luau buffer's bytes are only 8-byte aligned. A buf argument
+// that is not 16-byte aligned therefore reaches the native as an aligned copy, which goes
+// back into the Luau buffer after the call.
+constexpr std::uintptr_t native_buffer_alignment = 16u;
+
+struct BufferCopies {
+    struct Copy {
+        void* luau = nullptr;
+        const void* passed = nullptr;
+        std::size_t len = 0;
+    };
+    std::array<Copy, VISE_NATIVE_MAX_ARGS> items{};
+    std::size_t count = 0;
+
+    // The copy already made for this buffer, if it came before in the same call: one buffer
+    // passed twice must stay one address, or the second copy would undo writes to the first.
+    [[nodiscard]] const void* find(const void* luau) const noexcept
+    {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (items[i].luau == luau)
+                return items[i].passed;
+        }
+        return nullptr;
+    }
+
+    void copy_back() const noexcept
+    {
+        for (std::size_t i = 0; i < count; ++i)
+            std::memcpy(items[i].luau, items[i].passed, items[i].len);
+    }
+};
+
 void pack_native_args(lua_State* vm, const ParsedSignature& sig, int first_arg,
-                      vise::NativeCall& call)
+                      vise::NativeCall& call, BufferCopies& copies)
 {
     const int provided = lua_gettop(vm) - (first_arg - 1);
     if (provided != static_cast<int>(sig.arg_lua_count)) {
@@ -1977,7 +2012,24 @@ void pack_native_args(lua_State* vm, const ParsedSignature& sig, int first_arg,
             void* bytes = luaL_checkbuffer(vm, arg_idx, &len);
             if (len == 0u || !bytes)
                 luaL_argerror(vm, arg_idx, "buf argument must not be empty");
-            call.push_u64(static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(bytes)));
+            auto address = reinterpret_cast<std::uintptr_t>(bytes);
+            if (const void* copied = copies.find(bytes)) {
+                address = reinterpret_cast<std::uintptr_t>(copied);
+            } else if (address % native_buffer_alignment != 0u) {
+                // The copy is a Luau buffer left on the stack, like a str argument's copy: it
+                // stays alive and in place until the native returns, and it counts against
+                // the script's memory limit.
+                luaL_checkstack(vm, 1, "native buf argument");
+                auto* room = static_cast<char*>(
+                    lua_newbuffer(vm, len + native_buffer_alignment - 1u));
+                address = (reinterpret_cast<std::uintptr_t>(room) + native_buffer_alignment - 1u) &
+                          ~(native_buffer_alignment - 1u);
+                auto* aligned = reinterpret_cast<void*>(address);
+                std::memcpy(aligned, bytes, len);
+                copies.items[copies.count] = {bytes, aligned, len};
+                copies.count += 1u;
+            }
+            call.push_u64(static_cast<uint64_t>(address));
             arg_idx += 1;
             break;
         }
@@ -2096,7 +2148,8 @@ int Script::native_call(lua_State* vm)
         luaL_argerror(vm, 2, parse_err);
 
     vise::NativeCall call{};
-    pack_native_args(vm, sig, 3, call);
+    BufferCopies copies{};
+    pack_native_args(vm, sig, 3, call, copies);
 
     uint64_t hash = 0;
     if (target.size() >= 2u && target[0] == '0' && (target[1] == 'x' || target[1] == 'X')) {
@@ -2114,6 +2167,7 @@ int Script::native_call(lua_State* vm)
         luaL_errorL(vm, "vise.native.call failed: %s", vise_status_name(VISE_ERR_UNAVAILABLE));
 
     const vise_status_t status = self.host_.invoke_native(hash, call);
+    copies.copy_back();
     if (status != VISE_OK)
         luaL_errorL(vm, "vise.native.call failed: %s", vise_status_name(status));
 
@@ -2144,7 +2198,8 @@ int Script::native_interface_call(lua_State* vm)
         luaL_argerror(vm, 3, parse_err);
 
     vise::NativeCall call{};
-    pack_native_args(vm, sig, 4, call);
+    BufferCopies copies{};
+    pack_native_args(vm, sig, 4, call, copies);
 
     if (self.loading_ || (!self.current_ && !self.in_tick_event_)) {
         luaL_errorL(vm, "vise.native.interface_call failed: %s",
@@ -2153,6 +2208,7 @@ int Script::native_interface_call(lua_State* vm)
 
     const vise_status_t status = self.host_.invoke_interface(
         static_cast<uint32_t>(type_id_num), static_cast<uint32_t>(slot_num), call);
+    copies.copy_back();
     if (status != VISE_OK)
         luaL_errorL(vm, "vise.native.interface_call failed: %s", vise_status_name(status));
 
