@@ -76,14 +76,14 @@ enable_luau_watch = true
 
 # Configurable Luau runtime limits (clamped safely on load)
 max_scripts = 16
-max_source_bytes = 131072
+max_source_bytes = 524288
 max_storage_bytes = 131072
 ```
 
 | Key | Default | Allowed Range (Clamped) | Purpose |
 | :--- | :--- | :--- | :--- |
 | `max_scripts` | `8` | `1 .. 64` | Maximum watched `.luau` scripts loaded concurrently |
-| `max_source_bytes` | `65536` (64 KiB) | `4096 .. 1048576` (4 KiB .. 1 MiB) | Max UTF-8 source size per `.luau` script or `require()` module |
+| `max_source_bytes` | `262144` (256 KiB) | `4096 .. 1048576` (4 KiB .. 1 MiB) | Max UTF-8 source size per `.luau` script or `require()` module |
 | `max_storage_bytes` | `65536` (64 KiB) | `4096 .. 1048576` (4 KiB .. 1 MiB) | Max JSON size per script's `vise.storage` KV store |
 
 Out-of-range values are automatically clamped into their safe bounds, and `vise-manage.py doctor --target <dir>` validates your `vise.ini` against the same rules.
@@ -170,7 +170,7 @@ Open **VISE Menu -> Extensions & Custom Menus** (or select **Refresh Script Menu
 
 ## 5. Validate Scripts Before Launching
 
-Run the strict static validator to catch bad 64-bit native hashes, ABI crash hazards, radian-vs-degree traps, UI-thread native calls, invalid key names, and scripts exceeding the 64 KiB default source cap:
+Run the strict static validator to catch bad 64-bit native hashes, ABI crash hazards, radian-vs-degree traps, UI-thread native calls, invalid key names, and scripts exceeding the 256 KiB default source cap:
 
 ```bash
 python scripts/validate-luau-scripts.py scripts/ --strict --check

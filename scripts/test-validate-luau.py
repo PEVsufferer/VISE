@@ -1111,18 +1111,18 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         good_diags, _, _ = self._validate(good_src)
         self.assertEqual(good_diags, [])
 
-    def test_source_over_watcher_limit_enforces_65536_bytes(self) -> None:
-        exact_src = "-- " + ("a" * (65536 - 3))
-        self.assertEqual(len(exact_src.encode("utf-8")), 65536)
+    def test_source_over_watcher_limit_enforces_262144_bytes(self) -> None:
+        exact_src = "-- " + ("a" * (262144 - 3))
+        self.assertEqual(len(exact_src.encode("utf-8")), 262144)
         exact_diags, _, _ = self._validate(exact_src)
         self.assertEqual(exact_diags, [])
 
-        over_src = "-- " + ("a" * (65537 - 3))
-        self.assertEqual(len(over_src.encode("utf-8")), 65537)
+        over_src = "-- " + ("a" * (262145 - 3))
+        self.assertEqual(len(over_src.encode("utf-8")), 262145)
         over_diags, _, _ = self._validate(over_src)
         self.assertEqual([d.rule for d in over_diags], ["source-over-watcher-limit"])
         self.assertEqual(over_diags[0].severity, "error")
-        self.assertIn("65537", over_diags[0].message)
+        self.assertIn("262145", over_diags[0].message)
 
     def test_repo_scripts_directory_passes_strict(self) -> None:
         buf = io.StringIO()

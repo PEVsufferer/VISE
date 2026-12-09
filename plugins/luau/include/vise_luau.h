@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define VISE_LUAU_MAX_SOURCE_BYTES (64u * 1024u)
+#define VISE_LUAU_MAX_SOURCE_BYTES (256u * 1024u)
 
 /* Optional cooperating host interface. Calls share the plugin's host thread.
  * Queue UTF-8 source after init. The plugin copies it and attempts the latest

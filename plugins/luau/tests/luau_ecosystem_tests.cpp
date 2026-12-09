@@ -2813,7 +2813,7 @@ bool runtime_diagnostics_and_telemetry()
         // The skipped file is named once, with the limit and what to do about it.
         CHECK(host.logs.warns.size() == 1u);
         CHECK(host.logs.warns[0] ==
-              "Luau script not loaded: huge.luau is over the 65536-byte source limit "
+              "Luau script not loaded: huge.luau is over the 262144-byte source limit "
               "(raise max_source_bytes in vise.ini or move code into require() modules)");
 
         // Hot-reloading good.luau still works while huge.luau remains oversized.
@@ -2849,7 +2849,7 @@ bool runtime_diagnostics_and_telemetry()
         CHECK(host.logs.last_info() == "huge_fixed");
         CHECK(host.logs.warns.size() == 2u);
         CHECK(host.logs.warns[1] ==
-              "Luau script not reloaded: huge.luau is over the 65536-byte source limit; "
+              "Luau script not reloaded: huge.luau is over the 262144-byte source limit; "
               "its last working version keeps running "
               "(raise max_source_bytes in vise.ini or move code into require() modules)");
         CHECK(host.core.dispatch(0.25) == VISE_OK);
@@ -2929,6 +2929,34 @@ bool runtime_diagnostics_and_telemetry()
               "Luau script unloaded: b.luau is over the 4096-byte source limit and the folder "
               "is at its max_scripts limit "
               "(raise max_source_bytes in vise.ini or move code into require() modules)");
+        host.plugin.stop();
+    }
+
+    // Part 7: the default limit has room for a script and a require() module well over
+    // 64 KiB. The limit counts bytes on disk, and a module a little under 64 KiB with LF
+    // line ends is over 64 KiB once a checkout writes CR LF ones.
+    {
+        TempDir dir("watch-default-limit");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+        const std::string padding = "--" + std::string(100000u, 'x') + "\n";
+        CHECK(dir.write("lib/big_module.luau", padding + "return { words = 'module' }\n"));
+        CHECK(dir.write("big.luau", padding + R"(
+            local module = require("big_module")
+            vise.on_tick(function()
+                vise.log("big " .. module.words)
+            end)
+        )"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.warns.empty());
+        CHECK(host.logs.last_info() == "big module");
         host.plugin.stop();
     }
 

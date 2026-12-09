@@ -25,7 +25,7 @@ enable_luau_watch = true
 
 # Optional: raise defaults if you run many or larger scripts
 max_scripts = 16
-max_source_bytes = 65536
+max_source_bytes = 524288
 max_storage_bytes = 65536
 ```
 
@@ -60,7 +60,7 @@ Every edit compiles and initializes inside a fresh, isolated candidate VM **befo
 - **Syntax or init error**: The broken edit is rejected and logged to `vise.log`. Your previously running VM, tick handlers, and timers keep running uninterrupted.
 - **Undo preservation**: Reverting the file back to the exact last-good source keeps the active VM and in-flight timers alive without resetting state.
 - **Per-handler isolation**: A runtime error inside one `vise.on_tick` handler retires only that handler; sibling handlers and other scripts continue normally.
-- **File over the size limit**: A script that grows past `max_source_bytes` (default `64 KiB`) is treated like a broken edit. Its last working version keeps running and `vise.log` names the file and the limit once (`Luau script not reloaded: my_mod.luau is over the 65536-byte source limit; its last working version keeps running ...`). A new file that is already too large logs `Luau script not loaded: ...` instead. Raise `max_source_bytes` in `vise.ini` or move code into `require()` modules under `scripts/lib/`.
+- **File over the size limit**: A script that grows past `max_source_bytes` (default `256 KiB`) is treated like a broken edit. Its last working version keeps running and `vise.log` names the file and the limit once (`Luau script not reloaded: my_mod.luau is over the 262144-byte source limit; its last working version keeps running ...`). A new file that is already too large logs `Luau script not loaded: ...` instead. Raise `max_source_bytes` in `vise.ini` or move code into `require()` modules under `scripts/lib/`.
 
 ### Enable VS Code IntelliSense & Static Validation
 
@@ -72,7 +72,7 @@ Point [Luau Language Server](https://marketplace.visualstudio.com/items?itemName
 }
 ```
 
-Validate scripts statically before launching GTA VI (catches unknown 64-bit hashes, ABI hazards, radian-vs-degree mistakes, UI-thread native calls, invalid key names, and files exceeding the 64 KiB cap):
+Validate scripts statically before launching GTA VI (catches unknown 64-bit hashes, ABI hazards, radian-vs-degree mistakes, UI-thread native calls, invalid key names, and files exceeding the 256 KiB cap):
 
 ```bash
 python scripts/validate-luau-scripts.py scripts/ --strict --check
@@ -925,7 +925,7 @@ PhotoModeDirector-1.0.0.zip
 ├── mods.json                             # Mod metadata manifest for launchers
 ├── README.md                             # Controls, install notes, and changelog
 └── scripts/
-    ├── photo_mode_director.luau          # Watched script (<= 65,536 bytes!)
+    ├── photo_mode_director.luau          # Watched script (<= 262,144 bytes!)
     └── lib/                              # Optional: only custom helper modules you own
         └── my_photo_math.luau            # Do NOT overwrite VISE's bundled scripts/lib/*
 ```
@@ -969,7 +969,7 @@ Before shipping your mod ZIP:
    ```bash
    python scripts/validate-luau-scripts.py scripts/photo_mode_director.luau --strict --check
    ```
-2. **Watcher size cap:** Confirm every `.luau` file is strictly `<= 65,536` bytes (`64 KiB`, default `VISE_LUAU_MAX_SOURCE_BYTES`).
+2. **Watcher size cap:** Confirm every `.luau` file is strictly `<= 262,144` bytes (`256 KiB`, default `VISE_LUAU_MAX_SOURCE_BYTES`).
 3. **Offline runtime & 8 MiB VM quota smoke test:** Load your script (plus any `scripts/lib/` dependencies) in `vise-offline-demo.exe --watch ./scripts` and step a few ticks to confirm zero load errors and zero `Luau VM memory budget exceeded` rejections.
 4. **Never bundle VISE binaries or user configs:** Do not ship `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, or `plugins/vise-menu-settings.json` inside a mod ZIP.
 

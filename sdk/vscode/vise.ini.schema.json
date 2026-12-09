@@ -78,7 +78,7 @@
           "type": "integer",
           "minimum": 4096,
           "maximum": 1048576,
-          "default": 65536,
+          "default": 262144,
           "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..1 MiB)."
         },
         "max_storage_bytes": {

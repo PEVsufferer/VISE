@@ -272,8 +272,8 @@ NATIVE_CALL_RE = re.compile(
     re.MULTILINE,
 )
 
-# Maximum .luau source size accepted by the VISE Luau script watcher.
-MAX_WATCHER_SOURCE_BYTES = 65536
+# Maximum .luau source size the VISE Luau script watcher accepts by default.
+MAX_WATCHER_SOURCE_BYTES = 256 * 1024
 
 # Exact slot types accepted by parse_slot_type() in plugins/luau/src/plugin.cpp:390-442.
 # Maps token -> (native_slot_cells, lua_value_count).

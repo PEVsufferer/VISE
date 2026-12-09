@@ -11,7 +11,7 @@ inline constexpr std::size_t default_max_scripts = 8u;
 inline constexpr std::size_t min_max_scripts = 1u;
 inline constexpr std::size_t upper_max_scripts = 64u;
 
-inline constexpr std::size_t default_max_source_bytes = 64u * 1024u;
+inline constexpr std::size_t default_max_source_bytes = 256u * 1024u;
 inline constexpr std::size_t min_max_source_bytes = 4u * 1024u;
 inline constexpr std::size_t upper_max_source_bytes = 1024u * 1024u;
 
