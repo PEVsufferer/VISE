@@ -1226,7 +1226,7 @@ class ViseManageTests(unittest.TestCase):
             )
             report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
             messages = [c["message"] for c in report["checks"] if c["id"] == "config.vise_ini"]
-            self.assertTrue(any("stop_game_watchdog must be true, false, 1, or 0" in m for m in messages))
+            self.assertTrue(any("invalid boolean for stop_game_watchdog: 'maybe'" in m for m in messages))
 
             (target / "vise.ini").write_text("[vise]\nstop_game_watchdog = 0\n", encoding="utf-8")
             report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
