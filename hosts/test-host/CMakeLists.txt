@@ -100,6 +100,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.interaction_text COMMAND vise_interaction_text_tests)
     set_tests_properties(vise.offline.core.interaction_text PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_vehicle_create_tests vehicle_create_tests.cpp)
+    target_link_libraries(vise_vehicle_create_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_vehicle_create_tests)
+    add_test(NAME vise.offline.core.vehicle_create COMMAND vise_vehicle_create_tests)
+    set_tests_properties(vise.offline.core.vehicle_create PROPERTIES TIMEOUT 15)
+
     add_executable(vise_text_labels_tests text_labels_tests.cpp)
     target_link_libraries(vise_text_labels_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_text_labels_tests)

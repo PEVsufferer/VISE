@@ -5,6 +5,7 @@
 #include <vise/game_ui_runtime.hpp>
 #include <vise/hud_hint.hpp>
 #include <vise/interaction_text.hpp>
+#include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/near_hook.hpp>
@@ -673,6 +674,45 @@ std::string offer_interaction_text(const vise::core::InteractionTextHook& hook,
         registry.register_native(vise::core::interaction_text_native_hash,
                                  &vise::core::interaction_text_native, &state,
                                  vise::core::interaction_text_native_name) != VISE_OK) {
+        return "it could not be registered";
+    }
+    return {};
+}
+
+// VISE::_CREATE_VEHICLE turns itself off after a fault; this says so.
+void log_vehicle_create_fault(const void* target, const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string(vise::core::vehicle_create_native_name) +
+                              ": game submit faulted; it is off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
+// Resolves the address `hook` holds (found by its code pattern) into `state`
+// and registers VISE::_CREATE_VEHICLE. Returns why the native is not offered,
+// or "" when it is. The function it calls must lie in executable game code.
+std::string offer_vehicle_create(const vise::core::VehicleCreateHook& hook,
+                                 uint64_t image_base,
+                                 uint32_t image_size,
+                                 vise::core::VehicleCreateNative& state,
+                                 vise::core::NativeRegistry& registry)
+{
+    if (!vise::core::resolve_vehicle_create(hook, image_base, image_size, state.game))
+        return "its address lies outside the game";
+    if (!is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(state.game.submit), image_base,
+                                 image_size)) {
+        state.game = {};
+        return "its submit address is not executable game code";
+    }
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.on_fault = &log_vehicle_create_fault;
+    if (registry.contains(vise::core::vehicle_create_native_hash) ||
+        registry.register_native(vise::core::vehicle_create_native_hash,
+                                 &vise::core::vehicle_create_native, &state,
+                                 vise::core::vehicle_create_native_name) != VISE_OK) {
+        state.game = {};
         return "it could not be registered";
     }
     return {};
@@ -2375,11 +2415,13 @@ private:
 
             // Declared before the registry so they outlive it: VISE::_SHOW_HINT's,
             // VISE::_SET_INTERACTION_PROMPT_TEXT's, VISE::_SET_TEXT_LABEL's and
-            // VISE::_ADD_TEXT_MESSAGE's registrations point here.
+            // VISE::_ADD_TEXT_MESSAGE's and VISE::_CREATE_VEHICLE's registrations
+            // point here.
             vise::core::HudHintNative hud_hint_state{};
             vise::core::InteractionTextNative interaction_text_state{};
             vise::core::TextLabelsNative text_labels_state{};
             vise::core::TextMessagesNative text_messages_state{};
+            vise::core::VehicleCreateNative vehicle_create_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
@@ -2452,6 +2494,8 @@ private:
             std::optional<vise::core::TextLabelsHook> text_labels_cfg = matched_profile->text_labels;
             std::optional<vise::core::TextMessagesHook> text_messages_cfg =
                 matched_profile->text_messages;
+            std::optional<vise::core::VehicleCreateHook> vehicle_create_cfg =
+                matched_profile->vehicle_create;
             const bool locate_context = matched_profile->script_tick.has_value() &&
                                         script_context_cfg.has_value() &&
                                         !script_context_cfg->locate.empty();
@@ -2459,7 +2503,9 @@ private:
             const bool locate_text = interaction_text_cfg.has_value();
             const bool locate_labels = text_labels_cfg.has_value();
             const bool locate_messages = text_messages_cfg.has_value();
-            if (locate_context || locate_hint || locate_text || locate_labels || locate_messages) {
+            const bool locate_vehicles = vehicle_create_cfg.has_value();
+            if (locate_context || locate_hint || locate_text || locate_labels || locate_messages ||
+                locate_vehicles) {
                 const auto search_start = std::chrono::steady_clock::now();
                 std::string code_problem;
                 const auto code_ranges =
@@ -2469,12 +2515,14 @@ private:
                 vise::core::LocatorResult text_located{};
                 vise::core::LocatorResult labels_located{};
                 vise::core::LocatorResult messages_located{};
+                vise::core::LocatorResult vehicles_located{};
                 if (code_ranges.empty()) {
                     context_located.error = code_problem;
                     hint_located.error = code_problem;
                     text_located.error = code_problem;
                     labels_located.error = code_problem;
                     messages_located.error = code_problem;
+                    vehicles_located.error = code_problem;
                 } else {
                     if (locate_context) {
                         context_located = locate_in_game(script_context_cfg->locate, matched_base,
@@ -2494,6 +2542,10 @@ private:
                     }
                     if (locate_messages) {
                         messages_located = locate_in_game(text_messages_cfg->locate, matched_base,
+                                                          match->identity.image_size, code_ranges);
+                    }
+                    if (locate_vehicles) {
+                        vehicles_located = locate_in_game(vehicle_create_cfg->locate, matched_base,
                                                           match->identity.image_size, code_ranges);
                     }
                 }
@@ -2589,6 +2641,22 @@ private:
                         text_messages_cfg.reset();
                     }
                 }
+                if (locate_vehicles) {
+                    vise::core::VehicleCreateHook located_vehicles{};
+                    if (vehicles_located.ok &&
+                        vise::core::vehicle_create_from_located(vehicles_located,
+                                                                located_vehicles)) {
+                        vehicle_create_cfg = std::move(located_vehicles);
+                    } else {
+                        log(VISE_LOG_WARN, std::string(vise::core::vehicle_create_native_name) +
+                                               " not offered: its game code was not found (" +
+                                               (vehicles_located.ok
+                                                    ? std::string("an address has no step")
+                                                    : vehicles_located.error) +
+                                               ")");
+                        vehicle_create_cfg.reset();
+                    }
+                }
             }
 
             // VISE::_SHOW_HINT, the game's own hint box: offered only when the
@@ -2661,6 +2729,23 @@ private:
                                            " ready (found by the profile's code patterns)");
                 } else {
                     log(VISE_LOG_WARN, std::string(vise::core::text_message_add_native_name) +
+                                           " not offered: " + refused);
+                }
+            }
+
+            // VISE::_CREATE_VEHICLE, a vehicle of any model put in the world:
+            // offered only when the profile's hooks.vehicle_create code pattern
+            // found the game's create queue.
+            if (vehicle_create_cfg.has_value()) {
+                const std::string refused =
+                    offer_vehicle_create(*vehicle_create_cfg, matched_base,
+                                         match->identity.image_size, vehicle_create_state,
+                                         native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO, std::string(vise::core::vehicle_create_native_name) +
+                                           " ready (found by the profile's code patterns)");
+                } else {
+                    log(VISE_LOG_WARN, std::string(vise::core::vehicle_create_native_name) +
                                            " not offered: " + refused);
                 }
             }

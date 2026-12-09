@@ -134,6 +134,16 @@ struct TextMessagesHook {
     std::vector<LocatorStep> locate;
 };
 
+// What VISE::_CREATE_VEHICLE needs to put a vehicle in the world: the game
+// function its create queue takes requests through (`submit`: request,
+// callbacks, status; returns the request id). Given only as code patterns:
+// `locate` (see vise/code_locator.hpp) needs a step named `submit`, and VISE
+// fills the field in from the running game.
+struct VehicleCreateHook {
+    uint32_t submit = 0;
+    std::vector<LocatorStep> locate;
+};
+
 // A native handler to watch: VISE hooks it (vise::core::NearHook) and writes
 // each call's arguments, and the memory they point to, to vise.log. For
 // reverse engineering only; the call itself is not changed. `prologue` pins the
@@ -166,6 +176,7 @@ struct Profile {
     std::optional<InteractionTextHook> interaction_text;
     std::optional<TextLabelsHook> text_labels;
     std::optional<TextMessagesHook> text_messages;
+    std::optional<VehicleCreateHook> vehicle_create;
     std::vector<NativeWatchHook> native_watch;
 };
 
