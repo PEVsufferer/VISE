@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`VISE::_LOAD_OUTFIT_COLLECTION` (Dressing a Ped From an Outfit Collection):** Loads the look of an outfit collection (`"i32->b"`), so `MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION`, `MISC::_HAS_OUTFIT_REQUEST_LOADED` and `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` can put a collection's clothes on any ped from Luau: for example a copy of another ped's outfit made with `MISC::_COPY_PED_OUTFIT_TO_COLLECTION`. It calls the game function the game's own outfit loads end in, under the fault guard, and turns itself off after a fault. The function is found by its code pattern in the profile's new `hooks.outfit_collections.locate` (`profiles/1.0.2.1.json`). Docs in `docs/luau-cookbook.md`; the `vise.offline.core.outfit_collections` CTest suite; the Luau validator knows the native.
+
 ---
 
 ## [0.3.2] - 2026-12-09

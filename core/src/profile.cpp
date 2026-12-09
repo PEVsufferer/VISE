@@ -944,7 +944,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
         for (const auto& entry : hooks_val->object_val) {
             if (entry.first == "hud_hint" || entry.first == "interaction_text" ||
                 entry.first == "text_labels" || entry.first == "text_messages" ||
-                entry.first == "native_watch")
+                entry.first == "outfit_collections" || entry.first == "native_watch")
                 continue;
             if (entry.first != "script_tick" && entry.first != "script_context") {
                 return make_error(ProfileError::unknown_field,
@@ -1302,6 +1302,38 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 }
             }
             profile.text_messages = std::move(messages);
+        }
+
+        if (const auto* oc_val = find_member(*hooks_val, "outfit_collections")) {
+            if (oc_val->kind != JsonValue::Kind::object) {
+                return make_error(ProfileError::invalid_field,
+                                  "field 'hooks.outfit_collections' must be an object");
+            }
+            for (const auto& entry : oc_val->object_val) {
+                if (entry.first != "locate") {
+                    return make_error(ProfileError::unknown_field,
+                                      "unknown field 'hooks.outfit_collections." + entry.first +
+                                          "'");
+                }
+            }
+            const auto* locate_val = find_member(*oc_val, "locate");
+            if (!locate_val) {
+                return make_error(ProfileError::missing_field,
+                                  "'hooks.outfit_collections' needs locate");
+            }
+            OutfitCollectionsHook outfits{};
+            ProfileError kind = ProfileError::none;
+            if (const std::string problem = parse_locator(*locate_val,
+                                                          "hooks.outfit_collections.locate",
+                                                          outfits.locate, kind);
+                !problem.empty()) {
+                return make_error(kind, problem);
+            }
+            if (!locator_has_step(outfits.locate, "request")) {
+                return make_error(ProfileError::missing_field,
+                                  "'hooks.outfit_collections.locate' needs a step named 'request'");
+            }
+            profile.outfit_collections = std::move(outfits);
         }
 
         if (const auto* nw_val = find_member(*hooks_val, "native_watch")) {

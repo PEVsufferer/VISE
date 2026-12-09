@@ -712,6 +712,50 @@ end)
 
 A runnable version is [`scripts/examples/text_message.luau`](../scripts/examples/text_message.luau).
 
+## Dressing a Ped From an Outfit Collection
+
+The game keeps clothes in outfit collections. `MISC::_REQUEST_OUTFIT_COLLECTION` makes an empty one, and natives such as `MISC::_COPY_PED_OUTFIT_TO_COLLECTION` fill it with what a ped wears. To put a collection on a ped, the game has to load its look first. Its own scripts do that through a script task a mod can't wait on, so `MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION` only gives the empty default. `VISE::_LOAD_OUTFIT_COLLECTION` asks the game to load it. After that the game's natives finish the job: read the collection's request, wait until it has streamed in, apply it.
+
+```luau
+-- Dresses the player in what `source` (any ped handle) is wearing.
+local loading: { coll: number, req: string? }? = nil
+
+local function copy_outfit(source: string)
+    local _, coll = vise.native.call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
+    local _, copied = vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", source, coll)
+    local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", coll)
+    if copied and ok and taken then
+        loading = { coll = coll }
+    else
+        vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
+    end
+end
+
+vise.on_tick(function(_dt: number)
+    local l = loading
+    if l == nil then
+        return
+    end
+    -- The request: 12 bytes, carried as a 16-byte "h" value.
+    l.req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
+    if vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", l.req) then
+        local me = vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
+        vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", me, l.req, false)
+        vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", l.coll)
+        loading = nil
+    end
+end)
+```
+
+- It returns `true` when the game took the load, and `false` for a handle that is not a live collection with something in it.
+- In game 1.0.2.1 the request was ready on the same tick and streamed in within one to four ticks. A real mod should give up after a few seconds and release the collection.
+- `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` is the apply native's name in VISE's native map (other tools call it `APPLY_OUTFIT_REQUEST_TO_PED`). Its last argument was `false` in every test.
+- Release a collection you made only after the ped is dressed: releasing it drops its request.
+- A collection the game owns, such as the handle `PERSCHAR::_GET_HANDLE_OF_PERSCHAR_OUTFIT` gives for one of a story character's stored outfits, can be loaded and applied the same way. Don't release it.
+- Tested in game 1.0.2.1: the player put on a police officer's full uniform copied from the officer, then their own clothes from a copy made beforehand, and an outfit stored in the character's record.
+- After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
+- Offered when the game's profile has `hooks.outfit_collections` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
+
 ## 8. Packaging a Luau Mod ZIP for Ignition / VISE
 
 Package your mod so users or launchers (Ignition, CNF-Larp, `vise-manage.py`) can extract it directly into `<runner-bin-dir>/` without overwriting VISE core files or user configs.
