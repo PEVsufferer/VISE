@@ -748,9 +748,16 @@ vise.on_tick(function(dt: number)
     end
     if vise.input.just_pressed("F6") and kept == nil and loading == nil then
         local coll = vise.native.call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
-        if vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", player(), coll) then
+        -- The collection is alive now: let it go if the copy fails, even by an error.
+        local ok, copied = pcall(function(): boolean
+            return vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", player(), coll)
+        end)
+        if ok and copied then
             kept = coll
         else
+            if not ok then
+                vise.log("the copy failed: " .. tostring(copied))
+            end
             release(coll)
         end
     end
