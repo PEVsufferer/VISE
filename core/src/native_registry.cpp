@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -20,6 +21,9 @@ constexpr std::size_t max_json_depth = 32u;
 constexpr std::string_view expected_native_map_schema = "vise.native_map.v1";
 
 struct JsonValue {
+    using Array = std::vector<JsonValue>;
+    using Object = std::vector<std::pair<std::string, JsonValue>>;
+
     enum class Kind {
         null_value,
         boolean,
@@ -32,9 +36,52 @@ struct JsonValue {
     Kind kind = Kind::null_value;
     bool bool_val = false;
     std::string str_val;
-    std::vector<JsonValue> array_val;
-    std::vector<std::pair<std::string, JsonValue>> object_val;
+    std::unique_ptr<Array> array_storage;
+    std::unique_ptr<Object> object_storage;
+
+    JsonValue() noexcept;
+    ~JsonValue() noexcept;
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(JsonValue&&) noexcept;
+    JsonValue(const JsonValue&) = delete;
+    JsonValue& operator=(const JsonValue&) = delete;
+
+    Array& array();
+    const Array& array() const noexcept;
+    Object& object();
+    const Object& object() const noexcept;
 };
+
+JsonValue::JsonValue() noexcept = default;
+JsonValue::~JsonValue() noexcept = default;
+JsonValue::JsonValue(JsonValue&&) noexcept = default;
+JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+JsonValue::Array& JsonValue::array()
+{
+    if (!array_storage)
+        array_storage = std::make_unique<Array>();
+    return *array_storage;
+}
+
+const JsonValue::Array& JsonValue::array() const noexcept
+{
+    static const Array empty;
+    return array_storage ? *array_storage : empty;
+}
+
+JsonValue::Object& JsonValue::object()
+{
+    if (!object_storage)
+        object_storage = std::make_unique<Object>();
+    return *object_storage;
+}
+
+const JsonValue::Object& JsonValue::object() const noexcept
+{
+    static const Object empty;
+    return object_storage ? *object_storage : empty;
+}
 
 bool is_json_whitespace(char ch) noexcept
 {
@@ -303,7 +350,7 @@ private:
             JsonValue element;
             if (!parse_value(element, depth + 1u, error_message))
                 return false;
-            out.array_val.push_back(std::move(element));
+            out.array().push_back(std::move(element));
 
             skip_whitespace();
             if (pos_ >= input_.size()) {
@@ -344,7 +391,7 @@ private:
             if (!parse_string(key, error_message))
                 return false;
 
-            for (const auto& existing : out.object_val) {
+            for (const auto& existing : out.object()) {
                 if (existing.first == key) {
                     error_message = "duplicate JSON object key '" + key + "'";
                     return false;
@@ -362,7 +409,7 @@ private:
             JsonValue value;
             if (!parse_value(value, depth + 1u, error_message))
                 return false;
-            out.object_val.emplace_back(std::move(key), std::move(value));
+            out.object().emplace_back(std::move(key), std::move(value));
 
             skip_whitespace();
             if (pos_ >= input_.size()) {
@@ -419,7 +466,7 @@ private:
 
 const JsonValue* find_member(const JsonValue& object, std::string_view key) noexcept
 {
-    for (const auto& [name, value] : object.object_val) {
+    for (const auto& [name, value] : object.object()) {
         if (name == key)
             return &value;
     }
@@ -770,7 +817,7 @@ NativeMapParseResult parse_native_map_json(std::string_view json)
         "natives",
     };
 
-    for (const auto& entry : root.object_val) {
+    for (const auto& entry : root.object()) {
         if (std::find(allowed_top_level.begin(), allowed_top_level.end(), entry.first) ==
             allowed_top_level.end()) {
             return make_map_error(NativeMapError::unknown_field,
@@ -825,16 +872,16 @@ NativeMapParseResult parse_native_map_json(std::string_view json)
 
     std::unordered_set<uint64_t> seen_hashes;
     std::set<InterfaceMethodKey> seen_interfaces;
-    result.entries.reserve(natives_val->array_val.size());
+    result.entries.reserve(natives_val->array().size());
 
-    for (std::size_t idx = 0; idx < natives_val->array_val.size(); ++idx) {
-        const auto& item = natives_val->array_val[idx];
+    for (std::size_t idx = 0; idx < natives_val->array().size(); ++idx) {
+        const auto& item = natives_val->array()[idx];
         if (item.kind != JsonValue::Kind::object) {
             return make_map_error(NativeMapError::invalid_field,
                                   "native map entry must be an object");
         }
 
-        for (const auto& member : item.object_val) {
+        for (const auto& member : item.object()) {
             if (std::find(allowed_entry_fields.begin(), allowed_entry_fields.end(), member.first) ==
                 allowed_entry_fields.end()) {
                 return make_map_error(NativeMapError::unknown_field,

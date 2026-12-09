@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -20,6 +21,9 @@ constexpr std::size_t max_json_depth = 32u;
 constexpr std::string_view expected_schema = "vise.profile.v1";
 
 struct JsonValue {
+    using Array = std::vector<JsonValue>;
+    using Object = std::vector<std::pair<std::string, JsonValue>>;
+
     enum class Kind {
         null_value,
         boolean,
@@ -32,9 +36,52 @@ struct JsonValue {
     Kind kind = Kind::null_value;
     bool bool_val = false;
     std::string str_val;
-    std::vector<JsonValue> array_val;
-    std::vector<std::pair<std::string, JsonValue>> object_val;
+    std::unique_ptr<Array> array_storage;
+    std::unique_ptr<Object> object_storage;
+
+    JsonValue() noexcept;
+    ~JsonValue() noexcept;
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(JsonValue&&) noexcept;
+    JsonValue(const JsonValue&) = delete;
+    JsonValue& operator=(const JsonValue&) = delete;
+
+    Array& array();
+    const Array& array() const noexcept;
+    Object& object();
+    const Object& object() const noexcept;
 };
+
+JsonValue::JsonValue() noexcept = default;
+JsonValue::~JsonValue() noexcept = default;
+JsonValue::JsonValue(JsonValue&&) noexcept = default;
+JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+JsonValue::Array& JsonValue::array()
+{
+    if (!array_storage)
+        array_storage = std::make_unique<Array>();
+    return *array_storage;
+}
+
+const JsonValue::Array& JsonValue::array() const noexcept
+{
+    static const Array empty;
+    return array_storage ? *array_storage : empty;
+}
+
+JsonValue::Object& JsonValue::object()
+{
+    if (!object_storage)
+        object_storage = std::make_unique<Object>();
+    return *object_storage;
+}
+
+const JsonValue::Object& JsonValue::object() const noexcept
+{
+    static const Object empty;
+    return object_storage ? *object_storage : empty;
+}
 
 bool is_json_whitespace(char ch) noexcept
 {
@@ -339,7 +386,7 @@ private:
             JsonValue element;
             if (!parse_value(element, depth + 1u, error_message))
                 return false;
-            out.array_val.push_back(std::move(element));
+            out.array().push_back(std::move(element));
 
             skip_whitespace();
             if (pos_ >= input_.size()) {
@@ -380,7 +427,7 @@ private:
             if (!parse_string(key, error_message))
                 return false;
 
-            for (const auto& existing : out.object_val) {
+            for (const auto& existing : out.object()) {
                 if (existing.first == key) {
                     error_message = "duplicate JSON object key '" + key + "'";
                     return false;
@@ -398,7 +445,7 @@ private:
             JsonValue value;
             if (!parse_value(value, depth + 1u, error_message))
                 return false;
-            out.object_val.emplace_back(std::move(key), std::move(value));
+            out.object().emplace_back(std::move(key), std::move(value));
 
             skip_whitespace();
             if (pos_ >= input_.size()) {
@@ -455,7 +502,7 @@ private:
 
 const JsonValue* find_member(const JsonValue& object, std::string_view key) noexcept
 {
-    for (const auto& [name, value] : object.object_val) {
+    for (const auto& [name, value] : object.object()) {
         if (name == key)
             return &value;
     }
@@ -515,18 +562,18 @@ std::string parse_locator(const JsonValue& value,
 {
     kind = ProfileError::invalid_field;
     out.clear();
-    if (value.kind != JsonValue::Kind::array || value.array_val.empty() ||
-        value.array_val.size() > locator_max_steps) {
+    if (value.kind != JsonValue::Kind::array || value.array().empty() ||
+        value.array().size() > locator_max_steps) {
         return "field '" + where + "' must be an array of 1 to " +
                std::to_string(locator_max_steps) + " steps";
     }
-    for (std::size_t i = 0; i < value.array_val.size(); ++i) {
-        const auto& item = value.array_val[i];
+    for (std::size_t i = 0; i < value.array().size(); ++i) {
+        const auto& item = value.array()[i];
         const std::string at = where + "[" + std::to_string(i) + "]";
         if (item.kind != JsonValue::Kind::object)
             return "field '" + at + "' must be an object";
         LocatorStep step{};
-        for (const auto& [key, field] : item.object_val) {
+        for (const auto& [key, field] : item.object()) {
             const std::string name = at + "." + key;
             if (key == "name" || key == "scan" || key == "from" || key == "expect") {
                 if (field.kind != JsonValue::Kind::string || field.str_val.empty() ||
@@ -544,12 +591,12 @@ std::string parse_locator(const JsonValue& value,
                            "' must be a non-zero 32-bit unsigned integer or 0x hex string";
                 }
             } else if (key == "refs") {
-                if (field.kind != JsonValue::Kind::array || field.array_val.empty() ||
-                    field.array_val.size() > step.refs.size()) {
+                if (field.kind != JsonValue::Kind::array || field.array().empty() ||
+                    field.array().size() > step.refs.size()) {
                     return "field '" + name + "' must be an array of 1 or 2 refs";
                 }
-                for (std::size_t r = 0; r < field.array_val.size(); ++r) {
-                    const auto& ref_val = field.array_val[r];
+                for (std::size_t r = 0; r < field.array().size(); ++r) {
+                    const auto& ref_val = field.array()[r];
                     const std::string ref_at = name + "[" + std::to_string(r) + "]";
                     const auto* rel_val = ref_val.kind == JsonValue::Kind::object
                                               ? find_member(ref_val, "rel32")
@@ -557,7 +604,7 @@ std::string parse_locator(const JsonValue& value,
                     const auto* to_val = ref_val.kind == JsonValue::Kind::object
                                              ? find_member(ref_val, "to")
                                              : nullptr;
-                    if (!rel_val || !to_val || ref_val.object_val.size() != 2u ||
+                    if (!rel_val || !to_val || ref_val.object().size() != 2u ||
                         !parse_nonzero_rva_u32(*rel_val, step.refs[r].rel32) ||
                         to_val->kind != JsonValue::Kind::string || to_val->str_val.empty()) {
                         return "field '" + ref_at +
@@ -762,7 +809,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
         "hooks",
     };
 
-    for (const auto& entry : root.object_val) {
+    for (const auto& entry : root.object()) {
         if (std::find(allowed_top_level.begin(), allowed_top_level.end(), entry.first) ==
             allowed_top_level.end()) {
             return make_error(ProfileError::unknown_field,
@@ -829,7 +876,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
     if (validation_val->kind != JsonValue::Kind::object)
         return make_error(ProfileError::invalid_field, "field 'validation' must be an object");
 
-    for (const auto& entry : validation_val->object_val) {
+    for (const auto& entry : validation_val->object()) {
         if (entry.first != "identity" && entry.first != "integration") {
             return make_error(ProfileError::unknown_field,
                               "unknown field 'validation." + entry.first + "'");
@@ -876,7 +923,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
     if (host_val->kind != JsonValue::Kind::object)
         return make_error(ProfileError::invalid_field, "field 'host' must be an object");
 
-    for (const auto& entry : host_val->object_val) {
+    for (const auto& entry : host_val->object()) {
         if (entry.first != "adapter" && entry.first != "approved_runner_builds") {
             return make_error(ProfileError::unknown_field,
                               "unknown field 'host." + entry.first + "'");
@@ -904,8 +951,8 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
         return make_error(ProfileError::invalid_field,
                           "field 'host.approved_runner_builds' must be an array");
     }
-    profile.approved_runner_builds.reserve(runners_val->array_val.size());
-    for (const auto& item : runners_val->array_val) {
+    profile.approved_runner_builds.reserve(runners_val->array().size());
+    for (const auto& item : runners_val->array()) {
         if (item.kind != JsonValue::Kind::string || item.str_val.empty()) {
             return make_error(ProfileError::invalid_field,
                               "field 'host.approved_runner_builds' entries must be non-empty strings");
@@ -918,8 +965,8 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
         return make_error(ProfileError::invalid_field, "field 'capabilities' must be an array");
 
     std::set<std::string_view> seen_capabilities;
-    profile.capabilities.reserve(capabilities_val->array_val.size());
-    for (const auto& item : capabilities_val->array_val) {
+    profile.capabilities.reserve(capabilities_val->array().size());
+    for (const auto& item : capabilities_val->array()) {
         if (item.kind != JsonValue::Kind::string || item.str_val.empty()) {
             return make_error(ProfileError::invalid_field,
                               "field 'capabilities' entries must be non-empty strings");
@@ -941,7 +988,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
         if (hooks_val->kind != JsonValue::Kind::object)
             return make_error(ProfileError::invalid_field, "field 'hooks' must be an object");
 
-        for (const auto& entry : hooks_val->object_val) {
+        for (const auto& entry : hooks_val->object()) {
             if (entry.first == "hud_hint" || entry.first == "interaction_text" ||
                 entry.first == "text_labels" || entry.first == "text_messages" ||
                 entry.first == "outfit_collections" || entry.first == "vehicle_create" ||
@@ -959,7 +1006,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                                   "field 'hooks.script_tick' must be an object");
             }
 
-            for (const auto& entry : st_val->object_val) {
+            for (const auto& entry : st_val->object()) {
                 if (entry.first != "rva" && entry.first != "prologue" &&
                     entry.first != "patch_len") {
                     return make_error(ProfileError::unknown_field,
@@ -1011,7 +1058,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
 
         if (const auto* sc_val = find_member(*hooks_val, "script_context");
             sc_val && sc_val->kind == JsonValue::Kind::object && find_member(*sc_val, "locate")) {
-            for (const auto& entry : sc_val->object_val) {
+            for (const auto& entry : sc_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.script_context." + entry.first +
@@ -1037,7 +1084,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                                   "field 'hooks.script_context' must be an object");
             }
 
-            for (const auto& entry : sc_val->object_val) {
+            for (const auto& entry : sc_val->object()) {
                 if (entry.first != "rva" && entry.first != "prologue") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.script_context." + entry.first + "'");
@@ -1076,7 +1123,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
 
         if (const auto* hh_val = find_member(*hooks_val, "hud_hint");
             hh_val && hh_val->kind == JsonValue::Kind::object && find_member(*hh_val, "locate")) {
-            for (const auto& entry : hh_val->object_val) {
+            for (const auto& entry : hh_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.hud_hint." + entry.first +
@@ -1105,7 +1152,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.hud_hint' must be an object");
             }
-            for (const auto& entry : hh_val->object_val) {
+            for (const auto& entry : hh_val->object()) {
                 if (entry.first != "addresses" && entry.first != "code_checks") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.hud_hint." + entry.first + "'");
@@ -1140,7 +1187,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.hud_hint.addresses' must be an object");
             }
-            for (const auto& entry : addresses_val->object_val) {
+            for (const auto& entry : addresses_val->object()) {
                 const bool known = std::any_of(
                     std::begin(address_fields), std::end(address_fields),
                     [&](const AddressField& f) { return entry.first == f.name; });
@@ -1163,19 +1210,19 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 }
             }
 
-            if (checks_val->kind != JsonValue::Kind::array || checks_val->array_val.empty() ||
-                checks_val->array_val.size() > 16u) {
+            if (checks_val->kind != JsonValue::Kind::array || checks_val->array().empty() ||
+                checks_val->array().size() > 16u) {
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.hud_hint.code_checks' must be an array of 1 to 16 checks");
             }
-            for (std::size_t i = 0; i < checks_val->array_val.size(); ++i) {
-                const auto& item = checks_val->array_val[i];
+            for (std::size_t i = 0; i < checks_val->array().size(); ++i) {
+                const auto& item = checks_val->array()[i];
                 const std::string where = "hooks.hud_hint.code_checks[" + std::to_string(i) + "]";
                 if (item.kind != JsonValue::Kind::object) {
                     return make_error(ProfileError::invalid_field,
                                       "field '" + where + "' must be an object");
                 }
-                for (const auto& entry : item.object_val) {
+                for (const auto& entry : item.object()) {
                     if (entry.first != "rva" && entry.first != "bytes") {
                         return make_error(ProfileError::unknown_field,
                                           "unknown field '" + where + "." + entry.first + "'");
@@ -1211,7 +1258,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.interaction_text' must be an object");
             }
-            for (const auto& entry : it_val->object_val) {
+            for (const auto& entry : it_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.interaction_text." + entry.first + "'");
@@ -1244,7 +1291,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.text_labels' must be an object");
             }
-            for (const auto& entry : tl_val->object_val) {
+            for (const auto& entry : tl_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.text_labels." + entry.first + "'");
@@ -1403,19 +1450,19 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.native_watch' must be an array");
             }
-            if (nw_val->array_val.size() > 64u) {
+            if (nw_val->array().size() > 64u) {
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.native_watch' may list at most 64 natives");
             }
             std::set<uint32_t> seen_rvas;
-            for (std::size_t i = 0; i < nw_val->array_val.size(); ++i) {
-                const auto& item = nw_val->array_val[i];
+            for (std::size_t i = 0; i < nw_val->array().size(); ++i) {
+                const auto& item = nw_val->array()[i];
                 const std::string where = "hooks.native_watch[" + std::to_string(i) + "]";
                 if (item.kind != JsonValue::Kind::object) {
                     return make_error(ProfileError::invalid_field,
                                       "field '" + where + "' must be an object");
                 }
-                for (const auto& entry : item.object_val) {
+                for (const auto& entry : item.object()) {
                     if (entry.first != "name" && entry.first != "rva" &&
                         entry.first != "prologue" && entry.first != "move_len") {
                         return make_error(ProfileError::unknown_field,
