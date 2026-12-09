@@ -1323,7 +1323,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.text_messages' must be an object");
             }
-            for (const auto& entry : tm_val->object_val) {
+            for (const auto& entry : tm_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.text_messages." + entry.first + "'");
@@ -1357,7 +1357,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.outfit_collections' must be an object");
             }
-            for (const auto& entry : oc_val->object_val) {
+            for (const auto& entry : oc_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.outfit_collections." + entry.first +
@@ -1389,7 +1389,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.vehicle_create' must be an object");
             }
-            for (const auto& entry : vc_val->object_val) {
+            for (const auto& entry : vc_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.vehicle_create." + entry.first + "'");
@@ -1420,7 +1420,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
                 return make_error(ProfileError::invalid_field,
                                   "field 'hooks.game_watchdog' must be an object");
             }
-            for (const auto& entry : gw_val->object_val) {
+            for (const auto& entry : gw_val->object()) {
                 if (entry.first != "locate") {
                     return make_error(ProfileError::unknown_field,
                                       "unknown field 'hooks.game_watchdog." + entry.first + "'");
