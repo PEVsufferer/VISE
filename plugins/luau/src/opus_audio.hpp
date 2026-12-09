@@ -35,9 +35,11 @@ struct OggOpusStream {
 [[nodiscard]] std::uint32_t opus_packet_samples(std::span<const std::uint8_t> packet) noexcept;
 
 // Reads one mono or stereo Ogg Opus stream. Empty for anything else: a bad
-// page checksum, a cut-off file (the last page must be marked as the last),
-// bytes or a second stream after it, a packet that is not valid, a file over
-// max_opus_file_bytes or a sound over max_opus_samples.
+// page checksum, a lost page (pages are numbered), a cut-off file (the last
+// page must be marked as the last), bytes or a second stream after it, a
+// packet that is not valid, a page that does not say where its sound stands,
+// a file over max_opus_file_bytes or a sound over max_opus_samples (counted
+// as played, after the last page's trim).
 [[nodiscard]] std::optional<OggOpusStream> parse_ogg_opus(std::span<const std::uint8_t> file) noexcept;
 
 // True where decode_ogg_opus_to_wav has a decoder to use: a Windows that ships

@@ -4935,6 +4935,31 @@ bool audio_opus_tests()
     const std::vector<std::vector<std::uint8_t>> ten(10u, silent_packet);
     const std::vector<std::uint8_t> head = opus_head(1u, 312u);
     const std::vector<std::uint8_t> good = ogg_opus_file(head, ten, 9500u);
+    // A stream put together page by page: the head page, the tags page, then the pages given.
+    const std::uint64_t no_granule = ~std::uint64_t{0};
+    const auto stream_of = [&](const std::vector<std::vector<std::uint8_t>>& sound_pages) {
+        const std::vector<std::uint8_t> tags = {0x4F, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 0, 0, 0, 0, 0, 0, 0, 0};
+        std::vector<std::uint8_t> file = ogg_page(0x02, 0, test_opus_serial, 0, {19u}, head);
+        const std::vector<std::uint8_t> tags_page = ogg_page(0x00, 0, test_opus_serial, 1, {16u}, tags);
+        file.insert(file.end(), tags_page.begin(), tags_page.end());
+        for (const auto& page : sound_pages)
+            file.insert(file.end(), page.begin(), page.end());
+        return file;
+    };
+    const std::vector<std::uint8_t> sound_one = ogg_page(0x00, 960u, test_opus_serial, 2, {1u}, silent_packet);
+    const std::vector<std::uint8_t> sound_two = ogg_page(0x00, 1920u, test_opus_serial, 3, {1u}, silent_packet);
+    const std::vector<std::uint8_t> sound_three = ogg_page(0x04, 2880u, test_opus_serial, 4, {1u}, silent_packet);
+    // One packet over three pages; a page no packet ends on stands nowhere (-1).
+    std::vector<std::uint8_t> bigger = {0x08};
+    for (unsigned i = 0; i < 554u; ++i)
+        bigger.push_back(static_cast<std::uint8_t>(i));
+    const std::vector<std::uint8_t> part_one = ogg_page(
+        0x00, no_granule, test_opus_serial, 2, {255u}, std::vector<std::uint8_t>(bigger.begin(), bigger.begin() + 255));
+    const std::vector<std::uint8_t> part_two = ogg_page(
+        0x01, no_granule, test_opus_serial, 3, {255u},
+        std::vector<std::uint8_t>(bigger.begin() + 255, bigger.begin() + 510));
+    const std::vector<std::uint8_t> part_three = ogg_page(
+        0x05, 960u, test_opus_serial, 4, {45u}, std::vector<std::uint8_t>(bigger.begin() + 510, bigger.end()));
 
     // Part 2: reading the container.
     {
@@ -4995,6 +5020,19 @@ bool audio_opus_tests()
         CHECK(joined && joined->sizes == std::vector<std::uint32_t>{300u} && joined->bytes == big);
         CHECK(joined->samples == 960u - 312u);
         CHECK(!parse_ogg_opus(two_pages(0x04))); // the second page does not say it goes on
+        const auto three_parts = parse_ogg_opus(stream_of({part_one, part_two, part_three}));
+        CHECK(three_parts && three_parts->sizes == std::vector<std::uint32_t>{555u} && three_parts->bytes == bigger);
+        CHECK(three_parts->samples == 960u - 312u);
+
+        const auto three_pages = parse_ogg_opus(stream_of({sound_one, sound_two, sound_three}));
+        CHECK(three_pages && three_pages->samples == 2880u - 312u);
+        // A first sound page that is also the last says where a short sound ends.
+        const auto short_sound =
+            parse_ogg_opus(stream_of({ogg_page(0x04, 480u, test_opus_serial, 2, {1u}, silent_packet)}));
+        CHECK(short_sound && short_sound->samples == 480u - 312u);
+        // An empty last page only ends the stream.
+        const auto closed = parse_ogg_opus(stream_of({sound_one, ogg_page(0x04, 960u, test_opus_serial, 3, {}, {})}));
+        CHECK(closed && closed->samples == 960u - 312u);
     }
 
     // Part 3: what the reader refuses.
@@ -5014,6 +5052,19 @@ bool audio_opus_tests()
             CHECK(last_page != long_file.end() && last_page != long_file.begin());
             CHECK(!parse_ogg_opus(std::vector<std::uint8_t>(long_file.begin(), last_page)));
         }
+        // Pages are numbered one after another. A page lost from the middle leaves a gap: the sound
+        // it held is gone, and the two ends of a packet around it are not one packet.
+        CHECK(!parse_ogg_opus(stream_of({sound_one, sound_three})));
+        CHECK(!parse_ogg_opus(stream_of({part_one, part_three})));
+        // A page a sound packet ends on says where the sound stands after it.
+        CHECK(!parse_ogg_opus(stream_of({sound_one, ogg_page(0x04, no_granule, test_opus_serial, 3, {1u}, silent_packet)})));
+        CHECK(!parse_ogg_opus(stream_of({ogg_page(0x00, no_granule, test_opus_serial, 2, {1u}, silent_packet),
+                                         ogg_page(0x04, 1920u, test_opus_serial, 3, {1u}, silent_packet)})));
+        // The first sound page stands at no less than its packets hold, unless it is also the
+        // last page (RFC 7845, section 4.5); a last page inside the pre-skip leaves no sound.
+        CHECK(!parse_ogg_opus(stream_of({ogg_page(0x00, 480u, test_opus_serial, 2, {1u}, silent_packet),
+                                         ogg_page(0x04, 1920u, test_opus_serial, 3, {1u}, silent_packet)})));
+        CHECK(!parse_ogg_opus(stream_of({ogg_page(0x04, 300u, test_opus_serial, 2, {1u}, silent_packet)})));
         // The file is one stream and nothing else: no bytes after it, no second stream.
         std::vector<std::uint8_t> longer = good;
         longer.insert(longer.end(), {1u, 2u, 3u});
@@ -5057,6 +5108,14 @@ bool audio_opus_tests()
         CHECK(longest && longest->samples == vise::luau::max_opus_samples);
         minutes.push_back(sixty_ms);
         CHECK(!parse_ogg_opus(ogg_opus_file(opus_head(1u, 0u), minutes)));
+        // The length is what is played: three minutes behind a pre-skip take one packet more
+        // than three minutes of packets, and the last page trims what is over.
+        const std::vector<std::vector<std::uint8_t>> trimmed(9001u, silent_packet);
+        const std::uint64_t three_minutes = vise::luau::max_opus_samples + 312u;
+        const auto exact = parse_ogg_opus(ogg_opus_file(head, trimmed, three_minutes));
+        CHECK(exact && exact->samples == vise::luau::max_opus_samples);
+        CHECK(!parse_ogg_opus(ogg_opus_file(head, trimmed, three_minutes + 1u)));
+        CHECK(!parse_ogg_opus(ogg_opus_file(head, trimmed))); // not trimmed: 648 samples over
         CHECK(!parse_ogg_opus(std::vector<std::uint8_t>(vise::luau::max_opus_file_bytes + 1u)));
     }
 

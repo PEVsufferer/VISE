@@ -144,6 +144,7 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
     std::size_t packet_index = 0;
     std::size_t page_index = 0;
     std::uint32_t serial = 0;
+    std::uint32_t sequence = 0;
     std::uint64_t granule = 0;
     std::uint64_t held = 0;   // 48 kHz samples in the sound packets, pre-skip included
     std::uint64_t origin = 0; // where the stream's first sample stands; not zero in a stream cut from a longer one
@@ -178,10 +179,17 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
             serial = read_u32(header + 14);
         else if (read_u32(header + 14) != serial)
             return std::nullopt;
+        // Pages are numbered one after another. A gap is a lost page: its sound is
+        // gone, and the two ends of a packet around it would be joined into one.
+        const std::uint32_t page_sequence = read_u32(header + 18);
+        if (page_index != 0u && page_sequence != sequence + 1u)
+            return std::nullopt;
+        sequence = page_sequence;
         if (((flags & page_continued) != 0u) != open)
             return std::nullopt;
 
         const std::uint8_t* data = header + page_header_bytes + segments;
+        bool sound_ended = false; // a sound packet ends on this page
         for (std::size_t i = 0; i < segments; ++i) {
             const std::uint8_t length = header[page_header_bytes + i];
             packet.insert(packet.end(), data, data + length);
@@ -210,27 +218,38 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
                 if (samples == 0u)
                     return std::nullopt;
                 held += samples;
-                if (held > max_opus_samples + stream.pre_skip)
+                // The longest sound, its pre-skip, and what the last packet may hold
+                // beyond the end: the last page trims that, and the length is checked there.
+                if (held > max_opus_samples + stream.pre_skip + max_packet_samples)
                     return std::nullopt;
                 stream.bytes.insert(stream.bytes.end(), packet.begin(), packet.end());
                 stream.sizes.push_back(static_cast<std::uint32_t>(packet.size()));
+                sound_ended = true;
             }
             packet.clear();
             ++packet_index;
         }
 
-        // A page no packet ends on carries -1 here.
+        const bool last = (flags & page_last) != 0u;
+        // A page says where the sound stands after the last packet that ends on it;
+        // only a page no packet ends on carries -1 here.
         const std::uint64_t page_granule = read_u64(header + 6);
-        if (page_granule != std::numeric_limits<std::uint64_t>::max()) {
+        if (page_granule == std::numeric_limits<std::uint64_t>::max()) {
+            if (sound_ended)
+                return std::nullopt;
+        } else {
             // RFC 7845, section 4.5: the first page a sound packet ends on stands at more
-            // than its packets hold when the stream was cut from a longer one.
+            // than its packets hold when the stream was cut from a longer one. It stands
+            // at less only when it is the last page too, which then ends a short sound.
             if (!origin_known && held != 0u) {
+                if (page_granule < held && !last)
+                    return std::nullopt;
                 origin = page_granule > held ? page_granule - held : 0u;
                 origin_known = true;
             }
             granule = page_granule;
         }
-        ended = (flags & page_last) != 0u;
+        ended = last;
         at += page_bytes;
         ++page_index;
     }
@@ -244,6 +263,8 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
     if (granule <= origin || granule - origin <= stream.pre_skip)
         return std::nullopt;
     stream.samples = std::min(granule - origin - stream.pre_skip, held - stream.pre_skip);
+    if (stream.samples > max_opus_samples)
+        return std::nullopt;
     return stream;
 }
 
