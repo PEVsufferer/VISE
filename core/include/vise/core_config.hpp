@@ -15,6 +15,9 @@ struct CoreConfig {
     vise_log_level_t min_log_level = VISE_LOG_INFO;
     bool enable_luau_watch = true;
     bool enable_overlay = false;
+    // For debugging plugins: stop the game's own 30 s hang check (see
+    // vise/game_watchdog.hpp), so a breakpoint does not end the game.
+    bool stop_game_watchdog = false;
     std::string profiles_dir = "profiles";
     std::string plugins_dir = "plugins";
     std::string scripts_dir = "scripts";

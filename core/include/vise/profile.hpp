@@ -155,6 +155,16 @@ struct VehicleCreateHook {
     std::vector<LocatorStep> locate;
 };
 
+// The byte whose bit 0 asks the game's watchdog thread to stop (see
+// vise/game_watchdog.hpp). Given only as code patterns: `locate` (see
+// vise/code_locator.hpp) needs a step named "quit_flag", and VISE fills
+// `quit_flag` in from the running game. Located only when vise.ini sets
+// stop_game_watchdog.
+struct GameWatchdogHook {
+    uint32_t quit_flag = 0;
+    std::vector<LocatorStep> locate;
+};
+
 // A native handler to watch: VISE hooks it (vise::core::NearHook) and writes
 // each call's arguments, and the memory they point to, to vise.log. For
 // reverse engineering only; the call itself is not changed. `prologue` pins the
@@ -189,6 +199,7 @@ struct Profile {
     std::optional<TextMessagesHook> text_messages;
     std::optional<OutfitCollectionsHook> outfit_collections;
     std::optional<VehicleCreateHook> vehicle_create;
+    std::optional<GameWatchdogHook> game_watchdog;
     std::vector<NativeWatchHook> native_watch;
 };
 

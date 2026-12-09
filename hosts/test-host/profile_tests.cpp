@@ -141,6 +141,13 @@ bool test_load_sample_profile()
     CHECK(p.vehicle_create->submit == 0u);
     CHECK(p.vehicle_create->locate.size() == 1u);
     CHECK(p.vehicle_create->locate.front().name == "submit");
+    CHECK(p.game_watchdog.has_value());
+    CHECK(p.game_watchdog->quit_flag == 0u);
+    CHECK(p.game_watchdog->locate.size() == 2u);
+    CHECK(p.game_watchdog->locate.front().name == "quit_check");
+    CHECK(p.game_watchdog->locate.back().name == "quit_flag");
+    CHECK(p.game_watchdog->locate.back().from == "quit_check");
+    CHECK(p.game_watchdog->locate.back().rel32 == 2u);
     CHECK(p.native_watch.empty());
 
     const auto missing = load_profile_file(path.parent_path() / "does-not-exist-profile.json");
@@ -537,6 +544,42 @@ bool test_parse_full_optional_fields()
           ProfileError::unknown_field);
     CHECK(with_messages(R"({"locate": []})").error == ProfileError::invalid_field);
     CHECK(with_messages(R"([1])").error == ProfileError::invalid_field);
+
+    // hooks.game_watchdog: code patterns only, with a step named quit_flag.
+    CHECK(!empty_hooks.profile.game_watchdog.has_value());
+    const auto with_watchdog = [](std::string_view watchdog_json) {
+        std::string json = R"json({
+            "schema": "vise.profile.v1",
+            "build": "2.0.0.6",
+            "executable": "game_test.exe",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "pe_image_size": 4096,
+            "coff_timestamp": "0x0000123a",
+            "validation": {"identity": "unverified", "integration": "not_verified"},
+            "host": {"adapter": null, "approved_runner_builds": []},
+            "capabilities": [],
+            "hooks": {"game_watchdog": )json";
+        json += watchdog_json;
+        json += "}}";
+        return parse_profile_json(json);
+    };
+    const std::string watchdog_steps =
+        R"({"name": "check", "scan": "8A 05 ?? ?? ?? ?? A8 01"}, )"
+        R"({"name": "quit_flag", "from": "check", "rel32": 2})";
+    const auto located_watchdog = with_watchdog(R"({"locate": [)" + watchdog_steps + "]}");
+    CHECK(located_watchdog.error == ProfileError::none);
+    CHECK(located_watchdog.profile.game_watchdog.has_value());
+    CHECK(located_watchdog.profile.game_watchdog->locate.size() == 2u);
+    CHECK(located_watchdog.profile.game_watchdog->quit_flag == 0u);
+    CHECK(!located_watchdog.profile.text_messages.has_value());
+    CHECK(with_watchdog(R"({"locate": [{"name": "check", "scan": "8A 05 ?? ?? ?? ?? A8 01"}]})")
+              .error == ProfileError::missing_field);
+    CHECK(with_watchdog("{}").error == ProfileError::missing_field);
+    CHECK(with_watchdog(R"({"quit_flag": "0x10"})").error == ProfileError::unknown_field);
+    CHECK(with_watchdog(R"({"locate": [)" + watchdog_steps + R"(], "code_checks": []})").error ==
+          ProfileError::unknown_field);
+    CHECK(with_watchdog(R"({"locate": []})").error == ProfileError::invalid_field);
+    CHECK(with_watchdog(R"([1])").error == ProfileError::invalid_field);
 
     // hooks.native_watch: name, rva, 8-64 prologue bytes, move_len 5-16.
     CHECK(empty_hooks.profile.native_watch.empty());

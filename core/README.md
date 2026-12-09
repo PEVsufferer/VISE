@@ -72,7 +72,9 @@ as tick dispatch.
 - **Runtime configuration parser** (`<vise/core_config.hpp>`): parses optional
   `vise.ini` files (`parse_core_config`, `load_core_config_file`) with bounded
   ranges for `tick_hz` (`[1, 240]`) and `poll_interval_ms` (`[5, 1000]`),
-  `log_level`, `enable_luau_watch`, and safe relative subdirectory names
+  `log_level`, `enable_luau_watch`, `enable_overlay`, the debug-only
+  `stop_game_watchdog` (see `<vise/game_watchdog.hpp>`), and safe relative
+  subdirectory names
   (`profiles_dir`, `plugins_dir`, `scripts_dir`) rejecting path traversal and
   absolute paths.
 - **Native & interface dispatch registry** (`<vise/native_registry.hpp>`):

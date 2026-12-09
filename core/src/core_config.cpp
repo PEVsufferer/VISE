@@ -282,6 +282,11 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
             if (!parse_bool(value, enabled))
                 return make_error(line_number, "enable_overlay must be true, false, 1, or 0");
             parsed.enable_overlay = enabled;
+        } else if (key == "stop_game_watchdog") {
+            bool enabled = false;
+            if (!parse_bool(value, enabled))
+                return make_error(line_number, "stop_game_watchdog must be true, false, 1, or 0");
+            parsed.stop_game_watchdog = enabled;
         } else if (key == "profiles_dir") {
             if (!is_safe_relative_subdir(value))
                 return make_error(line_number, "profiles_dir must be a safe relative subdirectory");

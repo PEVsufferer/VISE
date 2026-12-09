@@ -103,6 +103,12 @@
         {"name": "find_message", "scan": "56 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 8B 50 20 85 D2 74 ?? 41 89 C9 48 8B 40 28 41 89 C8 FF CA 41 80 E1 7F 41 C1 E8 07 C4 C1 79 6E C1 C4 E2 79 78 C0 41 21 D0 4D 69 D0 90 03 00 00"},
         {"name": "tables", "from": "find_message", "rel32": "0x04"}
       ]
+    },
+    "game_watchdog": {
+      "locate": [
+        {"name": "quit_check", "scan": "8A 05 ?? ?? ?? ?? A8 01 0F 85 ?? ?? ?? ?? 41 BF FF FF FF 0F BD 1E 00 00 00"},
+        {"name": "quit_flag", "from": "quit_check", "rel32": "0x02"}
+      ]
     }
   }
 }

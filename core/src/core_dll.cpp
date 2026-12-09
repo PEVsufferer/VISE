@@ -3,6 +3,7 @@
 #include <vise/core_runtime.h>
 #include <vise/fault_guard.hpp>
 #include <vise/game_ui_runtime.hpp>
+#include <vise/game_watchdog.hpp>
 #include <vise/hud_hint.hpp>
 #include <vise/interaction_text.hpp>
 #include <vise/outfit_collections.hpp>
@@ -645,6 +646,33 @@ void log_interaction_text_fault(const char* step,
                           target, report);
     } catch (...) {
     }
+}
+
+// Stops the game's watchdog thread (vise/game_watchdog.hpp) through the byte
+// that `located` (hooks.game_watchdog.locate) found. Returns why it was not
+// stopped, or "" when it was. The byte must be writable game data.
+std::string stop_game_watchdog_in_game(const vise::core::LocatorResult& located,
+                                       uint64_t image_base,
+                                       uint32_t image_size)
+{
+    if (!located.ok)
+        return "its code pattern was not found (" + located.error + ")";
+    const auto rva = located.rva(vise::core::game_watchdog_locate_step);
+    if (!rva.has_value())
+        return "its code pattern has no step named 'quit_flag'";
+    if (*rva >= image_size)
+        return "its code pattern led outside the game";
+    auto* flag = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(image_base + *rva));
+    MEMORY_BASIC_INFORMATION mbi{};
+    constexpr DWORD kWritable = PAGE_READWRITE | PAGE_WRITECOPY;
+    if (!VirtualQuery(flag, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u || (mbi.Protect & kWritable) == 0u) {
+        return "its code pattern led to rva=" + format_hex_u32(*rva) +
+               ", which is not writable game data";
+    }
+    if (!vise::core::stop_game_watchdog(flag))
+        return "setting its flag at rva=" + format_hex_u32(*rva) + " faulted";
+    return "";
 }
 
 // Resolves the addresses `hook` holds (found by its code patterns) into
@@ -2068,6 +2096,7 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
            " enable_luau_watch=" + std::string(config.enable_luau_watch ? "true" : "false") +
            " enable_overlay=" + std::string(config.enable_overlay ? "true" : "false") +
+           (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            " profiles_dir='" + config.profiles_dir +
            "' plugins_dir='" + config.plugins_dir +
            "' scripts_dir='" + config.scripts_dir + "'";
@@ -2599,8 +2628,16 @@ private:
             const bool locate_messages = text_messages_cfg.has_value();
             const bool locate_outfits = outfit_collections_cfg.has_value();
             const bool locate_vehicles = vehicle_create_cfg.has_value();
+            // Looked for only when vise.ini asks for it.
+            const bool locate_watchdog =
+                config.stop_game_watchdog && matched_profile->game_watchdog.has_value();
+            if (config.stop_game_watchdog && !locate_watchdog) {
+                log(VISE_LOG_WARN, "stop_game_watchdog: the profile for build '" +
+                                       matched_profile->build +
+                                       "' has no hooks.game_watchdog; the game's watchdog keeps running");
+            }
             if (locate_context || locate_hint || locate_text || locate_labels || locate_messages ||
-                locate_outfits || locate_vehicles) {
+                locate_outfits || locate_vehicles || locate_watchdog) {
                 const auto search_start = std::chrono::steady_clock::now();
                 std::string code_problem;
                 const auto code_ranges =
@@ -2612,6 +2649,7 @@ private:
                 vise::core::LocatorResult messages_located{};
                 vise::core::LocatorResult outfits_located{};
                 vise::core::LocatorResult vehicles_located{};
+                vise::core::LocatorResult watchdog_located{};
                 if (code_ranges.empty()) {
                     context_located.error = code_problem;
                     hint_located.error = code_problem;
@@ -2620,6 +2658,7 @@ private:
                     messages_located.error = code_problem;
                     outfits_located.error = code_problem;
                     vehicles_located.error = code_problem;
+                    watchdog_located.error = code_problem;
                 } else {
                     if (locate_context) {
                         context_located = locate_in_game(script_context_cfg->locate, matched_base,
@@ -2649,6 +2688,11 @@ private:
                     if (locate_vehicles) {
                         vehicles_located = locate_in_game(vehicle_create_cfg->locate, matched_base,
                                                           match->identity.image_size, code_ranges);
+                    }
+                    if (locate_watchdog) {
+                        watchdog_located =
+                            locate_in_game(matched_profile->game_watchdog->locate, matched_base,
+                                           match->identity.image_size, code_ranges);
                     }
                 }
                 const auto search_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2773,6 +2817,19 @@ private:
                                                     : vehicles_located.error) +
                                                ")");
                         vehicle_create_cfg.reset();
+                    }
+                }
+                if (locate_watchdog) {
+                    const std::string refused = stop_game_watchdog_in_game(
+                        watchdog_located, matched_base, match->identity.image_size);
+                    if (refused.empty()) {
+                        log(VISE_LOG_INFO,
+                            "stop_game_watchdog: the game's watchdog thread was asked to stop; "
+                            "the game no longer ends itself after 30 s without progress, so a "
+                            "real hang lasts until the game is closed");
+                    } else {
+                        log(VISE_LOG_WARN, "stop_game_watchdog: the game's watchdog keeps running: " +
+                                               refused);
                     }
                 }
             }

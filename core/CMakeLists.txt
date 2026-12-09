@@ -4,6 +4,7 @@ add_library(vise_offline_core STATIC
     src/fault_guard.cpp
     src/fiber_scheduler.cpp
     src/game_ui.cpp
+    src/game_watchdog.cpp
     src/hud_hint.cpp
     src/interaction_text.cpp
     src/outfit_collections.cpp

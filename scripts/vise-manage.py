@@ -46,6 +46,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "log_level": "info",
     "enable_luau_watch": True,
     "enable_overlay": False,
+    "stop_game_watchdog": False,
     "profiles_dir": "profiles",
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
@@ -435,7 +436,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["log_level"] = lower
-        elif key in ("enable_luau_watch", "enable_overlay"):
+        elif key in ("enable_luau_watch", "enable_overlay", "stop_game_watchdog"):
             lower = value.lower()
             if lower in ("true", "1"):
                 result.config[key] = True
@@ -2869,6 +2870,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "enable_overlay=true is enabled in vise.ini (opt-in DX12 overlay)",
                 "Set enable_overlay = false if you only use vise-menu.asi or hit DX12 swapchain issues.",
                 path=str(ini_path),
+            )
+        if cfg_result.config["stop_game_watchdog"]:
+            add_check(
+                "config.game_watchdog_stopped",
+                "warn",
+                "stop_game_watchdog=true in vise.ini: the game no longer ends itself after 30 s "
+                "without progress, so a real hang lasts until the game is closed",
+                "Set stop_game_watchdog = false when you are not debugging a plugin.",
             )
     else:
         if cfg_result.error_details:

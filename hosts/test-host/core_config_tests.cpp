@@ -84,6 +84,7 @@ bool has_default_values(const CoreConfig& cfg) noexcept
            cfg.min_log_level == VISE_LOG_INFO &&
            cfg.enable_luau_watch &&
            !cfg.enable_overlay &&
+           !cfg.stop_game_watchdog &&
            cfg.profiles_dir == "profiles" &&
            cfg.plugins_dir == "plugins" &&
            cfg.scripts_dir == "scripts";
@@ -223,6 +224,21 @@ bool test_valid_full_ini_parsing()
         CHECK(!overlay_explicit_false.config.enable_overlay);
     }
 
+    {
+        const auto watchdog_on = parse_core_config("Stop_Game_Watchdog = true\n");
+        CHECK(watchdog_on.ok);
+        CHECK(watchdog_on.config.stop_game_watchdog);
+        CHECK(!watchdog_on.config.enable_overlay);
+
+        const auto watchdog_one = parse_core_config("stop_game_watchdog = 1\n");
+        CHECK(watchdog_one.ok);
+        CHECK(watchdog_one.config.stop_game_watchdog);
+
+        const auto watchdog_off = parse_core_config("stop_game_watchdog = false\n");
+        CHECK(watchdog_off.ok);
+        CHECK(!watchdog_off.config.stop_game_watchdog);
+    }
+
     return true;
 }
 
@@ -265,6 +281,8 @@ bool test_reject_invalid_booleans_and_log_levels()
              "enable_overlay = on",
              "enable_overlay = off",
              "enable_overlay = 2",
+             "stop_game_watchdog = yes",
+             "stop_game_watchdog = 2",
              "enable_overlay =",
              "log_level = verbose",
              "log_level = warning",
