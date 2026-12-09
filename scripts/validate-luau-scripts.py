@@ -307,6 +307,8 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_LOAD_OUTFIT_COLLECTION": "i32->b",
     "VISE::_CREATE_VEHICLE": "u64,v3,f32->i32",
     "VISE::_CREATE_PED": "u64,v3,f32->i32",
+    "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
+    "VISE::_CLEAR_OBJECTIVE": "u32->b",
 }
 
 # Exact 64-bit hashes for VISE's built-in natives (hud_hint.hpp, interaction_text.hpp, text_labels.hpp,
@@ -320,6 +322,8 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X564953454F434C31": "VISE::_LOAD_OUTFIT_COLLECTION",
     "0X5649534543525631": "VISE::_CREATE_VEHICLE",
     "0X5649534550454431": "VISE::_CREATE_PED",
+    "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
+    "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.

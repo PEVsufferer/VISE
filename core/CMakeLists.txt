@@ -11,6 +11,7 @@ add_library(vise_offline_core STATIC
     src/vehicle_create.cpp
     src/inline_hook.cpp
     src/near_hook.cpp
+    src/objective_text.cpp
     src/native_registry.cpp
     src/offline_core.cpp
     src/pattern_scanner.cpp

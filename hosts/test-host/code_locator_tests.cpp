@@ -5,6 +5,7 @@
 #include <vise/code_locator.hpp>
 #include <vise/hud_hint.hpp>
 #include <vise/interaction_text.hpp>
+#include <vise/objective_text.hpp>
 #include <vise/pattern_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/text_labels.hpp>
@@ -380,6 +381,7 @@ bool test_profile_locators_find_their_layout()
     CHECK(loaded.profile.text_messages.has_value());
     CHECK(loaded.profile.outfit_collections.has_value());
     CHECK(loaded.profile.vehicle_create.has_value());
+    CHECK(loaded.profile.objective_text.has_value());
     const std::span<const LocatorStep> context_locator = loaded.profile.script_context->locate;
     const std::span<const LocatorStep> hint_locator = loaded.profile.hud_hint->locate;
     const std::span<const LocatorStep> text_locator = loaded.profile.interaction_text->locate;
@@ -387,6 +389,7 @@ bool test_profile_locators_find_their_layout()
     const std::span<const LocatorStep> messages_locator = loaded.profile.text_messages->locate;
     const std::span<const LocatorStep> outfits_locator = loaded.profile.outfit_collections->locate;
     const std::span<const LocatorStep> vehicles_locator = loaded.profile.vehicle_create->locate;
+    const std::span<const LocatorStep> objective_locator = loaded.profile.objective_text->locate;
     CHECK(check_locator(context_locator).empty());
     CHECK(check_locator(hint_locator).empty());
     CHECK(check_locator(text_locator).empty());
@@ -394,9 +397,11 @@ bool test_profile_locators_find_their_layout()
     CHECK(check_locator(messages_locator).empty());
     CHECK(check_locator(outfits_locator).empty());
     CHECK(check_locator(vehicles_locator).empty());
+    CHECK(check_locator(objective_locator).empty());
 
     for (const auto locator : {context_locator, hint_locator, text_locator, labels_locator,
-                               messages_locator, outfits_locator, vehicles_locator}) {
+                               messages_locator, outfits_locator, vehicles_locator,
+                               objective_locator}) {
         Image image(0x80000u, 0x1000u, 0x60000u);
         const auto placed = lay_out(locator, image, 0x2000u, 0x70000u);
         const auto result = locate_code(locator, image.view());
@@ -524,6 +529,22 @@ bool test_profile_locators_find_their_layout()
     CHECK(vehicles_hook.submit == vehicles_placed.find("submit")->second);
     CHECK(!vehicle_create_from_located(partial, vehicles_hook));
     CHECK(!vehicle_create_from_located(failed, vehicles_hook));
+
+    Image objective_image(0x80000u, 0x1000u, 0x60000u);
+    const auto objective_placed = lay_out(objective_locator, objective_image, 0x2000u, 0x70000u);
+    const auto objective_located = locate_code(objective_locator, objective_image.view());
+    ObjectiveTextHook objective_hook{};
+    CHECK(objective_text_from_located(objective_located, objective_hook));
+    CHECK(objective_hook.native_lock == objective_placed.find("native_lock")->second);
+    CHECK(objective_hook.lock == objective_placed.find("lock")->second);
+    CHECK(objective_hook.unlock == objective_placed.find("unlock")->second);
+    CHECK(objective_hook.manager == objective_placed.find("manager")->second);
+    CHECK(objective_hook.set_text == objective_placed.find("set_text")->second);
+    CHECK(objective_hook.print == objective_placed.find("print")->second);
+    CHECK(objective_hook.clear == objective_placed.find("clear")->second);
+    CHECK(objective_hook.native_lock >= 0x70000u);
+    CHECK(!objective_text_from_located(partial, objective_hook));
+    CHECK(!objective_text_from_located(failed, objective_hook));
 
     CHECK(context_locator.size() == 1u);
     CHECK(context_locator[0].name == script_context_locate_step);

@@ -165,6 +165,17 @@ struct GameWatchdogHook {
     std::vector<LocatorStep> locate;
 };
 
+struct ObjectiveTextHook {
+    uint32_t native_lock = 0;
+    uint32_t lock = 0;
+    uint32_t unlock = 0;
+    uint32_t manager = 0;
+    uint32_t set_text = 0;
+    uint32_t print = 0;
+    uint32_t clear = 0;
+    std::vector<LocatorStep> locate;
+};
+
 // A native handler to watch: VISE hooks it (vise::core::NearHook) and writes
 // each call's arguments, and the memory they point to, to vise.log. For
 // reverse engineering only; the call itself is not changed. `prologue` pins the
@@ -200,6 +211,7 @@ struct Profile {
     std::optional<OutfitCollectionsHook> outfit_collections;
     std::optional<VehicleCreateHook> vehicle_create;
     std::optional<GameWatchdogHook> game_watchdog;
+    std::optional<ObjectiveTextHook> objective_text;
     std::vector<NativeWatchHook> native_watch;
 };
 
