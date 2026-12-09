@@ -716,22 +716,36 @@ A runnable version is [`scripts/examples/text_message.luau`](../scripts/examples
 
 The game keeps clothes in outfit collections. `MISC::_REQUEST_OUTFIT_COLLECTION` makes an empty one, and natives such as `MISC::_COPY_PED_OUTFIT_TO_COLLECTION` fill it with what a ped wears. To put a collection on a ped, the game has to load its look first. Its own scripts do that through a script task a mod can't wait on, so `MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION` only gives the empty default. `VISE::_LOAD_OUTFIT_COLLECTION` asks the game to load it. After that the game's natives finish the job: read the collection's request, wait until it has streamed in, apply it.
 
-```luau
--- Dresses the player in what `source` (any ped handle) is wearing.
-local loading: { coll: number, req: string? }? = nil
+This example keeps a copy of the player's clothes on `F6` and puts it back on them on `F7`, for example after changing in a store. A copy of any other ped's outfit works the same way: pass that ped's handle to the copy.
 
-local function copy_outfit(source: string)
-    local _, coll = vise.native.call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
-    local _, copied = vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", source, coll)
-    local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", coll)
-    if copied and ok and taken then
-        loading = { coll = coll }
-    else
-        vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
-    end
+```luau
+local function player(): string
+    return vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
 end
 
+local kept: number? = nil -- the copy: an outfit collection
+local loading: { coll: number, req: string? }? = nil
+
 vise.on_tick(function(_dt: number)
+    if not vise.native.available() then
+        return
+    end
+    if vise.input.just_pressed("F6") and kept == nil and loading == nil then
+        local coll = vise.native.call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
+        if vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", player(), coll) then
+            kept = coll
+        else
+            vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
+        end
+    end
+    if vise.input.just_pressed("F7") and kept ~= nil and loading == nil then
+        local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", kept)
+        if ok and taken then
+            loading = { coll = kept }
+            kept = nil
+        end
+    end
+
     local l = loading
     if l == nil then
         return
@@ -739,8 +753,7 @@ vise.on_tick(function(_dt: number)
     -- The request: 12 bytes, carried as a 16-byte "h" value.
     l.req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
     if vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", l.req) then
-        local me = vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
-        vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", me, l.req, false)
+        vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", player(), l.req, false)
         vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", l.coll)
         loading = nil
     end
