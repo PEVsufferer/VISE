@@ -78,6 +78,8 @@ Validate scripts statically before launching GTA VI (catches unknown 64-bit hash
 python scripts/validate-luau-scripts.py scripts/ --strict --check
 ```
 
+The validator checks file sizes against the default limit. If your `vise.ini` sets `max_source_bytes`, pass the same number: `--max-source-bytes 524288`.
+
 You can also test scripts offline with zero game launch using `vise-offline-demo.exe --watch ./scripts` (press **Enter** to step 500 ms of host time; type `quit` to stop).
 
 ---

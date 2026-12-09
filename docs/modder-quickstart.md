@@ -176,6 +176,8 @@ Run the strict static validator to catch bad 64-bit native hashes, ABI crash haz
 python scripts/validate-luau-scripts.py scripts/ --strict --check
 ```
 
+If your `vise.ini` sets `max_source_bytes`, pass the same number so the size check matches the game: `--max-source-bytes 524288`.
+
 You can also invoke it through `vise-manage` or VS Code's default test task (`Ctrl+Shift+B` / `Terminal -> Run Test Task -> VISE: Validate Luau Scripts`):
 
 ```bash

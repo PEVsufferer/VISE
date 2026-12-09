@@ -272,8 +272,11 @@ NATIVE_CALL_RE = re.compile(
     re.MULTILINE,
 )
 
-# Maximum .luau source size the VISE Luau script watcher accepts by default.
+# Maximum .luau source size the VISE Luau script watcher accepts by default, and the
+# range vise.ini's max_source_bytes is clamped to (plugins/luau/src/luau_config.hpp).
 MAX_WATCHER_SOURCE_BYTES = 256 * 1024
+MIN_MAX_SOURCE_BYTES = 4 * 1024
+UPPER_MAX_SOURCE_BYTES = 1024 * 1024
 
 # Exact slot types accepted by parse_slot_type() in plugins/luau/src/plugin.cpp:390-442.
 # Maps token -> (native_slot_cells, lua_value_count).
@@ -2583,6 +2586,7 @@ def validate_source(
     *,
     source_bytes: Optional[int] = None,
     source_path: Optional[pathlib.Path] = None,
+    max_source_bytes: int = MAX_WATCHER_SOURCE_BYTES,
 ) -> tuple[list[Diagnostic], int, int]:
     """Validate Luau source text and return (diagnostics, hashes_checked, names_checked)."""
     code, directives = strip_luau_comments(source)
@@ -2598,7 +2602,7 @@ def validate_source(
     names_checked = 0
 
     byte_len = source_bytes if source_bytes is not None else len(source.encode("utf-8"))
-    if byte_len > MAX_WATCHER_SOURCE_BYTES:
+    if byte_len > max_source_bytes:
         diagnostics.append(
             Diagnostic(
                 file=file_label,
@@ -2608,7 +2612,7 @@ def validate_source(
                 rule="source-over-watcher-limit",
                 message=(
                     f"Source file is {byte_len} bytes, exceeding the "
-                    f"{MAX_WATCHER_SOURCE_BYTES}-byte Luau watcher limit."
+                    f"{max_source_bytes}-byte Luau watcher limit."
                 ),
             )
         )
@@ -2991,6 +2995,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="CI/check mode: concise summary and non-zero exit code on failure.",
     )
+    parser.add_argument(
+        "--max-source-bytes",
+        type=int,
+        default=MAX_WATCHER_SOURCE_BYTES,
+        help=(
+            "Source size limit in bytes; pass the max_source_bytes of your vise.ini when it "
+            f"sets one (default: {MAX_WATCHER_SOURCE_BYTES}, clamped to "
+            f"{MIN_MAX_SOURCE_BYTES}..{UPPER_MAX_SOURCE_BYTES} like the runtime)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -3013,6 +3027,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    max_source_bytes = min(max(args.max_source_bytes, MIN_MAX_SOURCE_BYTES), UPPER_MAX_SOURCE_BYTES)
+
     all_diagnostics: list[Diagnostic] = []
     scanned_files: list[str] = []
     total_hashes = 0
@@ -3024,7 +3040,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         raw_bytes = file_path.read_bytes()
         source = raw_bytes.decode("utf-8", errors="replace")
         file_diags, h_count, n_count = validate_source(
-            source, label, catalog, source_bytes=len(raw_bytes), source_path=file_path
+            source,
+            label,
+            catalog,
+            source_bytes=len(raw_bytes),
+            source_path=file_path,
+            max_source_bytes=max_source_bytes,
         )
         all_diagnostics.extend(file_diags)
         total_hashes += h_count
