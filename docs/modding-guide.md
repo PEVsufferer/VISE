@@ -567,6 +567,7 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 | `log_level` | `info` | `trace`, `debug`, `info`, `warn`, `error` | Minimum severity logged for plugin messages in `vise.log` (core lifecycle messages are always logged). |
 | `enable_luau_watch` | `true` | `true`, `false`, `1`, `0` | Automatically attaches `vise-luau.asi` / `libvise-luau.so` directory watching to `<root_dir>/<scripts_dir>`. |
 | `enable_overlay` | `false` | `true`, `false`, `1`, `0` | Opt-in switch for VISE's in-process DX12 Dear ImGui overlay hook (disabled by default for maximum stability; `vise-menu.asi` uses its own click-through D3D11 overlay and works with `enable_overlay = false`). |
+| `stop_game_watchdog` | `false` | `true`, `false`, `1`, `0` | For debugging plugins only: stops the game's own watchdog thread, which otherwise ends the game after 30 s without progress (see [The game's own 30 s watchdog](#the-games-own-30-s-watchdog)). There is no way back until the game restarts: a real hang then lasts until you close the game. |
 | `profiles_dir` | `profiles` | Safe relative subdirectory | Directory under `<root_dir>` containing `*.json` build profiles and `natives*.json` catalogs. |
 | `plugins_dir` | `plugins` | Safe relative subdirectory | Directory under `<root_dir>` containing `.asi` / `.so` plugins, loaded in deterministic filename order. |
 | `scripts_dir` | `scripts` | Safe relative subdirectory | Directory under `<root_dir>` watched for `.luau` scripts when `enable_luau_watch = true`. |
@@ -609,6 +610,24 @@ EXCEPTION_ACCESS_VIOLATION (0xC0000005) reading 0x0000000000000000 at my_mod.asi
 ```
 
 Match the reported `+0xRVA` directly against your plugin's `.pdb` / `.map` or `objdump` disassembly to pinpoint the exact faulting instruction.
+
+### The game's own 30 s watchdog
+
+GTA VI has a watchdog thread of its own. Once a second it checks that the game is still moving on, and after 30 checks in a row without progress it ends the process on purpose by writing to address `0`. On `1.0.2.1` a crash report for it reads as an access violation **writing** `0x0000000000000000` at `game_scarlett_master.exe+0x23CF683`; the instruction there holds the constant `0x4D8BD421`. VISE's fault guard never sees this write, because it happens on the game's own thread, not inside a plugin call.
+
+It is not a fault in the game or in VISE: something held the game for half a minute. Common causes:
+- debugging a plugin: stepping through a `tick`, or a breakpoint that holds the game's main thread while other threads run, lets the watchdog thread run and count on;
+- a slow synchronous load or wait inside a tick or a native call;
+- a deadlock in a tick (for example two locks taken in opposite orders on two threads).
+
+To debug a plugin with breakpoints, set `stop_game_watchdog = true` in `vise.ini`. VISE then finds the watchdog loop by its code pattern (`hooks.game_watchdog.locate` in the profile), checks that it leads to writable game data, and sets bit 0 of the byte the loop reads on every pass: the game's own request for that thread to stop, the same one its shutdown code makes. `vise.log` says which way it went:
+
+```text
+[INFO] stop_game_watchdog: the game's watchdog thread was asked to stop; the game no longer ends itself after 30 s without progress, so a real hang lasts until the game is closed
+[WARN] stop_game_watchdog: the game's watchdog keeps running: its code pattern was not found (...)
+```
+
+Leave it off for normal play: with the watchdog stopped, a real hang no longer ends the game, and there is no way to start the thread again until the game restarts.
 
 ### Common Plugin Load Diagnostics
 

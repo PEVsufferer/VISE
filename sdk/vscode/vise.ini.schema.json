@@ -41,6 +41,11 @@
           "default": false,
           "description": "Opt-in D3D11/DX12 overlay hook (defaults to false for safety)."
         },
+        "stop_game_watchdog": {
+          "type": "boolean",
+          "default": false,
+          "description": "For debugging plugins only: stops the game's own watchdog, which otherwise ends the game after 30 s without progress. A real hang then lasts until the game is closed."
+        },
         "profiles_dir": {
           "type": "string",
           "minLength": 1,

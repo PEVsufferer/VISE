@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`stop_game_watchdog` debug switch (`vise.ini`, issue #83):** GTA VI ends itself when nothing moves the game on for 30 s (an access violation writing `0x0` at `game_scarlett_master.exe+0x23CF683` on `1.0.2.1`), which also ends a debugging session as soon as a plugin sits at a breakpoint for half a minute. With `stop_game_watchdog = true`, VISE finds the watchdog loop through `hooks.game_watchdog.locate` in `profiles/1.0.2.1.json` and sets the game's own stop request for that thread. Off by default; `docs/modding-guide.md` explains the crash signature and when to use the switch. New `vise.offline.core.game_watchdog` CTest suite.
+
 ### Fixed
 - **Engine-Native Fast Run (`vise-menu.asi`, Issue #18 — credits `@ApolloVulpez` / `QuicksilverVI`):** Replaced coordinate micro-stepping with lazy, byte-verified GTA VI `1.0.2.1` physics integrator (`0x0023777B`), angular rotation undo (`0x04447440`), contact solver (`0x00399287`), collider speed-cap (`0x051EE9B0`), and anim-context timestep (`0x04EDEBB3`) hooks targeting only the local player ped's collider while grounded on foot, delivering smooth true `mult`x running speed with full native collision and clean byte/unwind restoration on shutdown.
 - **Native Catalog `IS_THIS_MODEL_A_HELI` / `IS_THIS_MODEL_A_CAR` / `_IS_THIS_MODEL_A_JETSKI` Swap (Issue #80):** Fixed upstream shifted names verified against `CVehicleModelInfo + 0x1DC` disassembly (`0x53852E42645E00E9` -> `VEHICLE::IS_THIS_MODEL_A_CAR` `[+0x1DC]==0`, `0x6241EB3F464A92E9` -> `VEHICLE::IS_THIS_MODEL_A_HELI` `[+0x1DC]==5`, `0xB9874E62FB539C94` -> `VEHICLE::_IS_THIS_MODEL_A_JETSKI` `[+0x1DC] in 9..11 && ([+0x408]>>7)`) across `profiles/natives.1.0.2.1.json`, `sdk/include/vise_natives.hpp`, `sdk/luau/vise.d.luau`, `scripts/sync-vi-natives.py`, and `site/data/`.

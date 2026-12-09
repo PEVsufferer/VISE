@@ -1200,6 +1200,37 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(checks_bad["config.luau_limit_clamped.max_scripts"]["status"], "warn")
             self.assertIn("clamped to 64", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
 
+    def test_doctor_warns_when_the_game_watchdog_is_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            (target / "vise.ini").write_text(
+                "[vise]\nstop_game_watchdog = true\n", encoding="utf-8"
+            )
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            checks = {c["id"]: c for c in report["checks"]}
+            self.assertEqual(checks["config.game_watchdog_stopped"]["status"], "warn")
+            self.assertEqual(checks["config.vise_ini"]["status"], "ok")
+
+            (target / "vise.ini").write_text(
+                "[vise]\nstop_game_watchdog = maybe\n", encoding="utf-8"
+            )
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            messages = [c["message"] for c in report["checks"] if c["id"] == "config.vise_ini"]
+            self.assertTrue(any("stop_game_watchdog must be true, false, 1, or 0" in m for m in messages))
+
+            (target / "vise.ini").write_text("[vise]\nstop_game_watchdog = 0\n", encoding="utf-8")
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            checks = {c["id"]: c for c in report["checks"]}
+            self.assertNotIn("config.game_watchdog_stopped", checks)
+
     def test_doctor_warns_on_clamped_vise_ini_luau_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -33,6 +33,13 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.profiles COMMAND vise_profile_tests)
     set_tests_properties(vise.offline.core.profiles PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_game_watchdog_tests game_watchdog_tests.cpp)
+    target_include_directories(vise_game_watchdog_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    target_link_libraries(vise_game_watchdog_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_game_watchdog_tests)
+    add_test(NAME vise.offline.core.game_watchdog COMMAND vise_game_watchdog_tests)
+    set_tests_properties(vise.offline.core.game_watchdog PROPERTIES TIMEOUT 15)
+
     add_executable(vise_core_config_tests core_config_tests.cpp)
     target_link_libraries(vise_core_config_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_core_config_tests)
