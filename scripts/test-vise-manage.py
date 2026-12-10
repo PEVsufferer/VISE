@@ -2342,5 +2342,243 @@ class ViseManageTests(unittest.TestCase):
                 if chk["severity"] != "ok":
                     self.assertTrue(chk.get("fix"), f"missing fix hint on {chk['id']}")
 
+    def test_install_refuses_symlinks_on_targets_manifest_backup_and_dry_run(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("os.symlink not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+
+            outside_manifest = root / "outside_manifest.txt"
+            outside_manifest.write_text("KEEP-MANIFEST", encoding="utf-8")
+            outside_bak = root / "outside_bak.bin"
+            outside_ini = root / "outside_ini.txt"
+            outside_ini.write_text("KEEP-INI", encoding="utf-8")
+
+            # 1. Symlinked manifest must fail in both --dry-run and real install without touching outside file.
+            t1 = root / "runner_manifest_sym"
+            t1.mkdir()
+            try:
+                os.symlink(str(outside_manifest), t1 / ".vise-manage-manifest.json")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable without elevated privileges on this platform")
+            for extra in (["--dry-run"], []):
+                res = run_cli("install", "--target", str(t1), "--bundle", str(win_zip), *extra, "--json")
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("symlink", json.loads(res.stdout)["error"].lower())
+                self.assertEqual(outside_manifest.read_text(encoding="utf-8"), "KEEP-MANIFEST")
+
+            # 2. Symlinked vise.ini must be refused.
+            t2 = root / "runner_ini_sym"
+            t2.mkdir()
+            os.symlink(str(outside_ini), t2 / "vise.ini")
+            res2 = run_cli("install", "--target", str(t2), "--bundle", str(win_zip), "--force-config", "--json")
+            self.assertEqual(res2.returncode, 2, res2.stdout + res2.stderr)
+            self.assertIn("symlink", json.loads(res2.stdout)["error"].lower())
+            self.assertEqual(outside_ini.read_text(encoding="utf-8"), "KEEP-INI")
+
+            # 3. Symlinked plugins/ directory must be refused (even in --dry-run).
+            t3 = root / "runner_plugins_sym"
+            t3.mkdir()
+            ext_plugins = root / "ext_plugins"
+            ext_plugins.mkdir()
+            os.symlink(str(ext_plugins), t3 / "plugins")
+            res3 = run_cli("install", "--target", str(t3), "--bundle", str(win_zip), "--dry-run", "--json")
+            self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
+            self.assertIn("symlink", json.loads(res3.stdout)["error"].lower())
+
+            # 4. Dangling symlink at xinput1_4.dll.pre-vise.bak must be refused and not create outside file.
+            t4 = root / "runner_bak_sym"
+            t4.mkdir()
+            (t4 / "xinput1_4.dll").write_bytes(b"THIRD-PARTY-XINPUT")
+            os.symlink(str(outside_bak), t4 / "xinput1_4.dll.pre-vise.bak")
+            res4 = run_cli("install", "--target", str(t4), "--bundle", str(win_zip), "--json")
+            self.assertEqual(res4.returncode, 2, res4.stdout + res4.stderr)
+            self.assertIn("symlink", json.loads(res4.stdout)["error"].lower())
+            self.assertFalse(outside_bak.exists())
+
+    def test_install_windows_uppercase_core_and_xinput_preserve_backup_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle_zip = root / "upper_win.zip"
+            with zipfile.ZipFile(bundle_zip, "w") as zf:
+                zf.writestr("VISE_CORE.DLL", build_minimal_pe64(["vise_core_bootstrap"]))
+                zf.writestr("XINPUT1_4.DLL", build_minimal_pe64(["XInputGetState"]))
+                zf.writestr("profiles/1.0.2.1.json", json.dumps({"schema": "vise.profile.v1", "build": "1.0.2.1"}))
+
+            target = root / "runner"
+            target.mkdir()
+            (target / "xinput1_4.dll").write_bytes(b"EXISTING-NON-VISE-PROXY")
+
+            res = run_cli("install", "--target", str(target), "--bundle", str(bundle_zip), "--platform", "windows", "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertTrue((target / "vise_core.dll").is_file())
+            self.assertTrue((target / "xinput1_4.dll").is_file())
+            self.assertTrue((target / "xinput1_4.dll.pre-vise.bak").is_file())
+            self.assertEqual((target / "xinput1_4.dll.pre-vise.bak").read_bytes(), b"EXISTING-NON-VISE-PROXY")
+            self.assertTrue(any(a["action"] == "backup" and a["path"] == "xinput1_4.dll" for a in payload["actions"]))
+
+    def test_install_rejects_corrupt_archives_special_files_and_case_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+
+            # 1. Corrupt ZIP returns clean JSON CliError (exit 2, no traceback).
+            bad_zip = root / "corrupt.zip"
+            bad_zip.write_bytes(b"not-a-valid-zip-file")
+            res_zip = run_cli("install", "--target", str(target), "--bundle", str(bad_zip), "--json")
+            self.assertEqual(res_zip.returncode, 2, res_zip.stdout + res_zip.stderr)
+            self.assertIn("Failed to read ZIP bundle", json.loads(res_zip.stdout)["error"])
+
+            # 2. Corrupt tar.gz returns clean JSON CliError (exit 2, no traceback).
+            bad_tar = root / "corrupt.tar.gz"
+            bad_tar.write_bytes(b"not-a-valid-tar-gz")
+            res_tar = run_cli("install", "--target", str(target), "--bundle", str(bad_tar), "--json")
+            self.assertEqual(res_tar.returncode, 2, res_tar.stdout + res_tar.stderr)
+            self.assertIn("Failed to read tar bundle", json.loads(res_tar.stdout)["error"])
+
+            # 3. Case-colliding ZIP entries rejected.
+            dup_zip = root / "dup.zip"
+            with zipfile.ZipFile(dup_zip, "w") as zf:
+                zf.writestr("vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+                zf.writestr("VISE_CORE.DLL", build_minimal_pe64(["vise_core_bootstrap"]))
+            res_dup = run_cli("install", "--target", str(target), "--bundle", str(dup_zip), "--json")
+            self.assertEqual(res_dup.returncode, 2, res_dup.stdout + res_dup.stderr)
+            self.assertIn("case-colliding", json.loads(res_dup.stdout)["error"].lower())
+
+            # 4. Special FIFO entry in tar rejected.
+            fifo_tar = root / "fifo.tar.gz"
+            with tarfile.open(fifo_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("plugins/evil_pipe")
+                ti.type = tarfile.FIFOTYPE
+                tf.addfile(ti)
+            res_fifo = run_cli("install", "--target", str(target), "--bundle", str(fifo_tar), "--json")
+            self.assertEqual(res_fifo.returncode, 2, res_fifo.stdout + res_fifo.stderr)
+            self.assertIn("special file", json.loads(res_fifo.stdout)["error"].lower())
+
+    def test_plugins_and_scripts_reject_non_managed_extensions_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            plugins_dir = target / "plugins"
+            scripts_dir = target / "scripts"
+            plugins_dir.mkdir(parents=True)
+            scripts_dir.mkdir(parents=True)
+
+            # Non-plugin and non-script files sitting inside plugins/ and scripts/.
+            mnk_ini = plugins_dir / "vise-mnk.ini"
+            mnk_ini.write_text("[vise-mnk]\nenabled = 1\n", encoding="utf-8")
+            readme = scripts_dir / "README.md"
+            readme.write_text("# Notes\n", encoding="utf-8")
+
+            res_p = run_cli("plugins", "disable", "vise-mnk.ini", "--target", str(target), "--json")
+            self.assertEqual(res_p.returncode, 2, res_p.stdout + res_p.stderr)
+            self.assertIn("non-plugin", json.loads(res_p.stdout)["error"].lower())
+            self.assertTrue(mnk_ini.is_file())
+
+            res_s = run_cli("scripts", "disable", "README.md", "--target", str(target), "--json")
+            self.assertEqual(res_s.returncode, 2, res_s.stdout + res_s.stderr)
+            self.assertIn("non-script", json.loads(res_s.stdout)["error"].lower())
+            self.assertTrue(readme.is_file())
+
+            # Symlinked plugin and dangling destination symlink (skip symlink portion on unprivileged NTFS).
+            ext_asi = root / "ext.asi"
+            ext_asi.write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+            symlinks_supported = hasattr(os, "symlink")
+            if symlinks_supported:
+                try:
+                    os.symlink(str(ext_asi), plugins_dir / "linked.asi")
+                except (OSError, NotImplementedError):
+                    symlinks_supported = False
+            if symlinks_supported:
+                res_sym = run_cli("plugins", "disable", "linked.asi", "--target", str(target), "--json")
+                self.assertEqual(res_sym.returncode, 2, res_sym.stdout + res_sym.stderr)
+                self.assertIn("symlink", json.loads(res_sym.stdout)["error"].lower())
+                self.assertTrue(ext_asi.is_file())
+
+                real_asi = plugins_dir / "hello.asi"
+                real_asi.write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+                disabled_dir = plugins_dir / ".disabled"
+                disabled_dir.mkdir()
+                os.symlink(str(root / "nonexistent_target.asi"), disabled_dir / "hello.asi")
+                res_dst = run_cli("plugins", "disable", "hello.asi", "--target", str(target), "--json")
+                self.assertEqual(res_dst.returncode, 2, res_dst.stdout + res_dst.stderr)
+                self.assertIn("symlink", json.loads(res_dst.stdout)["error"].lower())
+                self.assertTrue(real_asi.is_file())
+
+    def test_toggle_and_mnk_refuse_symlinks(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("os.symlink not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            plugins_dir = target / "plugins"
+            plugins_dir.mkdir(parents=True)
+            (target / "vise_core.dll").write_bytes(build_minimal_pe64(["vise_core_bootstrap"]))
+            (target / "xinput1_4.dll").write_bytes(build_minimal_pe64(["XInputGetState"]))
+
+            # Dangling symlink at xinput1_4.dll.off must prevent toggle --off.
+            try:
+                os.symlink(str(root / "outside_proxy.off"), target / "xinput1_4.dll.off")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable without elevated privileges on this platform")
+            res_tog = run_cli("toggle", str(target), "--off", "--json")
+            self.assertEqual(res_tog.returncode, 2, res_tog.stdout + res_tog.stderr)
+            self.assertIn("symlink", json.loads(res_tog.stdout)["error"].lower())
+            self.assertTrue((target / "xinput1_4.dll").is_file())
+
+            # Symlinked plugins/vise-mnk.ini must prevent mnk --enable from overwriting outside file.
+            outside_mnk = root / "outside_mnk.ini"
+            outside_mnk.write_text("KEEP-MNK", encoding="utf-8")
+            os.symlink(str(outside_mnk), plugins_dir / "vise-mnk.ini")
+            res_mnk = run_cli("mnk", str(target), "--enable", "--json")
+            self.assertEqual(res_mnk.returncode, 2, res_mnk.stdout + res_mnk.stderr)
+            self.assertIn("symlink", json.loads(res_mnk.stdout)["error"].lower())
+            self.assertEqual(outside_mnk.read_text(encoding="utf-8"), "KEEP-MNK")
+
+    def test_enforce_safe_default_vise_ini_deduplicates_overlay_and_bounds(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        # Duplicate enable_overlay lines (true then false, or false then true) collapse to a single false.
+        for raw_ini in (
+            b"[vise]\nenable_overlay = true\nenable_overlay = false\n",
+            b"[vise]\nenable_overlay = false\nenable_overlay = true\n",
+        ):
+            safe = mod.enforce_safe_default_vise_ini(raw_ini).decode("utf-8")
+            parsed = mod.parse_vise_ini_text(safe)
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertIs(parsed.config["enable_overlay"], False)
+            self.assertEqual(parsed.duplicate_keys, [])
+            self.assertEqual(safe.lower().count("enable_overlay"), 1)
+
+        # Bounded stream reader enforces both per-entry and remaining-total limits.
+        with self.assertRaises(mod.CliError):
+            mod._read_bounded_stream(io.BytesIO(b"A" * 20), 10, 100, "big.bin")
+        with self.assertRaises(mod.CliError):
+            mod._read_bounded_stream(io.BytesIO(b"A" * 20), 100, 10, "total.bin")
+        self.assertEqual(mod._read_bounded_stream(io.BytesIO(b"OK"), 10, 10, "ok.bin"), b"OK")
+
+        # inspect_binary_file enforces MAX_BINARY_INSPECT_BYTES without reading oversized files.
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "oversized.dll"
+            big.write_bytes(b"MZ" + b"\x00" * 128)
+            orig_cap = mod.MAX_BINARY_INSPECT_BYTES
+            try:
+                mod.MAX_BINARY_INSPECT_BYTES = 64
+                info = mod.inspect_binary_file(big)
+                self.assertFalse(info.valid)
+                self.assertIn("maximum inspection size", info.error or "")
+            finally:
+                mod.MAX_BINARY_INSPECT_BYTES = orig_cap
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
