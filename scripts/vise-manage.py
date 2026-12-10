@@ -131,15 +131,44 @@ MANIFEST_SCHEMA = "vise.manage-manifest.v1"
 
 PRIMARY_RUNNER_EXES: Tuple[str, ...] = (
     "larp.exe",
+    "larpcity.exe",
+    "larp-city.exe",
+    "larp-dilih.exe",
     "larpslop.exe",
+    "dilih.exe",
+    "vodka.exe",
+    "minixs.exe",
+    "jaxe.exe",
+    "jaxe-cli.exe",
     "vesper.exe",
     "victory.exe",
+    "revictory.exe",
     "foxhound.exe",
     "darner.exe",
     "oceandrive.exe",
+    "gimzzy.exe",
+    "ditto.exe",
+    "xmem.exe",
+    "xmem-win.exe",
+    "vice.exe",
+    "scarlett.exe",
 )
 RUNNER_EXES: Tuple[str, ...] = PRIMARY_RUNNER_EXES + ("game_scarlett_master.exe",)
-LINUX_RUNNER_BINS: Tuple[str, ...] = ("xmem", "vesper", "victory", "larp")
+LINUX_RUNNER_BINS: Tuple[str, ...] = (
+    "xmem",
+    "vesper",
+    "victory",
+    "revictory",
+    "larp",
+    "larpcity",
+    "vodka",
+    "minixs",
+    "jaxe",
+    "dilih",
+    "darner",
+    "foxhound",
+    "oceandrive",
+)
 
 # Layer 1 & Layer 2 VFS limits (mirrors plugins/vise-vfs/src/vfs_index.hpp & stream_index.hpp)
 VFS_MAX_LOCAL_PATH_BYTES = 250
@@ -1876,9 +1905,18 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     if direct_primary:
         return requested_dir, requested_dir, False, direct_primary
 
-    # Auto-redirect <root> -> <root>/bin, <root>/larp/bin, <root>/target/release, <root>/target/diag
-    # when a primary runner executable (e.g. larp.exe, vesper.exe, victory.exe) lives there.
-    for rel_sub in (("bin",), ("larp", "bin"), ("target", "release"), ("target", "diag")):
+    # Auto-redirect <root> -> <root>/bin, <root>/<fork>/bin, <root>/target/release, <root>/target/diag
+    # when a primary runner executable (e.g. larp.exe, vodka.exe, minixs.exe, jaxe.exe, vesper.exe, victory.exe) lives there.
+    for rel_sub in (
+        ("bin",),
+        ("larp", "bin"),
+        ("vodka", "bin"),
+        ("minixs", "bin"),
+        ("jaxe", "bin"),
+        ("dilih", "bin"),
+        ("target", "release"),
+        ("target", "diag"),
+    ):
         candidate = requested_dir.joinpath(*rel_sub)
         if candidate.is_dir():
             sub_exes = _find_runner_executables(candidate, primary_only=True)
