@@ -67,14 +67,15 @@ bool CallHook::install(void* site, void* detour,
     const auto result = hook_memory::patch_code(
         site_bytes, original, 1u, std::span(patched).subspan(1u),
         &out_original, reinterpret_cast<void*>(original_target));
-    if (result.committed)
-        stub.retain();
-    if (!result.ok())
+    if (!result.committed)
         return fail(out_error, result.error);
 
+    stub.retain();
     site_ = site_bytes;
     bytes_.original = original;
     bytes_.patched = patched;
+    if (!result.ok() && out_error != nullptr)
+        out_error->assign(result.error);
     return true;
 #else
     (void)out_original;
@@ -91,7 +92,7 @@ bool CallHook::uninstall() noexcept
         site_, bytes_.patched, 1u, std::span(bytes_.original).subspan(1u));
     if (result.committed)
         site_ = nullptr;
-    return result.ok();
+    return result.committed;
 #else
     return false;
 #endif

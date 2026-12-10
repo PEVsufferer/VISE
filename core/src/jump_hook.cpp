@@ -92,15 +92,16 @@ bool JumpHook::install(void* target, void* detour, std::span<const uint8_t> expe
     const auto result = hook_memory::patch_code(
         target_bytes, std::span(snapshot).first(expected_prologue.size()), 0u,
         patch, out_trampoline, trampoline);
-    if (result.committed)
-        block.retain();
-    if (!result.ok())
+    if (!result.committed)
         return fail(out_error, result.error);
 
+    block.retain();
     target_ = target_bytes;
     trampoline_ = trampoline;
     std::copy_n(snapshot.begin(), patch_len, bytes_.original.begin());
     bytes_.patched = patch;
+    if (!result.ok() && out_error != nullptr)
+        out_error->assign(result.error);
     return true;
 #else
     (void)out_trampoline;
@@ -118,7 +119,7 @@ bool JumpHook::uninstall() noexcept
         target_ = nullptr;
         trampoline_ = nullptr;
     }
-    return result.ok();
+    return result.committed;
 #else
     return false;
 #endif

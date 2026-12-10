@@ -454,8 +454,8 @@ bool test_win64_restore_and_flush_failures()
 {
     const std::span<const uint8_t> prologue(synthetic_code, 12u);
 
-    // 1. Install: VirtualProtect restore fails after commit. Reports failure,
-    //    retains the stub block and published trampoline so calls keep working.
+    // 1. Install: VirtualProtect restore fails after commit. The hook is
+    //    installed and reports the error, and uninstall restores the target.
     {
         CodePage page;
         CHECK(load_code(page, 0u));
@@ -470,20 +470,24 @@ bool test_win64_restore_and_flush_failures()
         {
             hook_test::IatOverride vp;
             CHECK(vp.install("VirtualProtect", &fake_near_virtual_protect, g_real_virtual_protect));
-            CHECK(!hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
-                                prologue, 5u, &error, &published));
+            CHECK(hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
+                               prologue, 5u, &error, &published));
         }
+        CHECK(error.find("installed") != std::string::npos);
         CHECK(error.find("page protection") != std::string::npos);
-        CHECK(!hook.installed());
+        CHECK(hook.installed());
         CHECK(published.load() != nullptr);
         g_trampoline = reinterpret_cast<TargetFn>(published.load());
         CHECK(target_fn(10) == 117);
         g_trampoline = nullptr;
+        CHECK(hook.uninstall());
+        CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+        CHECK(target_fn(10) == 17);
         DWORD ignored = 0;
         CHECK(VirtualProtect(target, 4096u, PAGE_EXECUTE_READ, &ignored) != 0);
     }
 
-    // 2. Install: FlushInstructionCache fails after commit. Same retention rule.
+    // 2. Install: FlushInstructionCache fails after commit. Same rule.
     {
         CodePage page;
         CHECK(load_code(page, 0u));
@@ -497,15 +501,19 @@ bool test_win64_restore_and_flush_failures()
         {
             hook_test::IatOverride flush;
             CHECK(flush.install("FlushInstructionCache", &fake_near_flush_icache, g_real_flush_icache));
-            CHECK(!hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
-                                prologue, 5u, &error, &published));
+            CHECK(hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
+                               prologue, 5u, &error, &published));
         }
+        CHECK(error.find("installed") != std::string::npos);
         CHECK(error.find("instruction cache") != std::string::npos);
-        CHECK(!hook.installed());
+        CHECK(hook.installed());
         CHECK(published.load() != nullptr);
         g_trampoline = reinterpret_cast<TargetFn>(published.load());
         CHECK(target_fn(10) == 117);
         g_trampoline = nullptr;
+        CHECK(hook.uninstall());
+        CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+        CHECK(target_fn(10) == 17);
     }
 
     // 3. Uninstall: FlushInstructionCache fails after restoring original bytes.
@@ -522,7 +530,7 @@ bool test_win64_restore_and_flush_failures()
         {
             hook_test::IatOverride flush;
             CHECK(flush.install("FlushInstructionCache", &fake_near_flush_icache, g_real_flush_icache));
-            CHECK(!hook.uninstall());
+            CHECK(hook.uninstall());
         }
         CHECK(!hook.installed());
         CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);

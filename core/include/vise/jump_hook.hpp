@@ -44,17 +44,18 @@ public:
     // The trampoline has no unwind metadata.
     //
     // Publishes the trampoline (or nullptr for a replacement) before the
-    // patch goes live. A failed install leaves out_trampoline alone, unless
-    // the jump was already written and only restoring page protection or
-    // flushing the instruction cache failed; in that case install() returns
-    // false while keeping out_trampoline published and the stub block mapped.
+    // patch goes live. A refused install leaves out_trampoline alone. Once the
+    // jump is written the hook is installed and install() returns true; if
+    // restoring page protection or flushing the instruction cache then fails,
+    // out_error says so.
     bool install(void* target, void* detour, std::span<const uint8_t> expected_prologue,
                  std::size_t move_len = 0u, std::optional<RipRelative> rip_relative = std::nullopt,
                  std::string* out_error = nullptr, std::atomic<void*>* out_trampoline = nullptr);
 
-    // Restores only this hook's jump. Returns false if restoring page
-    // protection or flushing the instruction cache fails. Any published
-    // trampoline and the jump stub stay mapped for in-flight calls.
+    // Restores only this hook's jump, and returns true once it is restored,
+    // even if restoring page protection or flushing the instruction cache then
+    // fails. Any published trampoline and the jump stub stay mapped for
+    // in-flight calls.
     bool uninstall() noexcept;
 
     void* trampoline() const noexcept { return trampoline_; }

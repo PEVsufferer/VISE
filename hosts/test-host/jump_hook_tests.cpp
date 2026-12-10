@@ -235,8 +235,8 @@ BOOL WINAPI fake_flush_icache(HANDLE process, LPCVOID addr, SIZE_T size)
 
 bool test_jump_reports_restore_and_flush_failures()
 {
-    // 1. Install: VirtualProtect restore fails after commit. Reports failure
-    //    while keeping the stub and trampoline mapped and published.
+    // 1. Install: VirtualProtect restore fails after commit. The hook is
+    //    installed and reports the error, and uninstall restores the entry.
     {
         CodePage page;
         CHECK(page.allocate());
@@ -252,18 +252,22 @@ bool test_jump_reports_restore_and_flush_failures()
         {
             IatOverride vp;
             CHECK(vp.install("VirtualProtect", &fake_virtual_protect, g_real_virtual_protect));
-            CHECK(!hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
-                                {}, &error, &g_trampoline));
+            CHECK(hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
+                               {}, &error, &g_trampoline));
         }
+        CHECK(error.find("installed") != std::string::npos);
         CHECK(error.find("page protection") != std::string::npos);
-        CHECK(!hook.installed());
+        CHECK(hook.installed());
         CHECK(g_trampoline.load() != nullptr);
         const auto fn = reinterpret_cast<TargetFn>(entry);
         CHECK(fn(1, 2, 3) == 106);
+        CHECK(hook.uninstall());
+        CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);
+        CHECK(fn(1, 2, 3) == 6);
         CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
     }
 
-    // 2. Install: FlushInstructionCache fails after commit. Same retention rule.
+    // 2. Install: FlushInstructionCache fails after commit. Same rule.
     {
         CodePage page;
         CHECK(page.allocate());
@@ -278,14 +282,18 @@ bool test_jump_reports_restore_and_flush_failures()
         {
             IatOverride flush;
             CHECK(flush.install("FlushInstructionCache", &fake_flush_icache, g_real_flush_icache));
-            CHECK(!hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
-                                {}, &error, &g_trampoline));
+            CHECK(hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
+                               {}, &error, &g_trampoline));
         }
+        CHECK(error.find("installed") != std::string::npos);
         CHECK(error.find("instruction cache") != std::string::npos);
-        CHECK(!hook.installed());
+        CHECK(hook.installed());
         CHECK(g_trampoline.load() != nullptr);
         const auto fn = reinterpret_cast<TargetFn>(entry);
         CHECK(fn(1, 2, 3) == 106);
+        CHECK(hook.uninstall());
+        CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);
+        CHECK(fn(1, 2, 3) == 6);
     }
 
     // 3. Uninstall: VirtualProtect restore fails after restoring original bytes.
@@ -305,7 +313,7 @@ bool test_jump_reports_restore_and_flush_failures()
         {
             IatOverride vp;
             CHECK(vp.install("VirtualProtect", &fake_virtual_protect, g_real_virtual_protect));
-            CHECK(!hook.uninstall());
+            CHECK(hook.uninstall());
         }
         CHECK(!hook.installed());
         CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);

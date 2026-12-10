@@ -172,28 +172,29 @@ bool NearHook::install(void* target,
             break;
         case SwapStatus::restore_protect_failed:
             failure = committed
-                          ? "near hook wrote bytes, but could not restore page protection"
+                          ? "near hook is installed, but its page protection could not be restored"
                           : "near hook target changed and page protection could not be restored";
             break;
         case SwapStatus::flush_failed:
-            failure = "near hook wrote bytes, but could not flush the instruction cache";
+            failure = "near hook is installed, but the instruction cache could not be flushed";
             break;
         }
         break;
     }
-    if (committed)
-        block.retain();
-    if (!patched) {
+    if (!committed) {
         set_error(out_error, failure);
         return false;
     }
 
+    block.retain();
     target_ = target;
     block_ = block_bytes;
     trampoline_ = tramp;
     original_word_ = original_word;
     patched_word_ = patched_word;
     installed_ = true;
+    if (!patched)
+        set_error(out_error, failure);
     return true;
 #else
     (void)context;
@@ -218,9 +219,8 @@ bool NearHook::uninstall() noexcept
     uint8_t original[8];
     std::memcpy(ours, &patched_word_, sizeof(ours));
     std::memcpy(original, &original_word_, sizeof(original));
-    bool restored = false;
     bool committed = false;
-    for (int attempt = 0; attempt < 8 && !restored; ++attempt) {
+    for (int attempt = 0; attempt < 8 && !committed; ++attempt) {
         const uint64_t current = read_code_word(word_addr);
         uint8_t bytes[8];
         std::memcpy(bytes, &current, sizeof(bytes));
@@ -230,16 +230,8 @@ bool NearHook::uninstall() noexcept
         uint64_t desired = 0;
         std::memcpy(&desired, bytes, sizeof(desired));
         const SwapResult swap = swap_code_word(word_addr, current, desired);
-        if (swap.status == SwapStatus::ok) {
-            committed = true;
-            restored = true;
-            break;
-        }
-        if (swap.committed) {
-            committed = true;
-            break;
-        }
-        if (swap.status != SwapStatus::changed)
+        committed = swap.committed;
+        if (!committed && swap.status != SwapStatus::changed)
             break;
     }
     if (committed) {
@@ -251,7 +243,7 @@ bool NearHook::uninstall() noexcept
         patched_word_ = 0;
         installed_ = false;
     }
-    return restored;
+    return committed;
 #else
     return false;
 #endif

@@ -233,11 +233,11 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
             return {"hook target bytes changed before patching", false};
         case SwapStatus::restore_protect_failed:
             return {swap.committed
-                        ? "hook patch wrote bytes, but could not restore page protection"
+                        ? "hook is installed, but its page protection could not be restored"
                         : "hook target changed and page protection could not be restored",
                     swap.committed};
         case SwapStatus::flush_failed:
-            return {"hook patch wrote bytes, but could not flush the instruction cache", true};
+            return {"hook is installed, but the instruction cache could not be flushed", true};
         }
     }
     return {"a thread stayed inside the hook patch", false};

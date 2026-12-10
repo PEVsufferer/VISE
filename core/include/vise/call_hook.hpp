@@ -30,19 +30,18 @@ public:
     CallHook& operator=(const CallHook&) = delete;
 
     // All five expected bytes must match. Publishes the original call target
-    // before patching so the detour can call it. Failed installs leave the
-    // output alone, unless the new displacement was already written and only
-    // restoring page protection or flushing the instruction cache failed; in
-    // that case install() returns false while keeping out_original published
-    // and any jump stub mapped. Keep the output and detour alive for in-flight
-    // calls.
+    // before patching so the detour can call it. A refused install leaves the
+    // output alone. Once the new displacement is written the hook is installed
+    // and install() returns true; if restoring page protection or flushing the
+    // instruction cache then fails, out_error says so. Keep the output and
+    // detour alive for in-flight calls.
     bool install(void* site, void* detour, std::span<const uint8_t, patch_len> expected_call,
                  std::atomic<void*>& out_original, std::string* out_error = nullptr);
 
-    // Restores the operand only while the whole call still matches this hook.
-    // Returns false if restoring page protection or flushing the instruction
-    // cache fails. The original target stays published and any live stub stays
-    // mapped.
+    // Restores the operand only while the whole call still matches this hook,
+    // and returns true once it is restored, even if restoring page protection
+    // or flushing the instruction cache then fails. The original target stays
+    // published and any live stub stays mapped.
     bool uninstall() noexcept;
 
     bool installed() const noexcept { return site_ != nullptr; }

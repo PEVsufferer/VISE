@@ -37,12 +37,12 @@ namespace vise::core {
 // resume in the middle of the jump. If thread enumeration fails or stops before
 // ERROR_NO_MORE_FILES, or if a live thread can't be suspended, install fails
 // and resumes any threads already suspended. A thread started during the
-// install is not covered. If restoring page protection or flushing the
-// instruction cache fails after the bytes are written, install() or uninstall()
-// returns false while keeping the stub mapped and out_trampoline published.
-// Uninstall restores only those 5 bytes, and only while they still hold this
-// hook's jump. The stub memory is never freed: a thread may still be inside the
-// detour or trampoline after uninstall.
+// install is not covered. Once the jump is written the hook is installed and
+// install() returns true; if restoring page protection or flushing the
+// instruction cache then fails, out_error says so. Uninstall restores only
+// those 5 bytes, and only while they still hold this hook's jump; it returns
+// true once they are restored. The stub memory is never freed: a thread may
+// still be inside the detour or trampoline after uninstall.
 class NearHook {
 public:
     static constexpr std::size_t patch_len = 5u;
