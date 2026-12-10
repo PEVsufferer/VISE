@@ -213,14 +213,14 @@ using FlushInstructionCacheFn = BOOL(WINAPI*)(HANDLE, LPCVOID, SIZE_T);
 VirtualProtectFn g_real_virtual_protect = nullptr;
 FlushInstructionCacheFn g_real_flush_icache = nullptr;
 void* g_fail_word_addr = nullptr;
-DWORD g_fail_restore_prot = 0;
+DWORD g_fail_prot = 0;
 bool g_injected = true;
 
 // Each shim fails the first matching call after g_injected is cleared, and sets it.
 BOOL WINAPI fake_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWORD old_prot)
 {
     if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t) &&
-        new_prot == g_fail_restore_prot) {
+        new_prot == g_fail_prot) {
         g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -252,7 +252,7 @@ bool test_jump_reports_restore_and_flush_failures()
         g_trampoline = nullptr;
         g_fail_word_addr = entry;
         g_injected = false;
-        g_fail_restore_prot = PAGE_EXECUTE_READ;
+        g_fail_prot = PAGE_EXECUTE_READ;
         JumpHook hook;
         std::string error;
         {
@@ -317,7 +317,7 @@ bool test_jump_reports_restore_and_flush_failures()
                            {}, nullptr, &g_trampoline));
         g_fail_word_addr = entry;
         g_injected = false;
-        g_fail_restore_prot = PAGE_EXECUTE_READ;
+        g_fail_prot = PAGE_EXECUTE_READ;
         {
             IatOverride vp;
             CHECK(vp.install("VirtualProtect", &fake_virtual_protect, g_real_virtual_protect));
@@ -329,6 +329,47 @@ bool test_jump_reports_restore_and_flush_failures()
         const auto fn = reinterpret_cast<TargetFn>(entry);
         CHECK(fn(1, 2, 3) == 6);
         CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+    }
+
+    // 4. Making the word writable fails: install puts the output back, and
+    //    uninstall keeps the hook.
+    {
+        CodePage page;
+        CHECK(page.allocate());
+        auto* entry = page.bytes;
+        std::memcpy(entry, sum_args, sizeof(sum_args));
+        CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+
+        g_trampoline = entry;
+        g_fail_word_addr = entry;
+        g_injected = false;
+        g_fail_prot = PAGE_EXECUTE_READWRITE;
+        JumpHook hook;
+        std::string error;
+        {
+            IatOverride vp;
+            CHECK(vp.install("VirtualProtect", &fake_virtual_protect, g_real_virtual_protect));
+            CHECK(!hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
+                                {}, &error, &g_trampoline));
+        }
+        CHECK(error.find("writable") != std::string::npos);
+        CHECK(!hook.installed());
+        CHECK(g_trampoline.load() == entry);
+        CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);
+
+        CHECK(hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
+                           {}, nullptr, &g_trampoline));
+        g_injected = false;
+        {
+            IatOverride vp;
+            CHECK(vp.install("VirtualProtect", &fake_virtual_protect, g_real_virtual_protect));
+            CHECK(!hook.uninstall());
+        }
+        CHECK(g_injected);
+        CHECK(hook.installed());
+        CHECK(entry[0] == 0xE9u);
+        CHECK(hook.uninstall());
+        CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);
     }
 
     return true;
