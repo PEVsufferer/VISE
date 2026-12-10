@@ -229,10 +229,7 @@ bool NearHook::uninstall() noexcept
         std::memcpy(bytes + word_offset, original + word_offset, patch_len);
         uint64_t desired = 0;
         std::memcpy(&desired, bytes, sizeof(desired));
-        const SwapResult swap = swap_code_word(word_addr, current, desired);
-        committed = swap.committed;
-        if (!committed && swap.status != SwapStatus::changed)
-            break;
+        committed = swap_code_word(word_addr, current, desired).committed;
     }
     if (committed) {
         // block_ stays allocated on purpose: see the class comment.

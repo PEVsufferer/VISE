@@ -401,7 +401,7 @@ FlushInstructionCacheFn g_real_flush_icache = nullptr;
 Thread32FirstFn g_real_thread32_first = nullptr;
 Thread32NextFn g_real_thread32_next = nullptr;
 void* g_fail_word_addr = nullptr;
-DWORD g_fail_restore_prot = 0;
+DWORD g_fail_prot = 0;
 bool g_injected = true;
 DWORD g_helper_thread_id = 0;
 HANDLE g_helper_thread = nullptr;
@@ -412,7 +412,7 @@ DWORD g_helper_suspend_count = 0;
 BOOL WINAPI fake_near_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWORD old_prot)
 {
     if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t) &&
-        new_prot == g_fail_restore_prot) {
+        new_prot == g_fail_prot) {
         g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -474,7 +474,7 @@ bool test_win64_restore_and_flush_failures()
         std::atomic<void*> published{nullptr};
         g_fail_word_addr = target;
         g_injected = false;
-        g_fail_restore_prot = PAGE_EXECUTE_READ;
+        g_fail_prot = PAGE_EXECUTE_READ;
         NearHook hook;
         std::string error;
         {
@@ -542,6 +542,30 @@ bool test_win64_restore_and_flush_failures()
         {
             hook_test::IatOverride flush;
             CHECK(flush.install("FlushInstructionCache", &fake_near_flush_icache, g_real_flush_icache));
+            CHECK(hook.uninstall());
+        }
+        CHECK(g_injected);
+        CHECK(!hook.installed());
+        CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+        CHECK(target_fn(10) == 17);
+    }
+
+    // 4. Uninstall: making the word writable fails once. The retry restores it.
+    {
+        CodePage page;
+        CHECK(load_code(page, 0u));
+        auto* target = static_cast<uint8_t*>(page.ptr);
+        const auto target_fn = reinterpret_cast<TargetFn>(target);
+
+        NearHook hook;
+        CHECK(hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
+                           prologue, 5u));
+        g_fail_word_addr = target;
+        g_injected = false;
+        g_fail_prot = PAGE_EXECUTE_READWRITE;
+        {
+            hook_test::IatOverride vp;
+            CHECK(vp.install("VirtualProtect", &fake_near_virtual_protect, g_real_virtual_protect));
             CHECK(hook.uninstall());
         }
         CHECK(g_injected);
