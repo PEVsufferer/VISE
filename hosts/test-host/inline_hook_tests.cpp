@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <utility>
@@ -109,6 +110,34 @@ bool test_argument_validation()
                         16u,
                         &error));
     CHECK(!error.empty());
+
+    // Self-hook (target == detour) and overlapping detour within [target, target + patch_len).
+    error.clear();
+    CHECK(!hook.install(prologue.data(),
+                        prologue.data(),
+                        prologue,
+                        prologue.size(),
+                        &error));
+    CHECK(error.find("overlap") != std::string::npos);
+
+    error.clear();
+    CHECK(!hook.install(prologue.data(),
+                        prologue.data() + 7u,
+                        prologue,
+                        prologue.size(),
+                        &error));
+    CHECK(error.find("overlap") != std::string::npos);
+
+    // Address-space overflow for target + patch_len.
+    error.clear();
+    void* near_max_target =
+        reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 8u);
+    CHECK(!hook.install(near_max_target,
+                        fn_to_void_ptr(&detour_add_100),
+                        prologue,
+                        prologue.size(),
+                        &error));
+    CHECK(error.find("overflow") != std::string::npos);
 
     return true;
 }

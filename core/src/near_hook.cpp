@@ -187,7 +187,9 @@ public:
         bool listed = true;
         THREADENTRY32 entry{};
         entry.dwSize = sizeof(entry);
-        if (Thread32First(snapshot, &entry)) {
+        if (!Thread32First(snapshot, &entry)) {
+            listed = false;
+        } else {
             do {
                 if (entry.th32OwnerProcessID == pid && entry.th32ThreadID != self) {
                     if (count_ == threads_.size() || !suspend_one(pid, entry.th32ThreadID)) {
@@ -197,6 +199,8 @@ public:
                 }
                 entry.dwSize = sizeof(entry);
             } while (Thread32Next(snapshot, &entry));
+            if (listed && GetLastError() != ERROR_NO_MORE_FILES)
+                listed = false;
         }
         (void)CloseHandle(snapshot);
         if (!listed)
@@ -313,6 +317,15 @@ bool NearHook::install(void* target,
         return false;
     }
     const auto target_addr = reinterpret_cast<std::uintptr_t>(target);
+    const auto detour_addr = reinterpret_cast<std::uintptr_t>(detour);
+    if (target_addr > std::numeric_limits<std::uintptr_t>::max() - expected_prologue.size()) {
+        set_error(out_error, "near hook target range overflows address space");
+        return false;
+    }
+    if (detour_addr > target_addr && detour_addr < target_addr + patch_len) {
+        set_error(out_error, "near hook detour must not overlap target patch range");
+        return false;
+    }
     const std::uintptr_t word_addr = target_addr & ~static_cast<std::uintptr_t>(7u);
     const std::size_t word_offset = target_addr - word_addr;
     if (word_offset + patch_len > 8u) {
@@ -348,11 +361,27 @@ bool NearHook::install(void* target,
     }
     auto* block_bytes = static_cast<uint8_t*>(block);
     const auto stub_addr = reinterpret_cast<std::uintptr_t>(block_bytes + stub_offset);
-    const auto disp64 = static_cast<int64_t>(stub_addr) - static_cast<int64_t>(target_addr + patch_len);
-    if (disp64 < INT32_MIN || disp64 > INT32_MAX) {
-        (void)VirtualFree(block, 0, MEM_RELEASE);
-        set_error(out_error, "near hook stub is out of rel32 range");
-        return false;
+    const std::uintptr_t patch_end = target_addr + patch_len;
+    int32_t disp32 = 0;
+    if (stub_addr >= patch_end) {
+        const std::uintptr_t delta = stub_addr - patch_end;
+        if (delta > static_cast<std::uintptr_t>(std::numeric_limits<int32_t>::max())) {
+            (void)VirtualFree(block, 0, MEM_RELEASE);
+            set_error(out_error, "near hook stub is out of rel32 range");
+            return false;
+        }
+        disp32 = static_cast<int32_t>(delta);
+    } else {
+        const std::uintptr_t delta = patch_end - stub_addr;
+        constexpr std::uintptr_t max_neg =
+            static_cast<std::uintptr_t>(std::numeric_limits<int32_t>::max()) + 1u;
+        if (delta > max_neg) {
+            (void)VirtualFree(block, 0, MEM_RELEASE);
+            set_error(out_error, "near hook stub is out of rel32 range");
+            return false;
+        }
+        disp32 = (delta == max_neg) ? std::numeric_limits<int32_t>::min()
+                                    : -static_cast<int32_t>(delta);
     }
 
     // Stub: mov rdx, context ; jmp [rip+0] -> detour
@@ -377,7 +406,6 @@ bool NearHook::install(void* target,
     (void)FlushInstructionCache(GetCurrentProcess(), block, block_size);
 
     word_bytes[word_offset] = 0xE9u; // jmp rel32
-    const auto disp32 = static_cast<int32_t>(disp64);
     std::memcpy(word_bytes + word_offset + 1u, &disp32, sizeof(disp32));
     uint64_t patched_word = 0;
     std::memcpy(&patched_word, word_bytes, sizeof(patched_word));
