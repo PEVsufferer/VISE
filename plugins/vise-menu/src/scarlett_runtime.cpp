@@ -37,6 +37,7 @@ constexpr DWORD kScarlettImageSize = 0x0B06D000u;
 constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
 
 // Verified 1.0.2.1 RVAs.
+constexpr uintptr_t kRvaEntityGuidLookup     = 0x004372D0u;
 constexpr uintptr_t kRvaEntityResolve        = 0x007BA630u;
 constexpr uintptr_t kRvaVehicleResolve       = 0x00D35050u;
 constexpr uintptr_t kRvaPedResolve           = 0x0526E340u;
@@ -1341,7 +1342,8 @@ int find_spawned_vehicle(const natives::Invoker& inv,
     out_vehicle = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
+    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !is_exec_rva(kRvaEntityGuidLookup) ||
+        !read_raw_vehicle_pool(base, raw)) {
         return -1;
     }
     if (raw.storage != before.storage || raw.slots != before.slots ||
@@ -1378,7 +1380,22 @@ int find_spawned_vehicle(const natives::Invoker& inv,
             static_cast<uint32_t>(guid.lo >> 32u) != 0xFFFFFFFFu &&
             static_cast<uint32_t>(guid.hi) != 0xFFFFFFFFu &&
             static_cast<uint32_t>(guid.hi >> 32u) != 0xFFFFFFFFu;
-        if (!guid_sane || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
+        if (!guid_sane || seh_resolve_entity(base, kRvaEntityGuidLookup, guid) != entity_addr) {
+            continue;
+        }
+
+        // A newly allocated slot can already have a GUID and model while the
+        // virtual method that DOES_ENTITY_EXIST dispatches to is still unset.
+        // Poll again once the GUID, slot generation, and dispatch target agree.
+        uintptr_t vtable = 0u;
+        uintptr_t exists_method = 0u;
+        uint32_t current_state = 0u;
+        if (!safe_read(entity_addr, vtable) || vtable < base ||
+            vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
+            !safe_read(vtable + sizeof(uintptr_t), exists_method) || exists_method < base ||
+            !is_exec_rva(exists_method - base) ||
+            !safe_read(raw.slots + i * sizeof(uint32_t), current_state) || current_state != after[i] ||
+            !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
             continue;
         }
 
@@ -3118,29 +3135,9 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         return cached;
     }
 
-    struct VerifiedToken {
-        uint64_t hash = 0u;
-        uint32_t token = 0u;
-        uintptr_t recs = 0u;
-        uint32_t base_token = 0u;
-    };
-    static std::array<VerifiedToken, 8> s_verified{};
+    // Token numbers are relative to the active program's ranges. A matching
+    // type hash in another program's live table cannot validate this token.
     ReadableRegionCache region_cache{};
-    for (const VerifiedToken& known : s_verified) {
-        if (known.hash != type_hash || known.token == 0u || known.recs < 0x10000u ||
-            known.token < known.base_token) {
-            continue;
-        }
-        uint64_t live_hash = 0u;
-        const uintptr_t hash_addr =
-            known.recs +
-            static_cast<uintptr_t>(known.token - known.base_token) * 136u + 0x10u;
-        if (safe_read_bytes_cached(hash_addr, &live_hash, sizeof(live_hash), region_cache) &&
-            live_hash == type_hash) {
-            s_cache.insert(prog, tab, count, type_hash, known.token);
-            return known.token;
-        }
-    }
 
     struct AbsentScan {
         uintptr_t prog = 0u;
@@ -3230,19 +3227,6 @@ uint32_t find_script_task_token_diag(uintptr_t base,
                 if (h == type_hash) {
                     const uint32_t found = first + t;
                     s_cache.insert(prog, tab, count, type_hash, found);
-                    static std::size_t s_verified_next = 0u;
-                    std::size_t verified_slot = s_verified.size();
-                    for (std::size_t vi = 0u; vi < s_verified.size(); ++vi) {
-                        if (s_verified[vi].hash == type_hash || s_verified[vi].hash == 0u) {
-                            verified_slot = vi;
-                            break;
-                        }
-                    }
-                    if (verified_slot >= s_verified.size()) {
-                        verified_slot = s_verified_next % s_verified.size();
-                        s_verified_next = verified_slot + 1u;
-                    }
-                    s_verified[verified_slot] = VerifiedToken{type_hash, found, recs, e.base_token};
                     s_cursor = {};
                     s_absent = {};
                     return found;
