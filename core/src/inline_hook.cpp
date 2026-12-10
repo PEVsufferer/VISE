@@ -1,6 +1,7 @@
 #include <vise/inline_hook.hpp>
 
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
@@ -114,6 +115,18 @@ bool InlineHook::install(void* target,
 
     if (expected_prologue.empty() || expected_prologue.size() != patch_len) {
         set_error(out_error, "inline hook expected_prologue size must equal patch_len");
+        return false;
+    }
+
+    const auto target_addr = reinterpret_cast<std::uintptr_t>(target);
+    const auto detour_addr = reinterpret_cast<std::uintptr_t>(detour);
+    if (target_addr > std::numeric_limits<std::uintptr_t>::max() - patch_len) {
+        set_error(out_error, "inline hook target patch range overflows address space");
+        return false;
+    }
+
+    if (detour_addr >= target_addr && detour_addr < target_addr + patch_len) {
+        set_error(out_error, "inline hook detour must not overlap target patch range");
         return false;
     }
 

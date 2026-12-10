@@ -1426,7 +1426,11 @@ bool Script::load(const std::string& source, const char* chunk)
     if (storage_path_rejected_) {
         host_.log(VISE_LOG_WARN, "Luau storage path unsafe; using isolated in-memory storage");
     } else if (owned_storage_ && owned_storage_->disk_backed() && !owned_storage_->load()) {
-        host_.log(VISE_LOG_WARN, "Luau storage file unreadable or corrupt; starting empty");
+        // The first write would replace the whole file with only the new keys: keep it intact.
+        host_.log(VISE_LOG_WARN,
+                  "Luau storage file unreadable, corrupt or over max_storage_bytes; "
+                  "storage is read-only this session so the file is kept");
+        storage_frozen_ = true;
     }
 
     std::size_t length = 0;
@@ -3250,9 +3254,10 @@ void Script::unload(UnloadReason reason)
 
     // On a reload in a watched folder the next version has already loaded the storage file
     // into its own copy. A write from here would be overwritten by that copy's next write,
-    // so refuse it instead of losing it silently.
-    storage_frozen_ = reason == UnloadReason::reload && owned_storage_ &&
-                      storage_ == &*owned_storage_ && owned_storage_->disk_backed();
+    // so refuse it instead of losing it silently. A file that failed to load stays frozen.
+    storage_frozen_ = storage_frozen_ ||
+                      (reason == UnloadReason::reload && owned_storage_ &&
+                       storage_ == &*owned_storage_ && owned_storage_->disk_backed());
 
     auto* vm = vm_.get();
     const bool prev_in_tick_event = in_tick_event_;

@@ -37,7 +37,11 @@
 #if defined(__linux__)
 #include <cerrno>
 #include <cstddef>
+#include <cstdlib>
+#include <fcntl.h>
 #include <linux/filter.h>
+#include <linux/input.h>
+#include <sys/stat.h>
 #include <linux/seccomp.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -603,6 +607,47 @@ bool storage_persistence_and_isolation()
         CHECK(host.logs.infos[1] == "beta_reloaded");
         host.plugin.stop();
     }
+
+    // Session 3: a save file that fails to load (corrupt JSON, or over the default 64 KiB
+    // max_storage_bytes) must survive writes from the script and from its unload handler.
+    const std::string corrupt = R"({"keep": tru)";
+    const std::string oversized = "{\"big\":\"" + std::string(70000, 'z') + "\"}";
+    CHECK(dir.write(".data/alpha.json", corrupt));
+    CHECK(dir.write(".data/beta.json", oversized));
+    const char* frozen_script = R"(
+        assert(vise.storage.get("keep") == nil and vise.storage.get("big") == nil)
+        assert(vise.storage.set("new", 1) == false)
+        assert(vise.storage.remove("big") == false)
+        assert(vise.storage.clear() == false)
+        vise.on_unload(function(reason)
+            vise.log("frozen unload:" .. reason .. ":" .. tostring(vise.storage.set("late", 2)))
+        end)
+        vise.log("frozen_ok")
+    )";
+    CHECK(dir.write("alpha.luau", frozen_script));
+    CHECK(dir.write("beta.luau", frozen_script));
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.infos.size() == 2u);
+        CHECK(host.logs.infos[0] == "frozen_ok" && host.logs.infos[1] == "frozen_ok");
+        std::size_t frozen_warnings = 0;
+        for (const auto& warn : host.logs.warns)
+            frozen_warnings += warn.find("storage is read-only this session") != std::string::npos;
+        CHECK(frozen_warnings == 2u);
+        host.plugin.stop();
+        CHECK(host.logs.unload_failures == 0);
+        CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(),
+                         "frozen unload:shutdown:false") == 2);
+    }
+    std::string alpha_after;
+    std::string beta_after;
+    CHECK(read_file_text(data_dir / "alpha.json", alpha_after) && alpha_after == corrupt);
+    CHECK(read_file_text(data_dir / "beta.json", beta_after) && beta_after == oversized);
 
     return true;
 }
@@ -3639,6 +3684,125 @@ bool linux_evdev_input_tests()
     backend.shutdown();
     CHECK(backend.open_device_count() == 0u);
 
+#if defined(__linux__)
+    // 4. Multi-device key isolation, disconnect preservation, partial input_event
+    //    reassembly, and duplicate/directory filtering via VISE_LINUX_INPUT_DEV.
+    {
+        struct EnvGuard {
+            std::string key;
+            bool had_value = false;
+            std::string prev_value;
+            explicit EnvGuard(const char* name) : key(name)
+            {
+                if (const char* cur = std::getenv(name)) {
+                    had_value = true;
+                    prev_value = cur;
+                }
+            }
+            ~EnvGuard()
+            {
+                if (had_value)
+                    ::setenv(key.c_str(), prev_value.c_str(), 1);
+                else
+                    ::unsetenv(key.c_str());
+            }
+        };
+
+        TempDir ev_dir("linux-evdev-fifo");
+        CHECK(!ev_dir.path.empty());
+        const auto fifo1_path = ev_dir.path / "event_a";
+        const auto fifo2_path = ev_dir.path / "event_b";
+        const auto fifo1_sym = ev_dir.path / "event_a_sym";
+        CHECK(::mkfifo(fifo1_path.c_str(), 0600) == 0);
+        CHECK(::mkfifo(fifo2_path.c_str(), 0600) == 0);
+        std::error_code sym_ec;
+        std::filesystem::create_symlink(fifo1_path, fifo1_sym, sym_ec);
+        CHECK(!sym_ec);
+
+        // Open both ends read-write non-blocking so the reader gets EAGAIN when
+        // idle and EOF only once we explicitly close the peer fd.
+        int wfd1 = ::open(fifo1_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        int wfd2 = ::open(fifo2_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        CHECK(wfd1 >= 0 && wfd2 >= 0);
+
+        struct FdCloser {
+            int& fd;
+            ~FdCloser()
+            {
+                if (fd >= 0) {
+                    ::close(fd);
+                    fd = -1;
+                }
+            }
+        } close_w1{wfd1}, close_w2{wfd2};
+
+        EnvGuard guard_opt("VISE_LINUX_INPUT");
+        EnvGuard guard_dev("VISE_LINUX_INPUT_DEV");
+        ::unsetenv("VISE_LINUX_INPUT");
+
+        // Include a directory, a duplicate path, and a symlink to fifo1 alongside fifo2.
+        const std::string dev_list = ev_dir.path.string() + ":" + fifo1_path.string() + ":" +
+                                     fifo1_path.string() + ":" + fifo1_sym.string() + "," +
+                                     fifo2_path.string();
+        CHECK(::setenv("VISE_LINUX_INPUT_DEV", dev_list.c_str(), 1) == 0);
+
+        auto write_ev = [](int fd, std::uint16_t type, std::uint16_t code,
+                           std::int32_t value) -> bool {
+            struct input_event ev{};
+            ev.type = type;
+            ev.code = code;
+            ev.value = value;
+            return ::write(fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev));
+        };
+
+        vise::luau::LinuxEvdevBackend live_backend;
+        live_backend.poll();
+        // Directory rejected; duplicate path & symlink deduplicated -> exactly 2 devices.
+        CHECK(live_backend.open_device_count() == 2u);
+
+        // Both devices press W. Releasing W on device 2 must keep W pressed via device 1.
+        CHECK(write_ev(wfd1, vise::luau::evdev::kEvKey, vise::luau::evdev::kKeyW,
+                       vise::luau::evdev::kKeyPress));
+        CHECK(write_ev(wfd2, vise::luau::evdev::kEvKey, vise::luau::evdev::kKeyW,
+                       vise::luau::evdev::kKeyPress));
+        CHECK(live_backend.is_vk_down(vk_w));
+
+        CHECK(write_ev(wfd2, vise::luau::evdev::kEvKey, vise::luau::evdev::kKeyW,
+                       vise::luau::evdev::kKeyRelease));
+        CHECK(live_backend.is_vk_down(vk_w));
+
+        // Press F7 on device 1 and disconnect device 2: device 1's keys must stay down.
+        CHECK(write_ev(wfd1, vise::luau::evdev::kEvKey, vise::luau::evdev::kKeyF7,
+                       vise::luau::evdev::kKeyPress));
+        CHECK(live_backend.is_vk_down(vk_f7));
+
+        ::close(wfd2);
+        wfd2 = -1;
+        live_backend.poll();
+        CHECK(live_backend.open_device_count() == 1u);
+        CHECK(live_backend.is_vk_down(vk_w));
+        CHECK(live_backend.is_vk_down(vk_f7));
+
+        // Partial input_event split across two reads must reassemble cleanly.
+        const int vk_space = vise::luau::resolve_virtual_key("SPACE");
+        struct input_event split_ev{};
+        split_ev.type = vise::luau::evdev::kEvKey;
+        split_ev.code = vise::luau::evdev::kKeySpace;
+        split_ev.value = vise::luau::evdev::kKeyPress;
+        const auto* raw = reinterpret_cast<const std::uint8_t*>(&split_ev);
+        const std::size_t half = sizeof(split_ev) / 2u;
+        CHECK(::write(wfd1, raw, half) == static_cast<ssize_t>(half));
+        live_backend.poll();
+        CHECK(!live_backend.is_vk_down(vk_space));
+        CHECK(::write(wfd1, raw + half, sizeof(split_ev) - half) ==
+              static_cast<ssize_t>(sizeof(split_ev) - half));
+        CHECK(live_backend.is_vk_down(vk_space));
+
+        live_backend.shutdown();
+        CHECK(live_backend.open_device_count() == 0u);
+    }
+#endif
+
     return true;
 }
 
@@ -4529,7 +4693,93 @@ bool directory_watch_unit_tests()
                 CHECK(!loaded);
             }
         }
+
+        // ScriptStorage::clear() must reject dangling symlinks instead of silently succeeding.
+        {
+            const auto dangling = dir.path / "dangling_state.json";
+            std::error_code sym_ec;
+            std::filesystem::create_symlink(dir.path / "does_not_exist.json", dangling, sym_ec);
+            if (!sym_ec) {
+                vise::luau::ScriptStorage dangling_store(dangling);
+                CHECK(!dangling_store.clear());
+                std::filesystem::remove(dangling, sym_ec);
+            }
+        }
+
+        // Pre-planted symlinks at temp paths must never be followed or overwrite their targets.
+        {
+            const auto victim = dir.path / "victim.txt";
+            {
+                std::ofstream out(victim, std::ios::binary | std::ios::trunc);
+                out << "KEEP_INTACT";
+            }
+            const auto planted_tmp = bridge_dir / "custom_menu.json.tmp.0";
+            std::error_code sym_ec;
+            std::filesystem::create_symlink(victim, planted_tmp, sym_ec);
+            if (!sym_ec) {
+                CHECK(vise::luau::write_menu_bridge_json("{\"menus\":[]}", bridge_dir));
+                std::string victim_after;
+                CHECK(read_file_text(victim, victim_after));
+                CHECK(victim_after == "KEEP_INTACT");
+                std::filesystem::remove(planted_tmp, sym_ec);
+            }
+        }
+
+        // Unreadable .data directory must cause resolve_storage_path() to fail (not ignore EACCES).
+        if (::geteuid() != 0) {
+            const auto locked_root = dir.path / "locked_scripts";
+            const auto locked_data = locked_root / ".data";
+            CHECK(std::filesystem::create_directories(locked_data, ec) && !ec);
+            std::filesystem::permissions(locked_data, std::filesystem::perms::none,
+                                         std::filesystem::perm_options::replace, ec);
+            if (!ec) {
+                const auto resolved = vise::luau::resolve_storage_path(locked_root, "demo");
+                std::error_code restore_ec;
+                std::filesystem::permissions(locked_data, std::filesystem::perms::owner_all,
+                                             std::filesystem::perm_options::replace, restore_ec);
+                CHECK(!resolved.has_value());
+            }
+        }
 #endif
+
+        // serialize_json() must clear `out` on failure instead of leaving truncated invalid JSON.
+        {
+            std::string out = "preexisting";
+            vise::luau::DataObject obj;
+            obj.emplace("key", vise::luau::DataValue(std::string("value_too_long")));
+            CHECK(!vise::luau::serialize_json(vise::luau::DataValue(obj), out, 6u));
+            CHECK(out.empty());
+        }
+
+        // load_luau_limits_for_scripts_dir() must reject symlinked and oversized vise.ini files.
+        {
+            const auto cfg_root = dir.path / "cfg_hardening";
+            const auto cfg_scripts = cfg_root / "scripts";
+            CHECK(std::filesystem::create_directories(cfg_scripts, ec) && !ec);
+
+            const auto real_ini = dir.path / "real_vise.ini";
+            {
+                std::ofstream out(real_ini, std::ios::binary | std::ios::trunc);
+                out << "[luau]\nmax_scripts = 32\n";
+            }
+            const auto sym_ini = cfg_root / "vise.ini";
+            std::error_code sym_ec;
+            std::filesystem::create_symlink(real_ini, sym_ini, sym_ec);
+            if (!sym_ec) {
+                const auto limits = vise::luau::load_luau_limits_for_scripts_dir(cfg_scripts);
+                CHECK(limits == vise::luau::LuauLimits{});
+                std::filesystem::remove(sym_ini, sym_ec);
+            }
+
+            // Oversized vise.ini (> 256 KiB) must be ignored safely.
+            {
+                std::ofstream out(sym_ini, std::ios::binary | std::ios::trunc);
+                out << "[luau]\nmax_scripts = 32\n# " << std::string(260u * 1024u, 'a') << "\n";
+            }
+            const auto oversized_limits =
+                vise::luau::load_luau_limits_for_scripts_dir(cfg_scripts);
+            CHECK(oversized_limits == vise::luau::LuauLimits{});
+        }
     }
 
     return true;

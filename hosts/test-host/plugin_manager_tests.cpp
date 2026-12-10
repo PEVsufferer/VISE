@@ -338,6 +338,76 @@ int test_relative_path_loading()
     return 0;
 }
 
+int test_symlink_and_duplicate_load_rejection()
+{
+    ScopedTempDir outside_dir;
+    ScopedTempDir plugin_dir;
+    if (!outside_dir.create("vise-plugin-manager-outside") ||
+        !plugin_dir.create("vise-plugin-manager-sym")) {
+        return fail("could not create temporary directories for symlink/duplicate test");
+    }
+
+    const auto outside_plugin = outside_dir.path() / "outside-hello.asi";
+    const auto regular_plugin = plugin_dir.path() / "01-hello.asi";
+    if (!copy_fixture(hello_fixture, outside_plugin) ||
+        !copy_fixture(hello_fixture, regular_plugin)) {
+        return fail("could not copy fixtures for symlink/duplicate test");
+    }
+
+    std::error_code sym_ec;
+    const auto symlink_plugin = plugin_dir.path() / "02-escape.asi";
+    std::filesystem::create_symlink(outside_plugin, symlink_plugin, sym_ec);
+    const bool symlink_created = !sym_ec;
+
+    FixtureLogs logs;
+    Core core(capture_log, &logs);
+    PluginManager manager(core);
+
+    if (symlink_created) {
+        const auto sym_diag = manager.load_plugin(symlink_plugin);
+        if (sym_diag.error != PluginLoadError::module_load_failed ||
+            !contains(sym_diag.message, "symbolic links") ||
+            manager.loaded_count() != 0) {
+            std::fprintf(stderr, "unexpected symlink load_plugin diagnostic: %s\n",
+                         sym_diag.message.c_str());
+            return fail("load_plugin did not reject symbolic link");
+        }
+    }
+
+    // load_directory must load only the regular plugin and ignore the symlink.
+    const auto report = manager.load_directory(plugin_dir.path());
+    if (report.loaded != 1 ||
+        !report.failures.empty() ||
+        manager.loaded_count() != 1 ||
+        manager.loaded_names() != std::vector<std::string>{"01-hello.asi"}) {
+        return fail("load_directory did not ignore symlinked .asi plugin");
+    }
+
+    // Attempting to load the same plugin a second time (same path or dot-segment alias)
+    // must be rejected without re-initializing or duplicating ticks.
+    const auto dup_same = manager.load_plugin(regular_plugin);
+    if (dup_same.error != PluginLoadError::init_failed ||
+        dup_same.status != VISE_ERR_ALREADY_REGISTERED ||
+        !contains(dup_same.message, "already loaded") ||
+        manager.loaded_count() != 1) {
+        std::fprintf(stderr, "unexpected duplicate load diagnostic: %s\n",
+                     dup_same.message.c_str());
+        return fail("load_plugin did not reject duplicate plugin path");
+    }
+
+    const auto dup_alias = manager.load_plugin(plugin_dir.path() / "." / "01-hello.asi");
+    if (dup_alias.error != PluginLoadError::init_failed ||
+        dup_alias.status != VISE_ERR_ALREADY_REGISTERED ||
+        manager.loaded_count() != 1) {
+        return fail("load_plugin did not reject canonical duplicate plugin path");
+    }
+
+    if (core.dispatch(0.375) != VISE_OK || logs.hello_init != 1 || logs.hello_ticks != 1)
+        return fail("duplicate load rejection did not preserve single plugin instance");
+
+    return 0;
+}
+
 } // namespace
 
 int main()
@@ -347,6 +417,8 @@ int main()
     if (const int status = test_non_regular_and_extension_filtering(); status != 0)
         return status;
     if (const int status = test_relative_path_loading(); status != 0)
+        return status;
+    if (const int status = test_symlink_and_duplicate_load_rejection(); status != 0)
         return status;
 
     std::puts("VISE plugin manager tests: passed");

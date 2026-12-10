@@ -36,7 +36,8 @@ inline bool has_asi_extension(const std::filesystem::path& path)
 }
 
 inline PluginLoadDiagnostic make_not_regular_file_error(const std::filesystem::path& path,
-                                                        const std::error_code& ec)
+                                                        const std::error_code& ec,
+                                                        bool is_symlink = false)
 {
     PluginLoadDiagnostic result{};
     result.error = PluginLoadError::module_load_failed;
@@ -45,10 +46,23 @@ inline PluginLoadDiagnostic make_not_regular_file_error(const std::filesystem::p
     if (ec) {
         result.message = "failed to load plugin module '" + result.plugin_name +
                          "': " + ec.message();
+    } else if (is_symlink) {
+        result.message = "failed to load plugin module '" + result.plugin_name +
+                         "': symbolic links are not allowed";
     } else {
         result.message = "failed to load plugin module '" + result.plugin_name +
                          "': path is not a regular file";
     }
+    return result;
+}
+
+inline PluginLoadDiagnostic make_already_loaded_error(const std::filesystem::path& path)
+{
+    PluginLoadDiagnostic result{};
+    result.error = PluginLoadError::init_failed;
+    result.status = VISE_ERR_ALREADY_REGISTERED;
+    result.plugin_name = plugin_display_name(path);
+    result.message = "plugin '" + result.plugin_name + "' is already loaded";
     return result;
 }
 
@@ -80,9 +94,24 @@ public:
     PluginLoadDiagnostic load_plugin(const std::filesystem::path& path)
     {
         std::error_code ec;
-        const auto status = std::filesystem::status(path, ec);
-        if (ec || !std::filesystem::is_regular_file(status))
+        const auto sym_status = std::filesystem::symlink_status(path, ec);
+        if (ec)
             return detail::make_not_regular_file_error(path, ec);
+        if (std::filesystem::is_symlink(sym_status))
+            return detail::make_not_regular_file_error(path, {}, /*is_symlink=*/true);
+        if (!std::filesystem::is_regular_file(sym_status))
+            return detail::make_not_regular_file_error(path, {});
+
+        std::error_code canon_ec;
+        const auto canonical_path = std::filesystem::weakly_canonical(path, canon_ec);
+        const auto& normalized = canon_ec ? path : canonical_path;
+        for (const auto& existing : plugins_) {
+            std::error_code eq_ec;
+            const bool same = (!existing.canonical_path.empty() && existing.canonical_path == normalized) ||
+                              (std::filesystem::equivalent(existing.path, path, eq_ec) && !eq_ec);
+            if (same)
+                return detail::make_already_loaded_error(path);
+        }
 
         auto module = std::make_unique<OfflineModule>(path);
         auto session = std::make_unique<Core::Plugin>(core_);
@@ -101,6 +130,7 @@ public:
 
         LoadedPlugin loaded{};
         loaded.path = path;
+        loaded.canonical_path = normalized;
         loaded.display_name = diagnostic.plugin_name.empty()
                                   ? plugin_display_name(path)
                                   : diagnostic.plugin_name;
@@ -129,8 +159,11 @@ public:
         while (it != end) {
             const auto& entry = *it;
             std::error_code entry_ec;
-            const bool regular = entry.is_regular_file(entry_ec);
-            if (!entry_ec && regular && detail::has_asi_extension(entry.path())) {
+            const auto sym_status = entry.symlink_status(entry_ec);
+            const bool regular = !entry_ec &&
+                                 !std::filesystem::is_symlink(sym_status) &&
+                                 std::filesystem::is_regular_file(sym_status);
+            if (regular && detail::has_asi_extension(entry.path())) {
                 candidates.push_back(Candidate{
                     entry.path().filename().u8string(),
                     entry.path(),
@@ -218,6 +251,7 @@ public:
 private:
     struct LoadedPlugin {
         std::filesystem::path path;
+        std::filesystem::path canonical_path;
         std::string display_name;
         std::unique_ptr<OfflineModule> module;
         std::unique_ptr<Core::Plugin> session;

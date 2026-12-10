@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -74,6 +75,10 @@ LUAU_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "max_storage_bytes": (LUAU_MIN_STORAGE_BYTES, LUAU_MAX_STORAGE_BYTES_UPPER),
 }
 MAX_CONFIG_BYTES = 256 * 1024
+MAX_BUNDLE_FILES = 512
+MAX_BUNDLE_ENTRY_BYTES = 128 * 1024 * 1024
+MAX_BUNDLE_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_BINARY_INSPECT_BYTES = 256 * 1024 * 1024
 
 CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "tick_hz": (1, 240),
@@ -243,6 +248,36 @@ def ensure_within_dir(base_dir: Path, candidate: Path) -> Path:
     if cand_resolved == base_resolved:
         raise CliError(f"Path '{candidate}' must reference a file inside '{base_dir}'.")
     return cand_resolved
+
+
+def ensure_safe_write_target(base_dir: Path, candidate: Path) -> Path:
+    """Ensure candidate is strictly inside base_dir and traverses no symlinks below base_dir."""
+    base_resolved = base_dir.resolve()
+    if candidate.is_absolute():
+        try:
+            rel = candidate.relative_to(base_resolved)
+        except ValueError:
+            try:
+                rel = candidate.relative_to(base_dir)
+            except ValueError as exc:
+                raise CliError(
+                    f"Path '{candidate}' escapes managed directory '{base_dir}'."
+                ) from exc
+    else:
+        rel = candidate
+
+    if not rel.parts or ".." in rel.parts:
+        raise CliError(f"Path '{candidate}' must reference a file inside '{base_dir}'.")
+
+    cur = base_resolved
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CliError(
+                f"Refusing to follow symlink inside managed directory: '{cur}'."
+            )
+
+    return ensure_within_dir(base_resolved, cur)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -590,13 +625,18 @@ def enforce_safe_default_vise_ini(raw_bytes: Optional[bytes]) -> bytes:
     if not parsed.ok:
         return DEFAULT_VISE_INI.encode("utf-8")
 
-    if "enable_overlay" in parsed.explicit_keys and parsed.config["enable_overlay"] is False:
+    has_duplicate_overlay = any(d["key"] == "enable_overlay" for d in parsed.duplicate_keys)
+    if (
+        "enable_overlay" in parsed.explicit_keys
+        and parsed.config["enable_overlay"] is False
+        and not has_duplicate_overlay
+    ):
         normalized = text.replace("\r\n", "\n")
         if not normalized.endswith("\n"):
             normalized += "\n"
         return normalized.encode("utf-8")
 
-    # Rebuild/patch cleanly so enable_overlay = false is guaranteed.
+    # Rebuild/patch cleanly so a single enable_overlay = false is guaranteed.
     lines = text.replace("\r\n", "\n").splitlines()
     out_lines: List[str] = []
     replaced = False
@@ -605,8 +645,9 @@ def enforce_safe_default_vise_ini(raw_bytes: Optional[bytes]) -> bytes:
         if "=" in stripped and not stripped.startswith("["):
             k = stripped.split("=", 1)[0].strip().lower()
             if k == "enable_overlay":
-                out_lines.append("enable_overlay = false")
-                replaced = True
+                if not replaced:
+                    out_lines.append("enable_overlay = false")
+                    replaced = True
                 continue
         out_lines.append(line)
     if not replaced:
@@ -898,6 +939,14 @@ def inspect_elf64_bytes(data: bytes) -> BinaryInfo:
 
 def inspect_binary_file(path: Path) -> BinaryInfo:
     try:
+        st = path.stat()
+        if st.st_size > MAX_BINARY_INSPECT_BYTES:
+            return BinaryInfo(
+                format="UNKNOWN",
+                valid=False,
+                arch="unknown",
+                error=f"binary exceeds maximum inspection size ({MAX_BINARY_INSPECT_BYTES} bytes)",
+            )
         data = path.read_bytes()
     except OSError as exc:
         return BinaryInfo(format="UNKNOWN", valid=False, arch="unknown", error=str(exc))
@@ -1254,60 +1303,172 @@ def _strip_single_top_dir(entries: Dict[str, bytes]) -> Dict[str, bytes]:
     return entries
 
 
+def _read_bounded_stream(
+    stream: Any,
+    max_entry_bytes: int,
+    remaining_total_bytes: int,
+    entry_label: str,
+) -> bytes:
+    limit = min(max_entry_bytes, remaining_total_bytes)
+    chunks: List[bytes] = []
+    read_total = 0
+    while True:
+        chunk = stream.read(min(65536, limit - read_total + 1))
+        if not chunk:
+            break
+        read_total += len(chunk)
+        if read_total > max_entry_bytes:
+            raise CliError(
+                f"Bundle entry '{entry_label}' exceeds maximum allowed size ({max_entry_bytes} bytes)."
+            )
+        if read_total > remaining_total_bytes:
+            raise CliError(
+                f"Bundle total uncompressed size exceeds maximum allowed limit ({MAX_BUNDLE_TOTAL_BYTES} bytes)."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _record_bundle_entry(
+    entries: Dict[str, bytes],
+    seen_lower: Dict[str, str],
+    rel: str,
+    payload: bytes,
+    source_label: str,
+) -> None:
+    if len(entries) >= MAX_BUNDLE_FILES:
+        raise CliError(
+            f"{source_label} exceeds maximum allowed file count ({MAX_BUNDLE_FILES})."
+        )
+    low = rel.lower()
+    if low in seen_lower:
+        raise CliError(
+            f"Duplicate or case-colliding entry in {source_label}: "
+            f"'{rel}' conflicts with '{seen_lower[low]}'."
+        )
+    seen_lower[low] = rel
+    entries[rel] = payload
+
+
 def load_bundle_from_zip(zip_path: Path) -> Dict[str, bytes]:
     entries: Dict[str, bytes] = {}
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            # Reject symlinks stored in ZIP (external_attr Unix mode)
-            unix_mode = (info.external_attr >> 16) & 0xFFFF
-            if stat.S_ISLNK(unix_mode):
-                raise CliError(f"Unsafe symlink entry in ZIP archive: '{info.filename}'")
-            rel = normalize_archive_relpath(info.filename)
-            if rel is None:
-                raise CliError(
-                    f"Unsafe path traversal or absolute entry in ZIP archive: '{info.filename}'"
-                )
-            entries[rel] = zf.read(info)
+    seen_lower: Dict[str, str] = {}
+    total_bytes = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                # Reject symlinks and special Unix file types stored in ZIP external_attr
+                unix_mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(unix_mode):
+                    raise CliError(f"Unsafe symlink entry in ZIP archive: '{info.filename}'")
+                if (
+                    stat.S_ISFIFO(unix_mode)
+                    or stat.S_ISCHR(unix_mode)
+                    or stat.S_ISBLK(unix_mode)
+                    or stat.S_ISSOCK(unix_mode)
+                ):
+                    raise CliError(f"Unsafe special file entry in ZIP archive: '{info.filename}'")
+                rel = normalize_archive_relpath(info.filename)
+                if rel is None:
+                    raise CliError(
+                        f"Unsafe path traversal or absolute entry in ZIP archive: '{info.filename}'"
+                    )
+                if info.file_size > MAX_BUNDLE_ENTRY_BYTES:
+                    raise CliError(
+                        f"Bundle entry '{info.filename}' exceeds maximum allowed size ({MAX_BUNDLE_ENTRY_BYTES} bytes)."
+                    )
+                with zf.open(info, "r") as fh:
+                    payload = _read_bounded_stream(
+                        fh,
+                        MAX_BUNDLE_ENTRY_BYTES,
+                        MAX_BUNDLE_TOTAL_BYTES - total_bytes,
+                        info.filename,
+                    )
+                total_bytes += len(payload)
+                _record_bundle_entry(entries, seen_lower, rel, payload, "ZIP archive")
+    except CliError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError) as exc:
+        raise CliError(f"Failed to read ZIP bundle '{zip_path}': {exc}") from exc
     return _strip_single_top_dir(entries)
 
 
 def load_bundle_from_tar(tar_path: Path) -> Dict[str, bytes]:
     entries: Dict[str, bytes] = {}
-    with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf.getmembers():
-            if member.isdir():
-                continue
-            if member.issym() or member.islnk():
-                raise CliError(f"Unsafe link entry in tar archive: '{member.name}'")
-            if not member.isfile():
-                continue
-            rel = normalize_archive_relpath(member.name)
-            if rel is None:
-                raise CliError(
-                    f"Unsafe path traversal or absolute entry in tar archive: '{member.name}'"
-                )
-            fh = tf.extractfile(member)
-            if fh is None:
-                continue
-            entries[rel] = fh.read()
+    seen_lower: Dict[str, str] = {}
+    total_bytes = 0
+    try:
+        with tarfile.open(tar_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    continue
+                if member.issym() or member.islnk():
+                    raise CliError(f"Unsafe link entry in tar archive: '{member.name}'")
+                if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+                    raise CliError(f"Unsafe special file entry in tar archive: '{member.name}'")
+                if not member.isfile():
+                    continue
+                rel = normalize_archive_relpath(member.name)
+                if rel is None:
+                    raise CliError(
+                        f"Unsafe path traversal or absolute entry in tar archive: '{member.name}'"
+                    )
+                if member.size > MAX_BUNDLE_ENTRY_BYTES:
+                    raise CliError(
+                        f"Bundle entry '{member.name}' exceeds maximum allowed size ({MAX_BUNDLE_ENTRY_BYTES} bytes)."
+                    )
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                with fh:
+                    payload = _read_bounded_stream(
+                        fh,
+                        MAX_BUNDLE_ENTRY_BYTES,
+                        MAX_BUNDLE_TOTAL_BYTES - total_bytes,
+                        member.name,
+                    )
+                total_bytes += len(payload)
+                _record_bundle_entry(entries, seen_lower, rel, payload, "tar archive")
+    except CliError:
+        raise
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise CliError(f"Failed to read tar bundle '{tar_path}': {exc}") from exc
     return _strip_single_top_dir(entries)
 
 
 def load_bundle_from_dir(dir_path: Path) -> Dict[str, bytes]:
     entries: Dict[str, bytes] = {}
+    seen_lower: Dict[str, str] = {}
+    total_bytes = 0
     root = dir_path.resolve()
-    for item in sorted(root.rglob("*")):
-        if item.is_symlink():
-            raise CliError(f"Refusing to read symlink from bundle directory: '{item}'")
-        if not item.is_file():
-            continue
-        rel = item.relative_to(root).as_posix()
-        norm = normalize_archive_relpath(rel)
-        if norm is None:
-            raise CliError(f"Unsafe path in bundle directory: '{rel}'")
-        entries[norm] = item.read_bytes()
+    try:
+        for item in sorted(root.rglob("*")):
+            if item.is_symlink():
+                raise CliError(f"Refusing to read symlink from bundle directory: '{item}'")
+            if not item.is_file():
+                continue
+            rel = item.relative_to(root).as_posix()
+            norm = normalize_archive_relpath(rel)
+            if norm is None:
+                raise CliError(f"Unsafe path in bundle directory: '{rel}'")
+            size = item.stat().st_size
+            if size > MAX_BUNDLE_ENTRY_BYTES:
+                raise CliError(
+                    f"Bundle entry '{rel}' exceeds maximum allowed size ({MAX_BUNDLE_ENTRY_BYTES} bytes)."
+                )
+            if total_bytes + size > MAX_BUNDLE_TOTAL_BYTES:
+                raise CliError(
+                    f"Bundle total uncompressed size exceeds maximum allowed limit ({MAX_BUNDLE_TOTAL_BYTES} bytes)."
+                )
+            payload = item.read_bytes()
+            total_bytes += len(payload)
+            _record_bundle_entry(entries, seen_lower, norm, payload, "bundle directory")
+    except CliError:
+        raise
+    except OSError as exc:
+        raise CliError(f"Failed to read bundle directory '{dir_path}': {exc}") from exc
     return _strip_single_top_dir(entries)
 
 
@@ -1450,9 +1611,15 @@ def cmd_install(args: argparse.Namespace) -> int:
     # Filter bundle strictly through VISE allowlist (never touch saves or unrelated files)
     selected: Dict[str, bytes] = {}
     skipped_unrecognized: List[str] = []
+    canonical_root_names = (
+        {"vise.ini", "vise-bundle.json", "vise_core.dll", "xinput1_4.dll"}
+        if platform == "windows"
+        else {"vise.ini", "vise-bundle.json"}
+    )
     for rel, payload in sorted(raw_entries.items()):
         if _is_installable_vise_file(rel, platform):
-            selected[rel] = payload
+            dest_rel = rel.lower() if rel.lower() in canonical_root_names else rel
+            selected[dest_rel] = payload
         else:
             skipped_unrecognized.append(rel)
 
@@ -1476,7 +1643,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 raise CliError(f"Bundle binary '{rel}' failed ELF64 validation: {binfo.error}")
 
     # Prepare vise.ini with safe enable_overlay=false default (case-insensitive)
-    ini_dest = target_dir / "vise.ini"
+    ini_dest = ensure_safe_write_target(target_dir, target_dir / "vise.ini")
     bundle_ini_bytes: Optional[bytes] = None
     for ini_key in [k for k in list(selected) if k.lower() == "vise.ini"]:
         raw_ini = selected.pop(ini_key)
@@ -1531,7 +1698,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     for rel, payload in sorted(selected.items()):
         if rel == "vise.ini":
             continue
-        dest = target_dir / rel
+        dest = ensure_safe_write_target(target_dir, target_dir / rel)
         if dest.is_file():
             if sha256_file(dest) == sha256_bytes(payload):
                 actions.append({"action": "unchanged", "path": rel, "detail": "already up to date"})
@@ -1540,16 +1707,26 @@ def cmd_install(args: argparse.Namespace) -> int:
         else:
             actions.append({"action": "create", "path": rel, "detail": f"{len(payload)} bytes"})
 
+    # Validate backup, manifest, and standard subdir paths before any filesystem mutation (also catches in --dry-run)
+    if backup_xinput:
+        bak_path = ensure_safe_write_target(target_dir, target_dir / "xinput1_4.dll.pre-vise.bak")
+    else:
+        bak_path = target_dir / "xinput1_4.dll.pre-vise.bak"
+    manifest_path = ensure_safe_write_target(target_dir, target_dir / MANIFEST_FILE_NAME)
+    standard_subdirs = [
+        ensure_safe_write_target(target_dir, target_dir / sub)
+        for sub in ("plugins", "profiles", "scripts")
+    ]
+
     if not args.dry_run:
         target_dir.mkdir(parents=True, exist_ok=True)
         if backup_xinput:
-            bak_path = target_dir / "xinput1_4.dll.pre-vise.bak"
             if not bak_path.exists():
                 shutil.copy2(target_dir / "xinput1_4.dll", bak_path)
 
         manifest_files: List[Dict[str, str]] = []
         for rel, payload in sorted(selected.items()):
-            dest = ensure_within_dir(target_dir, target_dir / rel)
+            dest = ensure_safe_write_target(target_dir, target_dir / rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(payload)
             if platform == "linux" and (rel == "libvise_core.so" or rel.endswith(".so")):
@@ -1560,15 +1737,15 @@ def cmd_install(args: argparse.Namespace) -> int:
             manifest_files.append({"path": rel, "sha256": sha256_bytes(payload)})
 
         # Ensure standard VISE subdirectories exist
-        for sub in ("plugins", "profiles", "scripts"):
-            (target_dir / sub).mkdir(parents=True, exist_ok=True)
+        for sub_path in standard_subdirs:
+            sub_path.mkdir(parents=True, exist_ok=True)
 
         manifest = {
             "schema": MANIFEST_SCHEMA,
             "platform": platform,
             "files": manifest_files,
         }
-        (target_dir / MANIFEST_FILE_NAME).write_text(
+        manifest_path.write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
 
@@ -3706,27 +3883,45 @@ def _resolve_managed_dirs(target_dir: Path, key: str, default_subdir: str) -> Tu
 def _find_item_in_dir(
     directory: Path, validated_name: str, extensions: Sequence[str], kind: str
 ) -> Path:
+    if directory.is_symlink():
+        raise CliError(f"Refusing to operate on symlinked {kind} directory: '{directory}'")
     if not directory.is_dir():
         raise CliError(f"Directory does not exist: '{directory}'")
 
+    allowed_exts = tuple(ext.lower() for ext in extensions)
+
+    def _has_allowed_ext(name: str) -> bool:
+        low = name.lower()
+        return any(low.endswith(ext) for ext in allowed_exts)
+
     direct = directory / validated_name
+    if direct.is_symlink():
+        raise CliError(f"Refusing to move symlinked {kind}: '{direct}'")
     if direct.is_file():
-        return ensure_within_dir(directory, direct)
+        if not _has_allowed_ext(direct.name):
+            ext_list = ", ".join(allowed_exts)
+            raise CliError(
+                f"Refusing to move non-{kind} file '{direct.name}' (expected extension: {ext_list})."
+            )
+        return ensure_safe_write_target(directory, direct)
 
     # Case-insensitive exact match or extension-completed match
     candidates: List[Path] = []
     lower_target = validated_name.lower()
-    possible_names = {lower_target}
-    if not any(lower_target.endswith(ext) for ext in extensions):
-        for ext in extensions:
+    possible_names = {lower_target} if _has_allowed_ext(lower_target) else set()
+    if not _has_allowed_ext(lower_target):
+        for ext in allowed_exts:
             possible_names.add(lower_target + ext)
 
     for entry in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
-        if entry.is_file() and entry.name.lower() in possible_names:
-            candidates.append(entry)
+        if entry.name.lower() in possible_names:
+            if entry.is_symlink():
+                raise CliError(f"Refusing to move symlinked {kind}: '{entry}'")
+            if entry.is_file():
+                candidates.append(entry)
 
     if len(candidates) == 1:
-        return ensure_within_dir(directory, candidates[0])
+        return ensure_safe_write_target(directory, candidates[0])
     if len(candidates) > 1:
         names = ", ".join(c.name for c in candidates)
         raise CliError(
@@ -3745,10 +3940,19 @@ def _toggle_item(
     force: bool = False,
 ) -> Dict[str, str]:
     safe_name = validate_single_filename(raw_name, kind)
+    if src_dir.is_symlink():
+        raise CliError(f"Refusing to operate on symlinked {kind} directory: '{src_dir}'")
+    if dst_dir.is_symlink():
+        raise CliError(f"Refusing to operate on symlinked {kind} directory: '{dst_dir}'")
     try:
         src_file = _find_item_in_dir(src_dir, safe_name, extensions, kind)
     except CliError as src_err:
-        if not str(src_err).startswith("Ambiguous ") and dst_dir.is_dir():
+        err_msg = str(src_err)
+        if (
+            not err_msg.startswith(("Ambiguous ", "Refusing "))
+            and dst_dir.is_dir()
+            and not dst_dir.is_symlink()
+        ):
             try:
                 existing_dst = _find_item_in_dir(dst_dir, safe_name, extensions, kind)
             except CliError:
@@ -3759,7 +3963,7 @@ def _toggle_item(
                 ) from None
         raise src_err
     dst_dir.mkdir(parents=True, exist_ok=True)
-    dst_file = ensure_within_dir(dst_dir, dst_dir / src_file.name)
+    dst_file = ensure_safe_write_target(dst_dir, dst_dir / src_file.name)
 
     if dst_file.exists() and not force:
         raise CliError(
@@ -5176,6 +5380,13 @@ def cmd_toggle(args: argparse.Namespace) -> int:
             print(f"VISE Proxy Status ({target_dir}): {labels[state]}")
         return 0
 
+    if args.off or args.on:
+        for proxy_candidate in (active_path, off_path, core_path):
+            if proxy_candidate.is_symlink():
+                raise CliError(
+                    f"Refusing to toggle symlinked proxy or core file: '{proxy_candidate}'."
+                )
+
     if args.off:
         if not has_core:
             raise CliError(
@@ -5493,7 +5704,7 @@ def cmd_mnk(args: argparse.Namespace) -> int:
     raw_target = _extract_runner_dir_arg(args)
     target_dir, requested_dir, redirected, _ = resolve_runner_dir(raw_target)
     plugins_dir, _ = _resolve_managed_dirs(target_dir, "plugins_dir", "plugins")
-    ini_path = plugins_dir / "vise-mnk.ini"
+    ini_path = ensure_safe_write_target(plugins_dir, plugins_dir / "vise-mnk.ini")
 
     file_exists = ini_path.is_file()
     if file_exists:

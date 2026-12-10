@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <thread>
@@ -66,6 +67,16 @@ bool test_argument_validation()
     // Self-hook (target == detour) is refused.
     CHECK(!hook.install(code.data(), code.data(), nullptr, code, 5u, &error));
     CHECK(error.find("same address") != std::string::npos);
+    // Detour overlapping the 5-byte patched region (target, target + 5) is refused.
+    error.clear();
+    CHECK(!hook.install(code.data(), code.data() + 3u, nullptr, code, 5u, &error));
+    CHECK(error.find("overlap") != std::string::npos);
+    // Address-space overflow for target + expected_prologue.size() is refused.
+    error.clear();
+    void* near_max_target =
+        reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 7u);
+    CHECK(!hook.install(near_max_target, detour, nullptr, code, 5u, &error));
+    CHECK(error.find("overflow") != std::string::npos);
     // Targets whose first 5 bytes cross an aligned 8-byte word boundary are refused on all platforms.
     for (std::size_t unaligned_offset : {4u, 5u, 6u, 7u}) {
         error.clear();
