@@ -137,7 +137,7 @@ bool NearHook::install(void* target,
     std::string_view failure = "a thread stayed inside the near hook target's first 5 bytes";
     bool patched = false;
     bool committed = false;
-    for (int attempt = 0; attempt < patch_attempts && !patched; ++attempt) {
+    for (int attempt = 0; attempt < patch_attempts; ++attempt) {
         OtherThreadsSuspended others;
         if (!others.suspend()) {
             failure = "the process's threads could not be suspended for the patch";
