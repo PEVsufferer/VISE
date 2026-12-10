@@ -39,9 +39,11 @@ public:
 
     // Checks at least max(5, move_len) expected bytes and at most 64.
     // move_len == 0 replaces the function with no trampoline. Otherwise move
-    // 5 to 16 bytes of whole instructions to a trampoline. The caller checks
-    // that no branch enters the patch and the moved instructions are
-    // position-independent, except for one optional RIP-relative operand.
+    // 5 to 16 bytes of whole instructions to a trampoline. Either way the
+    // caller checks that no branch or return enters the patch: a call that
+    // ends inside it leaves a return address there. The caller also checks
+    // that the moved instructions are position-independent, except for one
+    // optional RIP-relative operand.
     // rip_relative names that instruction within the moved bytes. Its ModRM
     // byte and disp32 must be the last five bytes of the instruction. Install
     // fails if the referenced address is one of the five patched bytes, and
