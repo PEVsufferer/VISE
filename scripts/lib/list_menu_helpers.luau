@@ -36,8 +36,14 @@
 --       a plain list in mid-screen. At a world position the list scrolls so
 --       the highlighted row sits on that point's place on screen, which can
 --       put rows off screen.
---   PAD::IS_CONTROL_JUST_PRESSED(0, INPUT_GAME_MENU_UP / _DOWN / _ACCEPT /
---       _CANCEL): the buttons. Gameplay input is off while the list is open.
+--   PAD::IS_CONTROL_PRESSED(0, INPUT_GAME_MENU_UP / _DOWN / _ACCEPT /
+--       _CANCEL): the buttons, read every tick. A press is a button that is
+--       down on this tick and was up on the last. (IS_CONTROL_JUST_PRESSED is
+--       true only on the game frame the button went down; a script tick
+--       doesn't come every frame, so it missed quick taps the list itself saw.)
+--       A button already down when the list opens, such as the A that opened
+--       it, is no press until it is let go. Gameplay input is off while the
+--       list is open.
 --   HUD::_UPDATE_LIST_MENU_ITEM_STATE(enabled, row - 1): greys a row of the
 --       open list or makes it white again (ListMenu.set_enabled).
 --   HUD::_CLOSE_LIST_MENU(): takes it away. The game never closes the list on
@@ -119,6 +125,7 @@ local UP = vise.joaat("INPUT_GAME_MENU_UP")
 local DOWN = vise.joaat("INPUT_GAME_MENU_DOWN")
 local ACCEPT = vise.joaat("INPUT_GAME_MENU_ACCEPT")
 local CANCEL = vise.joaat("INPUT_GAME_MENU_CANCEL")
+local BUTTONS = { UP, DOWN, ACCEPT, CANCEL }
 local NO_TEXT = "0x" .. string.rep("0", 16) -- a u64 result of 0, as Luau gets it
 
 -- Ticks before the highlight is set again, counting the tick of the press,
@@ -135,6 +142,7 @@ local enabled: { boolean } = {} -- per row (1-based) of the open list, or the la
 local sync_in = -1 -- ticks until the highlight is set again; -1 = none
 local lent: { number } = {} -- labels lent to the open list's rows
 local cleaned_up = false
+local was_down: { [number]: boolean } = {} -- per button, down on the last tick
 
 local function is_finite_number(v: unknown): boolean
     return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
@@ -196,10 +204,27 @@ local function set_highlight(row: number)
     pcall(vise.native.call, "HUD::_SET_ENTITY_LIST_MENU_HIGHLIGHT", "i32->", row)
 end
 
-local function just_pressed(action: number): boolean
-    local ok, pressed = pcall(vise.native.call, "PAD::IS_CONTROL_JUST_PRESSED", "i32,u32->b", PLAYER_CONTROL,
-        action)
-    return ok and pressed == true
+local function is_down(action: number): boolean
+    local ok, down = pcall(vise.native.call, "PAD::IS_CONTROL_PRESSED", "i32,u32->b", PLAYER_CONTROL, action)
+    return ok and down == true
+end
+
+-- Buttons down as the list opens are no press until let go.
+local function note_held_buttons()
+    for _, action in BUTTONS do
+        was_down[action] = is_down(action)
+    end
+end
+
+-- The buttons that went down since the last tick.
+local function presses(): { [number]: boolean }
+    local pressed: { [number]: boolean } = {}
+    for _, action in BUTTONS do
+        local down = is_down(action)
+        pressed[action] = down and not was_down[action]
+        was_down[action] = down
+    end
+    return pressed
 end
 
 -- Empties the game's list and gives lent labels back after a failed open.
@@ -355,6 +380,7 @@ function ListMenu.open(rows: { Row }, options: Options?): (boolean, string?)
     highlight = first - 1
     stays_open = opts.stay_open == true
     enabled = states
+    note_held_buttons()
     -- A set just before opening is sometimes ignored: set it again soon.
     sync_in = QUIET_AFTER_OPEN
     return true, nil
@@ -370,16 +396,17 @@ function ListMenu.update(): (string?, number?)
     if not is_open or row_count <= 0 then
         return nil, nil
     end
-    if just_pressed(UP) then
+    local pressed = presses()
+    if pressed[UP] then
         highlight = (highlight - 1) % row_count -- the game wraps too
         sync_in = QUIET_AFTER_PRESS
-    elseif just_pressed(DOWN) then
+    elseif pressed[DOWN] then
         highlight = (highlight + 1) % row_count
         sync_in = QUIET_AFTER_PRESS
     end
     local event: string? = nil
     local row = highlight + 1
-    if just_pressed(ACCEPT) then
+    if pressed[ACCEPT] then
         if enabled[row] == false then
             event = "blocked" -- the game lets A through on a greyed row
             sync_in = QUIET_AFTER_PICK -- an A may move the game's highlight
@@ -390,7 +417,7 @@ function ListMenu.update(): (string?, number?)
             event = "picked"
             ListMenu.close()
         end
-    elseif just_pressed(CANCEL) then
+    elseif pressed[CANCEL] then
         event = "back"
         ListMenu.close()
     end
