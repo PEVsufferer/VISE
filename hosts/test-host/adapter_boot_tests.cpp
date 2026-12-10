@@ -646,7 +646,7 @@ int test_proxy_adapter_boot(const ScopedVirtualImage& image)
     if (legacy_status.size != VISE_CORE_STATUS_INFO_V1_SIZE ||
         legacy_status.state != VISE_CORE_ACTIVE ||
         legacy_status.loaded_plugins != expected_loaded_plugins ||
-        legacy_status.failed_plugins != 1u ||
+        legacy_status.failed_plugins != 0u ||
         legacy_status.matched_image_base != expected_base) {
         std::fprintf(
             stderr,
@@ -670,7 +670,7 @@ int test_proxy_adapter_boot(const ScopedVirtualImage& image)
 
     if (status.size != static_cast<uint32_t>(sizeof(status)) ||
         status.loaded_plugins != expected_loaded_plugins ||
-        status.failed_plugins != 1u ||
+        status.failed_plugins != 0u ||
         status.matched_image_base != expected_base ||
         status.tick_count < required_ticks ||
         status.luau_watch_active != expected_luau_watch_active) {
@@ -724,8 +724,7 @@ int test_proxy_adapter_boot(const ScopedVirtualImage& image)
     if (!contains(log_contents, synthetic_build) ||
         !contains(log_contents, "hello-asi loaded") ||
         !contains(log_contents, "hello-asi tick") ||
-        !contains(log_contents, "02-missing.asi") ||
-        !contains(log_contents, "vise_plugin_init")) {
+        !contains(log_contents, "loaded plain ASI '02-missing.asi'")) {
         std::fprintf(stderr, "vise.log contents:\n%s\n", log_contents.c_str());
         return fail("vise.log did not contain expected match, plugin load, tick, and diagnostic entries");
     }

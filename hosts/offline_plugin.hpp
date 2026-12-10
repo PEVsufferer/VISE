@@ -28,6 +28,7 @@ struct PluginLoadDiagnostic {
     unsigned long os_error = 0;
     Core::StartDiagnostic start{};
     std::string message;
+    bool plain = false;
 };
 
 inline std::string plugin_display_name(const std::filesystem::path& path)

@@ -85,7 +85,7 @@ Full keybinds, ADS sensitivity tuning, and `plugins/vise-mnk.ini` reference: **[
 
 ## Installing Mods
 
-- **C++ / C mods (`.asi` on Windows, `.so` on Linux):** drop them into the **`plugins/`** folder next to your runner `.exe`.
+- **C++ / C mods (`.asi` on Windows, `.so` on Linux):** drop them into the **`plugins/`** folder next to your runner `.exe`. Plain ASI mods built without the VISE SDK go there too; VISE keeps them loaded but does not call them.
 - **Luau script mods (`.luau`):** drop them into the **`scripts/`** folder — edits **hot-reload automatically in-game** without restarting!
 - **Loose asset & data overrides (`mods/` & `mods/stream/` via `plugins/vise-vfs.asi`):**
   - **Mount overrides (`mods/<mount>/<path>`):** drop loose `.meta`, `.xml`, `.ymt`, or `.rpf` overrides into `mods/<mount>/<path>` (e.g., `mods/common/data/handling.meta` overrides `common:/data/handling.meta`, `mods/platform/...` overrides `platform:/...`, `mods/g/...` overrides `g:/...`).
