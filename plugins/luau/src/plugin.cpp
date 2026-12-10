@@ -6,6 +6,7 @@
 #include "input_keys.hpp"
 #include "input_pad.hpp"
 #include "luau_config.hpp"
+#include "native_marshal.hpp"
 #include "opus_audio.hpp"
 #include "storage.hpp"
 
@@ -360,275 +361,13 @@ uint64_t compute_mm3_64(std::string_view text) noexcept
     return h1;
 }
 
-int hex_digit(char ch) noexcept
-{
-    if (ch >= '0' && ch <= '9')
-        return ch - '0';
-    if (ch >= 'a' && ch <= 'f')
-        return 10 + (ch - 'a');
-    if (ch >= 'A' && ch <= 'F')
-        return 10 + (ch - 'A');
-    return -1;
-}
-
-bool parse_hex_u64(std::string_view raw, uint64_t& out) noexcept
-{
-    if (raw.size() < 3u || raw[0] != '0' || (raw[1] != 'x' && raw[1] != 'X'))
-        return false;
-    const std::size_t hex_len = raw.size() - 2u;
-    if (hex_len == 0u || hex_len > 16u)
-        return false;
-    uint64_t value = 0;
-    for (std::size_t i = 2u; i < raw.size(); ++i) {
-        const int digit = hex_digit(raw[i]);
-        if (digit < 0)
-            return false;
-        value = (value << 4u) | static_cast<uint64_t>(digit);
-    }
-    out = value;
-    return true;
-}
-
-bool parse_u64_string(std::string_view raw, uint64_t& out) noexcept
-{
-    if (raw.empty())
-        return false;
-    if (raw.size() >= 2u && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X'))
-        return parse_hex_u64(raw, out);
-    uint64_t value = 0;
-    for (char ch : raw) {
-        if (ch < '0' || ch > '9')
-            return false;
-        const auto digit = static_cast<uint64_t>(ch - '0');
-        if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10u)
-            return false;
-        value = value * 10u + digit;
-    }
-    out = value;
-    return true;
-}
-
-bool parse_i64_string(std::string_view raw, int64_t& out) noexcept
-{
-    if (raw.empty())
-        return false;
-    if (raw[0] == '-') {
-        uint64_t mag = 0;
-        if (!parse_u64_string(raw.substr(1u), mag))
-            return false;
-        constexpr uint64_t max_neg =
-            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1u;
-        if (mag > max_neg)
-            return false;
-        out = static_cast<int64_t>(0u - mag);
-        return true;
-    }
-    if (raw.size() >= 2u && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
-        uint64_t bits = 0;
-        if (!parse_hex_u64(raw, bits))
-            return false;
-        out = static_cast<int64_t>(bits);
-        return true;
-    }
-    uint64_t mag = 0;
-    if (!parse_u64_string(raw, mag) ||
-        mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-        return false;
-    }
-    out = static_cast<int64_t>(mag);
-    return true;
-}
-
-void format_hex_u64(uint64_t value, std::array<char, 18>& out) noexcept
-{
-    static constexpr char digits[] = "0123456789ABCDEF";
-    out[0] = '0';
-    out[1] = 'x';
-    for (std::size_t i = 0; i < 16u; ++i) {
-        const auto shift = static_cast<unsigned>((15u - i) * 4u);
-        out[2u + i] = digits[(value >> shift) & 0x0Fu];
-    }
-}
-
-std::string_view trim_ascii(std::string_view text) noexcept
-{
-    while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
-        text.remove_prefix(1u);
-    while (!text.empty() && (text.back() == ' ' || text.back() == '\t'))
-        text.remove_suffix(1u);
-    return text;
-}
-
-// Marshaled slot types for vise.native.call / vise.native.interface_call.
-// Notes on 64-bit precision:
-//   - i32 / u32 / f32 / i64 return Lua numbers (exact for all 32-bit integers and <= 2^53).
-//   - u64 returns an uppercase "0x%016llX" hex string (100% lossless, consistent with resolve()).
-//   - h / handle spans 2 consecutive 64-bit slots (16-byte raw Lua string, lossless).
-//   - v3 / vec3 spans 2 consecutive 64-bit slots (lo = x|y<<32, hi = z|0<<32; 3 Lua numbers).
-//   - buf / buffer (arguments only) is a non-empty Luau buffer; its slot holds the address of
-//     the buffer's bytes, valid for the duration of the call (game strings, structs, out-arrays).
-//     The address is always 16-byte aligned: a buffer whose bytes are not is passed as an
-//     aligned copy that goes back into the buffer after the call.
-//   - str / string is text. As an argument, a Luau string; its slot holds the address of a
-//     private NUL-terminated copy, valid for the duration of the call. As a return, the slot
-//     is read as a `const char*`: a Luau string, or nil when it points at nothing readable.
-enum class NativeSlotType : uint8_t {
-    i32,
-    u32,
-    boolean,
-    f32,
-    i64,
-    u64,
-    handle,
-    vec3,
-    buffer,
-    string,
-};
-
-struct ParsedSignature {
-    std::array<NativeSlotType, VISE_NATIVE_MAX_ARGS> args{};
-    std::size_t arg_type_count = 0;
-    std::size_t arg_slot_count = 0;
-    std::size_t arg_lua_count = 0;
-
-    std::array<NativeSlotType, VISE_NATIVE_MAX_RETURNS> rets{};
-    std::size_t ret_type_count = 0;
-    std::size_t ret_slot_count = 0;
-    std::size_t ret_lua_count = 0;
-};
-
-bool parse_slot_type(std::string_view token, NativeSlotType& out, std::size_t& out_slots,
-                     std::size_t& out_lua_values) noexcept
-{
-    if (token == "i32") {
-        out = NativeSlotType::i32;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "u32") {
-        out = NativeSlotType::u32;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "b" || token == "bool") {
-        out = NativeSlotType::boolean;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "f32") {
-        out = NativeSlotType::f32;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "i64") {
-        out = NativeSlotType::i64;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "u64") {
-        out = NativeSlotType::u64;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "h" || token == "handle") {
-        out = NativeSlotType::handle;
-        out_slots = 2u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "v3" || token == "vec3") {
-        out = NativeSlotType::vec3;
-        out_slots = 2u;
-        out_lua_values = 3u;
-        return true;
-    }
-    if (token == "buf" || token == "buffer") {
-        out = NativeSlotType::buffer;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    if (token == "str" || token == "string") {
-        out = NativeSlotType::string;
-        out_slots = 1u;
-        out_lua_values = 1u;
-        return true;
-    }
-    return false;
-}
-
-template <std::size_t MaxSlots>
-bool parse_type_list(std::string_view list, std::array<NativeSlotType, MaxSlots>& out_types,
-                     std::size_t& out_type_count, std::size_t& out_slot_count,
-                     std::size_t& out_lua_count, const char*& err_msg) noexcept
-{
-    out_type_count = 0;
-    out_slot_count = 0;
-    out_lua_count = 0;
-    list = trim_ascii(list);
-    if (list.empty())
-        return true;
-
-    std::size_t pos = 0;
-    while (true) {
-        const std::size_t comma = list.find(',', pos);
-        const std::string_view token = trim_ascii(
-            comma == std::string_view::npos ? list.substr(pos) : list.substr(pos, comma - pos));
-        if (token.empty()) {
-            err_msg = "empty type token in native signature";
-            return false;
-        }
-        NativeSlotType type{};
-        std::size_t slots = 0;
-        std::size_t lua_values = 0;
-        if (!parse_slot_type(token, type, slots, lua_values)) {
-            err_msg = "unknown type in native signature";
-            return false;
-        }
-        if (out_slot_count + slots > MaxSlots || out_type_count >= MaxSlots) {
-            err_msg = "native signature exceeds slot capacity";
-            return false;
-        }
-        out_types[out_type_count++] = type;
-        out_slot_count += slots;
-        out_lua_count += lua_values;
-
-        if (comma == std::string_view::npos)
-            break;
-        pos = comma + 1u;
-    }
-    return true;
-}
-
-bool parse_signature(std::string_view sig, ParsedSignature& out, const char*& err_msg) noexcept
-{
-    const std::size_t arrow = sig.find("->");
-    if (arrow == std::string_view::npos) {
-        err_msg = "native signature must contain '->'";
-        return false;
-    }
-    if (!parse_type_list(sig.substr(0, arrow), out.args, out.arg_type_count, out.arg_slot_count,
-                         out.arg_lua_count, err_msg)) {
-        return false;
-    }
-    if (!parse_type_list(sig.substr(arrow + 2u), out.rets, out.ret_type_count, out.ret_slot_count,
-                         out.ret_lua_count, err_msg)) {
-        return false;
-    }
-    for (std::size_t i = 0; i < out.ret_type_count; ++i) {
-        if (out.rets[i] == NativeSlotType::buffer) {
-            err_msg = "buf is only allowed as a native argument";
-            return false;
-        }
-    }
-    return true;
-}
+using vise::luau::NativeSlotType;
+using vise::luau::ParsedSignature;
+using vise::luau::format_hex_u64;
+using vise::luau::parse_hex_u64;
+using vise::luau::parse_i64_string;
+using vise::luau::parse_signature;
+using vise::luau::parse_u64_string;
 
 int resolve_lua_vk_arg(lua_State* vm, int idx)
 {
@@ -1311,6 +1050,7 @@ private:
     int color_stack_depth_ = 0;
     int color_stack_floor_ = 0;
     int font_stack_depth_ = 0;
+    int font_stack_floor_ = 0;
     bool loading_ = true;
     std::array<uint8_t, 256> input_watched_{};
     std::array<uint8_t, 256> input_prev_{};
@@ -2786,16 +2526,31 @@ int Script::ui_window(lua_State* vm)
     }
 
     const int depth_after_bg = self.color_stack_depth_;
+    const int font_depth_before_window = self.font_stack_depth_;
     const int open =
         bridge.begin_window ? bridge.begin_window(bridge.ctx, title, x, y, w, h, flags) : 0;
 
     int status = LUA_OK;
     if (open != 0) {
         const int saved_floor = self.color_stack_floor_;
+        const int saved_font_floor = self.font_stack_floor_;
         self.color_stack_floor_ = depth_after_bg;
+        self.font_stack_floor_ = font_depth_before_window;
         lua_pushvalue(vm, 2);
         status = lua_pcall(vm, 0, 0, 0);
         self.color_stack_floor_ = saved_floor;
+        self.font_stack_floor_ = saved_font_floor;
+    }
+
+    if (self.font_stack_depth_ > font_depth_before_window) {
+        const int leaked_fonts = self.font_stack_depth_ - font_depth_before_window;
+        if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, pop_font),
+                          sizeof(bridge.pop_font)) &&
+            bridge.pop_font != nullptr) {
+            for (int i = 0; i < leaked_fonts; ++i)
+                bridge.pop_font(bridge.ctx);
+        }
+        self.font_stack_depth_ = font_depth_before_window;
     }
 
     if (self.color_stack_depth_ > depth_after_bg) {
@@ -3350,6 +3105,7 @@ void Script::run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& brid
     color_stack_depth_ = 0;
     color_stack_floor_ = 0;
     font_stack_depth_ = 0;
+    font_stack_floor_ = 0;
 
     lua_getref(vm, handler_ref);
     const int status = lua_pcall(vm, 0, 0, 0);
@@ -3365,6 +3121,7 @@ void Script::run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& brid
             bridge.pop_font(bridge.ctx);
     }
     font_stack_depth_ = 0;
+    font_stack_floor_ = 0;
     ui_bridge_active_ = nullptr;
 
     if (status != LUA_OK) {
@@ -3653,9 +3410,30 @@ struct Runtime {
     std::map<std::u8string, bool> oversized_reported;
 };
 
+bool is_relative_asset_subpath(std::string_view path, std::filesystem::path& out_rel)
+{
+    if (path.empty() || path.size() > 1024u || path.find('\0') != std::string_view::npos)
+        return false;
+    if (path.size() >= 2u &&
+        std::isalpha(static_cast<unsigned char>(path[0])) != 0 &&
+        path[1] == ':') {
+        return false;
+    }
+    if (path.size() >= 2u &&
+        ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'))) {
+        return false;
+    }
+    out_rel = utf8_path(path);
+    return !out_rel.empty() && !out_rel.is_absolute() &&
+           !out_rel.has_root_name() && !out_rel.has_root_directory();
+}
+
 bool script_font_file_ok(const Runtime* runtime, std::string_view path)
 {
     if (runtime == nullptr || !runtime->directory.has_value())
+        return false;
+    std::filesystem::path rel_input;
+    if (!is_relative_asset_subpath(path, rel_input))
         return false;
     std::error_code ec;
     const std::filesystem::path root =
@@ -3663,11 +3441,11 @@ bool script_font_file_ok(const Runtime* runtime, std::string_view path)
     if (ec || root.empty())
         return false;
     const std::filesystem::path target =
-        std::filesystem::weakly_canonical(root / utf8_path(path), ec);
-    if (ec)
+        std::filesystem::weakly_canonical(root / rel_input, ec);
+    if (ec || target == root)
         return false;
     const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
-    if (ec || rel.empty() || rel.is_absolute())
+    if (ec || rel.empty() || rel == "." || rel.is_absolute())
         return false;
     for (const auto& part : rel) {
         if (part == "..")
@@ -3679,7 +3457,10 @@ bool script_font_file_ok(const Runtime* runtime, std::string_view path)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (ext != ".ttf" && ext != ".otf")
         return false;
-    return std::filesystem::is_regular_file(target, ec) && !ec;
+    if (!std::filesystem::is_regular_file(target, ec) || ec)
+        return false;
+    const auto file_size = std::filesystem::file_size(target, ec);
+    return !ec && file_size > 0u && file_size <= 32ull * 1024ull * 1024ull;
 }
 
 int Script::ui_load_font(lua_State* vm)
@@ -3743,7 +3524,7 @@ int Script::ui_pop_font(lua_State* vm)
 {
     auto& self = script(vm);
     const auto& bridge = self.require_ui_bridge(vm, "pop_font");
-    if (self.font_stack_depth_ <= 0)
+    if (self.font_stack_depth_ <= self.font_stack_floor_)
         return 0;
     if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, pop_font), sizeof(bridge.pop_font)) &&
         bridge.pop_font != nullptr)
@@ -3789,6 +3570,11 @@ int Script::audio_play(lua_State* vm)
         return 1;
     }
 
+    std::filesystem::path rel_input;
+    if (!is_relative_asset_subpath(std::string_view(path, length), rel_input)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
     std::error_code ec;
     const std::filesystem::path root =
         std::filesystem::weakly_canonical(self.runtime_->directory->directory(), ec);
@@ -3797,13 +3583,13 @@ int Script::audio_play(lua_State* vm)
         return 1;
     }
     const std::filesystem::path target =
-        std::filesystem::weakly_canonical(root / utf8_path(std::string_view(path, length)), ec);
-    if (ec) {
+        std::filesystem::weakly_canonical(root / rel_input, ec);
+    if (ec || target == root) {
         lua_pushboolean(vm, 0);
         return 1;
     }
     const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
-    if (ec || rel.empty() || rel.is_absolute()) {
+    if (ec || rel.empty() || rel == "." || rel.is_absolute()) {
         lua_pushboolean(vm, 0);
         return 1;
     }

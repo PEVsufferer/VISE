@@ -368,6 +368,7 @@ private:
     bool fonts_dirty_ = false;
     bool imgui_in_frame_ = false;
     float ui_scale_ = 1.0f;
+    int font_push_depth_ = 0;
 
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};

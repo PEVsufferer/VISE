@@ -1,4 +1,5 @@
 #include <vise/dx12_imgui_overlay.hpp>
+#include <vise/overlay_asset_validation.hpp>
 
 #ifdef _WIN32
 
@@ -49,17 +50,6 @@ IWICImagingFactory* wic_factory() noexcept
     return factory;
 }
 
-// Lua hands us UTF-8 bytes; the native narrow encoding may differ (e.g. on a
-// non-UTF-8 Windows code page), so convert explicitly instead of relying on
-// std::filesystem's narrow constructor.
-std::filesystem::path utf8_path(std::string_view utf8)
-{
-    std::u8string u8;
-    u8.reserve(utf8.size());
-    for (char ch : utf8)
-        u8.push_back(static_cast<char8_t>(static_cast<unsigned char>(ch)));
-    return std::filesystem::path(u8);
-}
 #endif
 
 constexpr UINT kTempWidth = 64u;
@@ -1081,6 +1071,7 @@ Dx12ImGuiOverlay::Config Dx12ImGuiOverlay::config() const noexcept
 
 void Dx12ImGuiOverlay::set_asset_root(const std::filesystem::path& root)
 {
+    std::lock_guard<std::mutex> lock(config_mutex_);
     asset_root_ = root;
 }
 
@@ -1150,34 +1141,21 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
     (void)r; (void)g; (void)b; (void)a;
     return false;
 #else
-    if (relative_path.empty() || asset_root_.empty() || !srv_heap_ || !device_)
+    if (!srv_heap_ || !device_ || ImGui::GetCurrentContext() == nullptr)
         return false;
-    if (ImGui::GetCurrentContext() == nullptr)
-        return false;
-
-    std::error_code ec;
-    const std::filesystem::path root = std::filesystem::weakly_canonical(asset_root_, ec);
-    if (ec || root.empty())
-        return false;
-    const std::filesystem::path target =
-        std::filesystem::weakly_canonical(root / utf8_path(relative_path), ec);
-    if (ec)
+    if (!are_finite_floats({x, y, w, h, r, g, b, a}))
         return false;
 
-    const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
-    if (ec || rel.empty() || rel.is_absolute())
-        return false;
-    for (const auto& part : rel) {
-        if (part == std::filesystem::path(L".."))
-            return false;
+    std::filesystem::path asset_root_copy;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        asset_root_copy = asset_root_;
     }
 
-    const std::u8string ext_u8 = target.extension().u8string();
-    std::string ext(reinterpret_cast<const char*>(ext_u8.data()), ext_u8.size());
-    for (char& c : ext)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" &&
-        ext != ".bmp" && ext != ".gif")
+    std::filesystem::path target;
+    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target))
+        return false;
+    if (!has_allowed_extension(target, {".png", ".jpg", ".jpeg", ".bmp", ".gif"}))
         return false;
 
     const std::u8string key_u8 = target.u8string();
@@ -1256,8 +1234,11 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
         UINT64 total_size = 0u;
         device_->GetCopyableFootprints(&desc, 0u, 1u, 0u, &footprint,
                                        &num_rows, &row_size, &total_size);
-        if (row_size < static_cast<UINT64>(width) * 4u || num_rows < height ||
-            total_size == 0u)
+        uint32_t copy_buffer_bytes = 0u;
+        if (num_rows < height ||
+            !validate_image_copy_footprint(width, height, footprint.Footprint.RowPitch,
+                                           row_size, total_size, footprint.Offset,
+                                           copy_buffer_bytes))
             return false;
 
         D3D12_RESOURCE_DESC upload_desc{};
@@ -1287,7 +1268,7 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
         if (FAILED(hr) || mapped == nullptr)
             return false;
         hr = converter->CopyPixels(nullptr, footprint.Footprint.RowPitch,
-                                   static_cast<UINT>(footprint.Footprint.RowPitch) * height,
+                                   copy_buffer_bytes,
                                    static_cast<BYTE*>(mapped));
         upload->Unmap(0u, nullptr);
         if (FAILED(hr))
@@ -1407,71 +1388,16 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
 #endif
 }
 
-#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
-namespace {
-
-constexpr uint64_t kMaxFontFileBytes = 32ull * 1024ull * 1024ull;
-
-float normalize_font_px(float size_px) noexcept
-{
-    if (!std::isfinite(size_px) || size_px < 6.0f || size_px > 128.0f)
-        return 0.0f;
-    const float rounded = std::round(size_px * 2.0f) * 0.5f;
-    if (!std::isfinite(rounded) || rounded < 6.0f || rounded > 128.0f)
-        return 0.0f;
-    return rounded;
-}
-
-bool font_extension_ok(const std::filesystem::path& target)
-{
-    const std::u8string ext_u8 = target.extension().u8string();
-    std::string ext(reinterpret_cast<const char*>(ext_u8.data()), ext_u8.size());
-    for (char& c : ext)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return ext == ".ttf" || ext == ".otf";
-}
-
-bool resolve_font_file(const std::filesystem::path& asset_root,
-                       const std::string& relative_path,
-                       std::filesystem::path& out_target)
-{
-    if (relative_path.empty() || asset_root.empty())
-        return false;
-    std::error_code ec;
-    const std::filesystem::path root = std::filesystem::weakly_canonical(asset_root, ec);
-    if (ec || root.empty())
-        return false;
-    const std::filesystem::path target =
-        std::filesystem::weakly_canonical(root / utf8_path(relative_path), ec);
-    if (ec)
-        return false;
-    const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
-    if (ec || rel.empty() || rel.is_absolute())
-        return false;
-    for (const auto& part : rel) {
-        if (part == std::filesystem::path(L".."))
-            return false;
-    }
-    if (!font_extension_ok(target))
-        return false;
-    if (!std::filesystem::is_regular_file(target, ec) || ec)
-        return false;
-    out_target = target;
-    return true;
-}
-
-} // namespace
-#endif
-
 uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float size_px,
                                      float rasterizer_density)
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     (void)relative_path;
     (void)size_px;
+    (void)rasterizer_density;
     return 0u;
 #else
-    const float rounded = normalize_font_px(size_px);
+    const float rounded = normalize_font_size_px(size_px);
     if (rounded == 0.0f)
         return 0u;
     // >1 rasterises the glyphs at that multiple of size_px without changing
@@ -1481,12 +1407,19 @@ uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float siz
         density = 1.0f;
     if (density > 4.0f)
         density = 4.0f;
+
+    std::filesystem::path asset_root_copy;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        asset_root_copy = asset_root_;
+    }
     std::filesystem::path target;
-    if (!resolve_font_file(asset_root_, relative_path, target))
+    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target) ||
+        !has_allowed_extension(target, {".ttf", ".otf"}))
         return 0u;
     std::error_code ec;
     const auto file_size = std::filesystem::file_size(target, ec);
-    if (ec || file_size == 0u || file_size > kMaxFontFileBytes)
+    if (ec || !validate_font_file_size(static_cast<uint64_t>(file_size)))
         return 0u;
 
     const std::u8string key_u8 = target.u8string();
@@ -1540,6 +1473,7 @@ int Dx12ImGuiOverlay::push_font(uint32_t font_id)
     if (font == nullptr)
         return 0;
     ImGui::PushFont(font);
+    ++font_push_depth_;
     return 1;
 #endif
 }
@@ -1547,9 +1481,10 @@ int Dx12ImGuiOverlay::push_font(uint32_t font_id)
 void Dx12ImGuiOverlay::pop_font()
 {
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
-    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr)
+    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr || font_push_depth_ <= 0)
         return;
     ImGui::PopFont();
+    --font_push_depth_;
 #endif
 }
 
@@ -1588,7 +1523,8 @@ void Dx12ImGuiOverlay::draw_text_ex(float x, float y, const char* text,
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     (void)x; (void)y; (void)text; (void)r; (void)g; (void)b; (void)a; (void)font_id;
 #else
-    if (!imgui_in_frame_ || text == nullptr || ImGui::GetCurrentContext() == nullptr)
+    if (!imgui_in_frame_ || text == nullptr || ImGui::GetCurrentContext() == nullptr ||
+        !are_finite_floats({x, y, r, g, b, a}))
         return;
     ImDrawList* draw_list = ImGui::GetForegroundDrawList();
     if (draw_list == nullptr)
@@ -1650,7 +1586,9 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
                 continue;
             }
             file.read(static_cast<char*>(owned), length);
-            if (!file) {
+            if (!file ||
+                !inspect_sfnt_font_header(std::span<const uint8_t>(
+                    static_cast<const uint8_t*>(owned), static_cast<std::size_t>(font_bytes)))) {
                 IM_FREE(owned);
                 entry.failed = true;
                 continue;
@@ -2142,6 +2080,10 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
             hud_render_fn();
         } catch (...) {
         }
+        while (font_push_depth_ > 0) {
+            ImGui::PopFont();
+            --font_push_depth_;
+        }
         if (g_bridge_style_color_depth > 0) {
             ImGui::PopStyleColor(g_bridge_style_color_depth);
             g_bridge_style_color_depth = 0;
@@ -2163,6 +2105,10 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
                 cpp_render_fn();
             } catch (...) {
             }
+        }
+        while (font_push_depth_ > 0) {
+            ImGui::PopFont();
+            --font_push_depth_;
         }
         if (g_bridge_style_color_depth > 0) {
             ImGui::PopStyleColor(g_bridge_style_color_depth);
@@ -2255,6 +2201,10 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
             cpp_render_fn();
         } catch (...) {
         }
+    }
+    while (font_push_depth_ > 0) {
+        ImGui::PopFont();
+        --font_push_depth_;
     }
     if (g_bridge_style_color_depth > 0) {
         ImGui::PopStyleColor(g_bridge_style_color_depth);
@@ -2361,7 +2311,12 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
 
         ImGui::NewFrame();
         imgui_in_frame_ = true;
+        font_push_depth_ = 0;
         draw_overlay_ui();
+        while (font_push_depth_ > 0) {
+            ImGui::PopFont();
+            --font_push_depth_;
+        }
         ImGui::Render();
         imgui_in_frame_ = false;
 
@@ -2433,6 +2388,7 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
         if (imgui_ctx_ != nullptr) {
             ImGui::SetCurrentContext(imgui_ctx_);
             imgui_in_frame_ = false;
+            font_push_depth_ = 0;
             {
                 std::lock_guard<std::mutex> lock(font_mutex_);
                 for (FontEntry& entry : fonts_) {

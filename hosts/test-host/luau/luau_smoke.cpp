@@ -1428,6 +1428,7 @@ bool ui()
             int push_depth = 0;
             int push_calls = 0;
             int pop_calls = 0;
+            int depth_at_end_window = -1;
             std::vector<uint32_t> drawn_fonts;
             std::vector<std::string> plain_draws;
 
@@ -1436,6 +1437,8 @@ bool ui()
                 vise_luau_ui_bridge_v1 b{};
                 b.size = sizeof(b);
                 b.ctx = this;
+                b.begin_window = &FontMock::begin_window;
+                b.end_window = &FontMock::end_window;
                 b.load_font = &FontMock::load_font;
                 b.push_font = &FontMock::push_font;
                 b.pop_font = &FontMock::pop_font;
@@ -1443,6 +1446,17 @@ bool ui()
                 b.draw_text = &FontMock::draw_text;
                 b.draw_text_ex = &FontMock::draw_text_ex;
                 return b;
+            }
+
+            static int VISE_CALL begin_window(void*, const char*, float, float, float, float, uint32_t)
+            {
+                return 1;
+            }
+
+            static void VISE_CALL end_window(void* ctx)
+            {
+                auto& self = *static_cast<FontMock*>(ctx);
+                self.depth_at_end_window = self.push_depth;
             }
 
             static uint32_t VISE_CALL load_font(void* ctx, const char* path, float size_px)
@@ -1512,9 +1526,10 @@ bool ui()
         {
             std::ofstream ttf(root / "assets" / "Demo.ttf", std::ios::binary);
             ttf << "otf-bytes";
+            std::ofstream empty_ttf(root / "assets" / "Empty.ttf", std::ios::binary);
             std::ofstream png(root / "assets" / "Demo.png", std::ios::binary);
             png << "png";
-            CHECK(ttf && png);
+            CHECK(ttf && empty_ttf && png);
         }
 
         const char* source = R"(
@@ -1524,11 +1539,16 @@ bool ui()
             local bad_abs = vise.ui.load_font("/tmp/nope.ttf", 22)
             local bad_png = vise.ui.load_font("assets/Demo.png", 22)
             local bad_miss = vise.ui.load_font("assets/missing.ttf", 22)
+            local bad_empty = vise.ui.load_font("assets/Empty.ttf", 22)
             vise.log("top=" .. tostring(top))
             vise.ui.on_hud(function()
                 local id = vise.ui.load_font("assets/Demo.ttf", 22)
                 local again = vise.ui.load_font("assets/Demo.ttf", 22.2)
                 local pushed = vise.ui.push_font(id)
+                vise.ui.window("FontScope", function()
+                    vise.ui.pop_font()
+                    vise.ui.push_font(id)
+                end)
                 vise.ui.push_font(id)
                 vise.ui.pop_font()
                 local w, h = vise.ui.measure_text("Hi", id)
@@ -1540,7 +1560,8 @@ bool ui()
                     " w=" .. tostring(w) .. " h=" .. tostring(h) ..
                     " w0=" .. tostring(w0) ..
                     " bad=" .. tostring(bad_size) .. "," .. tostring(bad_dot) .. "," ..
-                    tostring(bad_abs) .. "," .. tostring(bad_png) .. "," .. tostring(bad_miss))
+                    tostring(bad_abs) .. "," .. tostring(bad_png) .. "," .. tostring(bad_miss) ..
+                    "," .. tostring(bad_empty))
             end)
             vise.ui.on_hud(function()
                 local id = vise.ui.load_font("assets/Demo.ttf", 22)
@@ -1592,7 +1613,8 @@ bool ui()
         CHECK(late.logs.ui_failures == prior_ui + 1u);
         CHECK(late.logs.last().find("id=1 again=1 push=true") != std::string_view::npos);
         CHECK(late.logs.last().find("w=40 h=22 w0=10") != std::string_view::npos);
-        CHECK(late.logs.last().find("bad=nil,nil,nil,nil,nil") != std::string_view::npos);
+        CHECK(late.logs.last().find("bad=nil,nil,nil,nil,nil,nil") != std::string_view::npos);
+        CHECK(fonts.depth_at_end_window == 1);
         CHECK(fonts.push_depth == 0);
         CHECK(fonts.push_calls == fonts.pop_calls);
         CHECK(fonts.drawn_fonts.size() == 1u && fonts.drawn_fonts[0] == 1u);
