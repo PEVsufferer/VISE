@@ -1008,8 +1008,13 @@ int test_shutdown_with_game_thread_in_hook(const ScopedVirtualImage& image)
     if (bootstrap == nullptr || shutdown == nullptr || bootstrap(temp_dir.path().c_str()) != 1)
         return fail("could not bootstrap the staged core");
 
-    const volatile uint8_t* live = interp;
-    if (!wait_until([&] { return live[0] == 0xFFu; }))
+    // The core logs this once install() has returned. The patched bytes show up
+    // earlier, while the rest of the jump may still be unwritten.
+    std::string log_contents;
+    if (!wait_until([&] {
+            return read_text_file(temp_dir.path() / "vise.log", log_contents) &&
+                   contains(log_contents, "script-thread inline hook installed");
+        }))
         return fail("the core never hooked the stand-in interpreter");
 
     g_game_thread_inside = CreateEventW(nullptr, TRUE, FALSE, nullptr);
