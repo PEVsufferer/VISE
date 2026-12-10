@@ -1611,15 +1611,27 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
     return False
 
 
-def _next_vise_ini_backup_path(target_dir: Path) -> Path:
-    """vise.ini.bak-<YYYYmmdd-HHMMSS>, with a counter so an earlier backup is never overwritten."""
+def _vise_ini_backup(target_dir: Path, data: Optional[bytes] = None) -> Path:
+    """First free vise.ini.bak-<YYYYmmdd-HHMMSS>[-N]; with data, also creates it holding data.
+
+    Creation is exclusive ("xb"), so a backup another install made first is never replaced:
+    a name that turns out to be taken moves on to the next -N.
+    """
     base = target_dir / f"vise.ini.bak-{time.strftime('%Y%m%d-%H%M%S')}"
     candidate = base
     counter = 2
-    while candidate.exists() or candidate.is_symlink():
+    while True:
+        if not (candidate.exists() or candidate.is_symlink()):
+            if data is None:
+                return candidate
+            try:
+                with open(candidate, "xb") as fh:
+                    fh.write(data)
+                return candidate
+            except FileExistsError:
+                pass
         candidate = base.with_name(f"{base.name}-{counter}")
         counter += 1
-    return candidate
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -1675,6 +1687,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     actions: List[Dict[str, str]] = []
     ini_backup: Optional[Path] = None
+    ini_backup_bytes: Optional[bytes] = None
+    ini_backup_action: Dict[str, str] = {}
     if not target_dir.exists():
         actions.append({"action": "mkdir", "path": "."})
 
@@ -1689,15 +1703,17 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
     else:
         act = "update" if ini_dest.is_file() else "create"
-        if ini_dest.is_file() and ini_dest.read_bytes() != safe_ini_bytes:
-            ini_backup = _next_vise_ini_backup_path(target_dir)
-            actions.append(
-                {
-                    "action": "backup",
-                    "path": "vise.ini",
-                    "detail": f"existing vise.ini -> {ini_backup.name}",
-                }
-            )
+        # ini_dest already passed ensure_safe_write_target: it is inside target_dir and not a symlink.
+        current_ini = ini_dest.read_bytes() if ini_dest.is_file() else None
+        if current_ini is not None and current_ini != safe_ini_bytes:
+            ini_backup_bytes = current_ini
+            ini_backup = _vise_ini_backup(target_dir)  # planned name; the real one is set on write
+            ini_backup_action = {
+                "action": "backup",
+                "path": "vise.ini",
+                "detail": f"existing vise.ini -> {ini_backup.name}",
+            }
+            actions.append(ini_backup_action)
         actions.append(
             {
                 "action": act,
@@ -1755,8 +1771,9 @@ def cmd_install(args: argparse.Namespace) -> int:
         if backup_xinput:
             if not bak_path.exists():
                 shutil.copy2(target_dir / "xinput1_4.dll", bak_path)
-        if ini_backup is not None:
-            shutil.copy2(ini_dest, ini_backup)
+        if ini_backup_bytes is not None:
+            ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
+            ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
 
         manifest_files: List[Dict[str, str]] = []
         for rel, payload in sorted(selected.items()):

@@ -2685,6 +2685,75 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(run_cli(*install, "--force-config").returncode, 0)
             self.assertEqual(len(list(target.glob("vise.ini.bak-*"))), 3)
 
+    def test_install_force_config_refuses_symlinked_vise_ini_before_any_backup(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("os.symlink not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            target.mkdir()
+            outside_ini = root / "outside_ini.txt"
+            outside_ini.write_text("[vise]\ntick_hz = 120\n", encoding="utf-8")
+            try:
+                os.symlink(str(outside_ini), target / "vise.ini")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable without elevated privileges on this platform")
+
+            before = sorted(p.name for p in root.iterdir())
+            install = ("install", "--target", str(target), "--bundle", str(win_zip), "--force-config")
+            for extra in (("--dry-run", "--json"), ("--json",)):
+                res = run_cli(*install, *extra)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("symlink", json.loads(res.stdout)["error"].lower())
+                self.assertEqual(list(target.glob("vise.ini.bak-*")), [])
+                self.assertEqual(sorted(p.name for p in root.iterdir()), before)
+                self.assertEqual(outside_ini.read_text(encoding="utf-8"), "[vise]\ntick_hz = 120\n")
+
+    def test_vise_ini_backup_never_replaces_a_backup_made_first(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            stamp = mod.time.strftime("%Y%m%d-%H%M%S")
+            orig_strftime = mod.time.strftime
+            mod.time.strftime = lambda _fmt: stamp
+            try:
+                base = target / f"vise.ini.bak-{stamp}"
+                base.write_bytes(b"FIRST")
+
+                # Without data: only the next free name, nothing written.
+                self.assertEqual(mod._vise_ini_backup(target), target / f"{base.name}-2")
+                self.assertFalse((target / f"{base.name}-2").exists())
+
+                # Another install creates -2 between the free-name check and the write: the
+                # exclusive create fails and the backup moves on to -3.
+                real_open = open
+
+                def racing_open(path, mode="r", *args, **kwargs):
+                    if mode == "xb" and Path(path).name == f"{base.name}-2":
+                        Path(path).write_bytes(b"RACED")
+                    return real_open(path, mode, *args, **kwargs)
+
+                mod.open = racing_open
+                try:
+                    made = mod._vise_ini_backup(target, b"MINE")
+                finally:
+                    del mod.open
+                self.assertEqual(made, target / f"{base.name}-3")
+                self.assertEqual(made.read_bytes(), b"MINE")
+                self.assertEqual(base.read_bytes(), b"FIRST")
+                self.assertEqual((target / f"{base.name}-2").read_bytes(), b"RACED")
+            finally:
+                mod.time.strftime = orig_strftime
+
     def test_lookup_suggests_close_native_names_when_nothing_matches(self) -> None:
         res = run_cli("lookup", "PLAYER_PED_IDD", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
