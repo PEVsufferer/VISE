@@ -12,6 +12,9 @@ namespace vise::core {
 namespace {
 
 constexpr uint32_t no_index = 0xFFFFFFFFu;
+// Set in a slot whose override was cleared: the slot stays until the frame
+// hook has saved the game's own value of the next frame (see slots).
+constexpr uint64_t releasing_bit = 1ull << 31u;
 
 uint64_t pack_slot(uint32_t index, float value) noexcept
 {
@@ -21,7 +24,12 @@ uint64_t pack_slot(uint32_t index, float value) noexcept
 
 uint32_t slot_index(uint64_t packed) noexcept
 {
-    return static_cast<uint32_t>(packed) - 1u;
+    return (static_cast<uint32_t>(packed) & 0x7FFFFFFFu) - 1u;
+}
+
+bool is_releasing(uint64_t packed) noexcept
+{
+    return (packed & releasing_bit) != 0u;
 }
 
 uint32_t read_cell(const TimecycleVarsGame& game, uint32_t index) noexcept
@@ -172,10 +180,13 @@ vise_status_t timecycle_var_set_native(void* user, NativeCallContext& ctx) noexc
 
     const uint64_t packed = pack_slot(index, value);
     std::lock_guard<std::mutex> lock(native->mutex);
+    // The variable's own slot, a cleared one too until the frame hook frees it
+    // (it may do so at any moment, hence the compare-exchange; when it has,
+    // the variable takes a free slot below).
     for (auto& slot : native->slots) {
-        const uint64_t held = slot.load(std::memory_order_relaxed);
-        if (held != 0u && slot_index(held) == index) {
-            slot.store(packed, std::memory_order_release);
+        uint64_t held = slot.load(std::memory_order_acquire);
+        if (held != 0u && slot_index(held) == index &&
+            slot.compare_exchange_strong(held, packed, std::memory_order_acq_rel)) {
             ctx.set_return_u64(1u);
             return VISE_OK;
         }
@@ -190,7 +201,7 @@ vise_status_t timecycle_var_set_native(void* user, NativeCallContext& ctx) noexc
         ctx.set_return_u64(1u);
         return VISE_OK;
     }
-    ctx.set_return_u64(0u); // every slot is taken
+    ctx.set_return_u64(0u); // every slot is taken (a cleared one is free from the next frame)
     return VISE_OK;
 }
 
@@ -210,10 +221,11 @@ vise_status_t timecycle_var_clear_native(void* user, NativeCallContext& ctx) noe
     if (index != no_index) {
         std::lock_guard<std::mutex> lock(native->mutex);
         for (auto& slot : native->slots) {
-            const uint64_t held = slot.load(std::memory_order_relaxed);
-            if (held != 0u && slot_index(held) == index) {
-                slot.store(0u, std::memory_order_release);
-                native->used.fetch_sub(1u, std::memory_order_acq_rel);
+            const uint64_t held = slot.load(std::memory_order_acquire);
+            if (held != 0u && !is_releasing(held) && slot_index(held) == index) {
+                // The frame still has the override; the frame hook frees the
+                // slot once the game has given the variable its own value.
+                slot.store(held | releasing_bit, std::memory_order_release);
                 ctx.set_return_u64(1u);
                 return VISE_OK;
             }
@@ -242,8 +254,10 @@ vise_status_t timecycle_var_get_native(void* user, NativeCallContext& ctx) noexc
     }
     std::lock_guard<std::mutex> lock(native->mutex);
     for (std::size_t i = 0u; i < native->slots.size(); ++i) {
-        const uint64_t held = native->slots[i].load(std::memory_order_relaxed);
+        const uint64_t held = native->slots[i].load(std::memory_order_acquire);
         if (held != 0u && slot_index(held) == index) {
+            // Held, or cleared with the override still in the frame: the
+            // game's own value is the one the frame hook saved.
             ctx.set_return_f32(
                 std::bit_cast<float>(native->game_bits[i].load(std::memory_order_relaxed)));
             return VISE_OK;
@@ -260,13 +274,23 @@ void apply_timecycle_overrides(TimecycleVarsNative& native) noexcept
     auto* const cells = reinterpret_cast<volatile uint32_t*>(native.game.frame);
     bool wrote = false;
     for (std::size_t i = 0u; i < native.slots.size(); ++i) {
-        const uint64_t held = native.slots[i].load(std::memory_order_acquire);
+        uint64_t held = native.slots[i].load(std::memory_order_acquire);
         if (held == 0u)
             continue;
         const uint32_t index = slot_index(held);
         if (index >= native.game.frame_capacity)
             continue;
         native.game_bits[i].store(cells[index], std::memory_order_relaxed);
+        if (is_releasing(held)) {
+            // Cleared: the game's own value stays in the array, and the slot
+            // is free. If the variable was set again meanwhile, it is written.
+            if (native.slots[i].compare_exchange_strong(held, 0u, std::memory_order_acq_rel)) {
+                native.used.fetch_sub(1u, std::memory_order_acq_rel);
+                continue;
+            }
+            if (held == 0u || is_releasing(held) || slot_index(held) != index)
+                continue;
+        }
         cells[index] = static_cast<uint32_t>(held >> 32u);
         wrote = true;
     }

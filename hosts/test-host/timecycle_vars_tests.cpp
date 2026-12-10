@@ -190,29 +190,77 @@ bool test_clear_gives_it_back()
     CHECK(set(native, kGrade, 0.0f, ok) == VISE_OK && ok == 1u);
     CHECK(clear(native, kVignette, ok) == VISE_OK);
     CHECK(ok == 1u);
-    CHECK(native.used.load() == 1u);
+    CHECK(native.used.load() == 2u); // freed by the next frame
+    CHECK(clear(native, kVignette, ok) == VISE_OK);
+    CHECK(ok == 0u); // already cleared
 
     game_frame(0.3f, 1.0f);
     apply_timecycle_overrides(native);
     CHECK(g_fake.frame[3] == 0.3f);
     CHECK(g_fake.frame[7] == 0.0f);
+    CHECK(native.used.load() == 1u);
 
     CHECK(clear(native, kVignette, ok) == VISE_OK);
     CHECK(ok == 0u);
     CHECK(clear(native, kGrade, ok) == VISE_OK && ok == 1u);
-    CHECK(native.used.load() == 0u);
 
-    // With no override the hook writes nothing.
+    // A cleared override is not written; with none left the hook writes nothing.
     game_frame(0.3f, 1.0f);
     apply_timecycle_overrides(native);
     CHECK(g_fake.frame[3] == 0.3f);
     CHECK(g_fake.frame[7] == 1.0f);
+    CHECK(native.used.load() == 0u);
+    game_frame(0.3f, 1.0f);
+    apply_timecycle_overrides(native);
     CHECK(native.frames.load() == 1u);
 
     // A freed slot is used again.
     CHECK(set(native, kGrade, 0.5f, ok) == VISE_OK && ok == 1u);
     apply_timecycle_overrides(native);
     CHECK(g_fake.frame[7] == 0.5f);
+    return true;
+}
+
+bool test_get_after_clear_gives_the_games_value()
+{
+    reset_fake();
+    TimecycleVarsNative native;
+    make_native(native);
+    uint64_t ok = 0u;
+    float seen = 0.0f;
+    CHECK(set(native, kVignette, 0.0f, ok) == VISE_OK && ok == 1u);
+    game_frame(0.3f, 1.0f);
+    apply_timecycle_overrides(native);
+    CHECK(g_fake.frame[3] == 0.0f);
+
+    // Cleared before the game's next update: the frame still has the
+    // override, but GET gives the game's own value.
+    CHECK(clear(native, kVignette, ok) == VISE_OK && ok == 1u);
+    CHECK(g_fake.frame[3] == 0.0f);
+    CHECK(get(native, kVignette, seen) == VISE_OK);
+    CHECK(seen == 0.3f);
+
+    // The next frame keeps the game's value, and GET reads it from the frame.
+    game_frame(0.4f, 1.0f);
+    apply_timecycle_overrides(native);
+    CHECK(g_fake.frame[3] == 0.4f);
+    CHECK(native.used.load() == 0u);
+    CHECK(get(native, kVignette, seen) == VISE_OK);
+    CHECK(seen == 0.4f);
+
+    // Cleared and set again before the next frame (a script reloading): the
+    // override goes on being written, in the same slot.
+    CHECK(set(native, kVignette, 0.1f, ok) == VISE_OK && ok == 1u);
+    game_frame(0.3f, 1.0f);
+    apply_timecycle_overrides(native);
+    CHECK(clear(native, kVignette, ok) == VISE_OK && ok == 1u);
+    CHECK(set(native, kVignette, 0.2f, ok) == VISE_OK && ok == 1u);
+    CHECK(native.used.load() == 1u);
+    game_frame(0.3f, 1.0f);
+    apply_timecycle_overrides(native);
+    CHECK(g_fake.frame[3] == 0.2f);
+    CHECK(get(native, kVignette, seen) == VISE_OK);
+    CHECK(seen == 0.3f);
     return true;
 }
 
@@ -265,6 +313,13 @@ bool test_slot_limit()
     CHECK(g_fake.frame[20] == 2.5f);
     CHECK(g_fake.frame[21] == 1.5f);
     CHECK(g_fake.frame[3] == 3.0f);
+    // A cleared variable's slot is free from the next frame on.
+    CHECK(clear(native, 0x50000004u, ok) == VISE_OK && ok == 1u);
+    CHECK(set(native, kVignette, 0.0f, ok) == VISE_OK);
+    CHECK(ok == 0u);
+    apply_timecycle_overrides(native);
+    CHECK(set(native, kVignette, 0.0f, ok) == VISE_OK);
+    CHECK(ok == 1u);
     return true;
 }
 
@@ -435,6 +490,7 @@ int main()
          test_get_before_the_first_frame_and_without_override},
         {"set_again_replaces", test_set_again_replaces},
         {"clear_gives_it_back", test_clear_gives_it_back},
+        {"get_after_clear_gives_the_games_value", test_get_after_clear_gives_the_games_value},
         {"unknown_variables", test_unknown_variables},
         {"slot_limit", test_slot_limit},
         {"bad_arguments_touch_nothing", test_bad_arguments_touch_nothing},

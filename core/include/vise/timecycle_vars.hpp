@@ -26,7 +26,8 @@
 //     value  a finite float.
 //     true when the variable exists and holds `value` from the next frame on.
 //     Setting it again replaces the value. false when the variable does not
-//     exist or timecycle_max_overrides variables already have one.
+//     exist or timecycle_max_overrides variables already have one (a cleared
+//     variable keeps its place until the next frame).
 //   vise.native.call("VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE", "u32->b", var)
 //     gives the variable back to the game; true when it had an override.
 //   vise.native.call("VISE::_GET_TIMECYCLE_VAR", "u32->f32", var)
@@ -109,11 +110,15 @@ struct TimecycleVarsNative {
     std::atomic<bool> disabled{false};
 
     // Each slot holds 0 (free) or (value bits << 32) | (index + 1), stored in
-    // one atomic write so the frame hook never sees half of a change.
+    // one atomic write so the frame hook never sees half of a change. A
+    // cleared override also has bit 31 set (releasing): the frame still has
+    // its value until the game's next update, so the slot stays, and GET
+    // answers with game_bits, until the frame hook has saved the game's own
+    // value of the next frame and frees it.
     std::array<std::atomic<uint64_t>, timecycle_max_overrides> slots{};
     // The value the game gave each slot's variable in the last frame.
     std::array<std::atomic<uint32_t>, timecycle_max_overrides> game_bits{};
-    std::atomic<uint32_t> used{0u}; // slots that are not free
+    std::atomic<uint32_t> used{0u}; // slots that are not free (releasing ones too)
     std::atomic<uint64_t> frames{0u}; // frames an override was written in
     std::mutex mutex; // serializes the natives' changes to the slots
 };
