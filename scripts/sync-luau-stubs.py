@@ -54,6 +54,9 @@ DEFAULT_LUAU_CONFIG_HPP = REPO_ROOT / "plugins" / "luau" / "src" / "luau_config.
 
 NATIVE_NAME_RE = re.compile(r'"([A-Z][A-Z0-9_]*::[A-Z0-9_]+)"')
 CPP_NATIVE_REF_RE = re.compile(r"\bvise::natives::([A-Z][A-Z0-9_]*::[A-Z0-9_]+)\b")
+# Globals plugin.cpp replaces with a stub that only raises an error naming the replacement;
+# vise.d.luau leaves them out so luau-lsp flags any use.
+REMOVED_GLOBALS = frozenset({"print"})
 VISE_CALL_RE = re.compile(
     r"\bvise\.([a-z_][a-z0-9_]*)(?:\.([a-z_][a-z0-9_]*))?(?:\.([a-z_][a-z0-9_]*))?"
 )
@@ -251,7 +254,7 @@ def extract_plugin_exports(cpp_text: str) -> PluginExports:
         m_global = re.search(r'\blua_setglobal\s*\([^,]+,\s*"([^"]+)"\s*\)', line)
         if m_global:
             gname = m_global.group(1)
-            if not last_pushed_nil and gname != "vise":
+            if not last_pushed_nil and gname != "vise" and gname not in REMOVED_GLOBALS:
                 exports.globals_funcs.add(gname)
             elif gname == "vise" and table_stack:
                 root_funcs, root_children = table_stack.pop()

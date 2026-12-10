@@ -49,8 +49,14 @@ const DirectoryWatch::Names& DirectoryWatch::oversized() const noexcept
     return observed_ ? observed_->oversized : none;
 }
 
-std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot() const
+std::size_t DirectoryWatch::entry_limit() const noexcept
 {
+    return std::max(min_directory_limit, max_scripts_ * 4u);
+}
+
+std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
+{
+    unavailable_ = Unavailable::unreadable;
     std::error_code error;
     if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory_, error)) || error)
         return std::nullopt;
@@ -61,11 +67,14 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot() const
     Snapshot snapshot;
     Sources& sources = snapshot.sources;
     std::size_t scanned = 0;
-    const std::size_t directory_limit = std::max(min_directory_limit, max_scripts_ * 4u);
+    std::size_t loadable = 0;
+    const std::size_t directory_limit = entry_limit();
     std::vector<char> contents(max_source_bytes_ + 1u);
     for (; !error && it != end; it.increment(error)) {
-        if (++scanned > directory_limit)
+        if (++scanned > directory_limit) {
+            unavailable_ = Unavailable::too_many_entries;
             return std::nullopt;
+        }
         const auto& path = it->path();
         if (path.extension() != ".luau")
             continue;
@@ -114,8 +123,9 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot() const
             snapshot.oversized.insert(path.filename().u8string());
             continue;
         }
-        if (sources.size() == max_scripts_)
-            return std::nullopt;
+        // Keep counting past the limit so the log can say how many scripts the folder has.
+        if (++loadable > max_scripts_)
+            continue;
 
         sources.emplace(path.filename().u8string(), std::string(contents.data(), total_read));
 #else
@@ -129,8 +139,9 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot() const
             snapshot.oversized.insert(path.filename().u8string());
             continue;
         }
-        if (sources.size() == max_scripts_)
-            return std::nullopt;
+        // Keep counting past the limit so the log can say how many scripts the folder has.
+        if (++loadable > max_scripts_)
+            continue;
 
         sources.emplace(path.filename().u8string(),
                         std::string(contents.data(), static_cast<std::size_t>(file.gcount())));
@@ -138,6 +149,12 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot() const
     }
     if (error)
         return std::nullopt;
+    if (loadable > max_scripts_) {
+        unavailable_ = Unavailable::too_many_scripts;
+        scripts_found_ = loadable;
+        return std::nullopt;
+    }
+    unavailable_ = Unavailable::no;
     return snapshot;
 }
 
@@ -150,7 +167,6 @@ const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds)
     until_poll_ = poll_seconds;
 
     auto next = read_snapshot();
-    unavailable_ = !next;
     if (!next) {
         observed_.reset();
         pending_ = false;

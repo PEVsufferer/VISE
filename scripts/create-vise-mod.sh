@@ -1035,6 +1035,13 @@ EOF
   "luau-lsp.types.definitionFiles": [
     "${DEFS_PATH}"
   ],
+  "luau-lsp.types.disabledGlobals": [
+    "os",
+    "coroutine",
+    "utf8",
+    "debug",
+    "print"
+  ],
   "luau-lsp.diagnostics.workspace": true,
   "luau-lsp.diagnostics.strictDatamodelTypes": true,
   "luau-lsp.diagnostics.includeDependents": true,

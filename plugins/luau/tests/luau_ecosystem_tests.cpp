@@ -5682,6 +5682,168 @@ bool game_ui_map_points_tests()
 
 } // namespace
 
+bool contains_line(const std::vector<std::string>& lines, std::string_view text)
+{
+    return std::any_of(lines.begin(), lines.end(), [text](const std::string& line) {
+        return line.find(text) != std::string::npos;
+    });
+}
+
+// Runtime errors say what failed, where, and how to recover.
+bool error_messages_tests()
+{
+    // Part 1: DirectoryWatch counts every loadable script past max_scripts, and stops at the
+    // entry limit, so the plugin can say which limit was hit.
+    {
+        TempDir dir("unit-dw-limits");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("a.luau", "return 1\n"));
+        CHECK(dir.write("b.luau", "return 2\n"));
+        CHECK(dir.write("c.luau", "return 3\n"));
+
+        vise::luau::DirectoryWatch watch(dir.path, 2u);
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(watch.unavailable_reason() == vise::luau::DirectoryWatch::Unavailable::too_many_scripts);
+        CHECK(watch.scripts_found() == 3u);
+
+        std::filesystem::remove(dir.path / "c.luau");
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(!watch.unavailable());
+        CHECK(watch.poll(0.25) != nullptr);
+
+        vise::luau::DirectoryWatch one(dir.path, 1u);
+        CHECK(one.entry_limit() == 64u);
+        for (int i = 0; i < 64; ++i)
+            CHECK(dir.write(("note" + std::to_string(i) + ".txt").c_str(), "x"));
+        CHECK(one.poll(0.25) == nullptr);
+        CHECK(one.unavailable_reason() == vise::luau::DirectoryWatch::Unavailable::too_many_entries);
+
+        vise::luau::DirectoryWatch missing(dir.path / "missing");
+        CHECK(missing.poll(0.25) == nullptr);
+        CHECK(missing.unavailable_reason() == vise::luau::DirectoryWatch::Unavailable::unreadable);
+    }
+
+    // Part 2: a folder over max_scripts names the count, the limit and both ways out.
+    {
+        TempDir dir("watch-over-max-scripts");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("vise.ini", "[luau]\nmax_scripts = 2\n"));
+        CHECK(dir.write("a.luau", "vise.log(\"a\")\n"));
+        CHECK(dir.write("b.luau", "vise.log(\"b\")\n"));
+        CHECK(dir.write("c.luau", "vise.log(\"c\")\n"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.infos.empty());
+        CHECK(host.logs.warns.size() == 1u);
+        CHECK(host.logs.warns[0] ==
+              "Luau scripts folder has 3 .luau scripts, over max_scripts = 2, so new scripts and "
+              "edits are not loaded; raise max_scripts under [luau] in vise.ini (up to 64) or run "
+              "'vise-manage scripts disable <name> --target <game folder>'");
+
+        // Logged once, not on every poll.
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.warns.size() == 1u);
+        host.plugin.stop();
+    }
+
+    // Part 3: a failing on_tick handler logs its stack trace and how to get it running again.
+    {
+        TempDir dir("watch-tick-trace");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("boom.luau",
+                        "local function explode()\n"
+                        "    error(\"kaboom\")\n"
+                        "end\n"
+                        "vise.on_tick(function()\n"
+                        "    explode()\n"
+                        "end)\n"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.tick_failures == 1u);
+        CHECK(contains_line(host.logs.errors, "boom.luau:2: kaboom"));
+        CHECK(contains_line(host.logs.errors, "  at boom.luau:2 function explode"));
+        CHECK(contains_line(host.logs.errors, "  at boom.luau:5"));
+        CHECK(host.logs.errors.back() == "on_tick handler stopped; edit and save boom.luau to reload it");
+
+        // The handler stays stopped: no second failure.
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.tick_failures == 1u);
+        host.plugin.stop();
+    }
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue("vise.on_tick(function() error(\"queued\") end)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.tick_failures == 1u);
+        CHECK(host.logs.errors.back() == "on_tick handler stopped until the script is reloaded");
+        host.plugin.stop();
+    }
+
+    // Part 4: print names its replacement, and the libraries the VS Code settings hide are absent.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"lua(
+            assert(os == nil and coroutine == nil and utf8 == nil and debug == nil)
+            local ok, err = pcall(function() print("hello") end)
+            assert(not ok)
+            assert(string.find(err, "print is not available in VISE Luau; use vise.log(message)", 1, true))
+            assert(string.find(err, "offline Luau:3:", 1, true))
+            vise.log("print_ok")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0);
+        CHECK(host.logs.last_info() == "print_ok");
+        host.plugin.stop();
+    }
+
+    // Part 5: a native name that does not resolve is named in the error, capped at 128 bytes.
+    {
+        vise::core::NativeRegistry reg;
+        unsigned calls = 0;
+        auto mock = [](void* u, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+            ++(*static_cast<unsigned*>(u));
+            return VISE_OK;
+        };
+        CHECK(reg.register_native(0x3333333333333333ULL, mock, &calls, "PLAYER::PLAYER_PED_ID") ==
+              VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.on_tick(function()
+                local ok, err = pcall(vise.native.call, "PLAYER::PLAYER_PED_IDD", "->")
+                assert(not ok)
+                assert(string.find(err, "vise.native.call resolve failed for 'PLAYER::PLAYER_PED_IDD': not_found", 1, true))
+
+                local long = string.rep("N", 300)
+                ok, err = pcall(vise.native.call, long, "->")
+                assert(not ok)
+                assert(string.find(err, "for '" .. string.rep("N", 128) .. "': not_found", 1, true))
+
+                vise.native.call("PLAYER::PLAYER_PED_ID", "->")
+                vise.log("native_name_ok")
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.last_info() == "native_name_ok");
+        CHECK(calls == 1u);
+        host.plugin.stop();
+    }
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -5715,8 +5877,10 @@ int main(int argc, char** argv)
         return audio_opus_tests() ? 0 : 1;
     if (scenario == "game_ui_map_points")
         return game_ui_map_points_tests() ? 0 : 1;
+    if (scenario == "error_messages")
+        return error_messages_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, or game_ui_map_points\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, or error_messages\n",
         stderr);
     return 2;
 }
