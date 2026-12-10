@@ -1202,7 +1202,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
             if (exe_len > 0u && exe_len < std::size(exe_buf)) {
                 const std::filesystem::path exe_path(exe_buf);
-                host_exe_name = exe_path.filename().string();
+                host_exe_name = vise_mnk::utf8_filename(exe_path);
                 const auto exe_dir = exe_path.parent_path();
                 auto has_controls_in = [](const std::filesystem::path& dir) {
                     if (dir.empty()) {
