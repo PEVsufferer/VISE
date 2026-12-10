@@ -604,6 +604,47 @@ bool storage_persistence_and_isolation()
         host.plugin.stop();
     }
 
+    // Session 3: a save file that fails to load (corrupt JSON, or over the default 64 KiB
+    // max_storage_bytes) must survive writes from the script and from its unload handler.
+    const std::string corrupt = R"({"keep": tru)";
+    const std::string oversized = "{\"big\":\"" + std::string(70000, 'z') + "\"}";
+    CHECK(dir.write(".data/alpha.json", corrupt));
+    CHECK(dir.write(".data/beta.json", oversized));
+    const char* frozen_script = R"(
+        assert(vise.storage.get("keep") == nil and vise.storage.get("big") == nil)
+        assert(vise.storage.set("new", 1) == false)
+        assert(vise.storage.remove("big") == false)
+        assert(vise.storage.clear() == false)
+        vise.on_unload(function(reason)
+            vise.log("frozen unload:" .. reason .. ":" .. tostring(vise.storage.set("late", 2)))
+        end)
+        vise.log("frozen_ok")
+    )";
+    CHECK(dir.write("alpha.luau", frozen_script));
+    CHECK(dir.write("beta.luau", frozen_script));
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.infos.size() == 2u);
+        CHECK(host.logs.infos[0] == "frozen_ok" && host.logs.infos[1] == "frozen_ok");
+        std::size_t frozen_warnings = 0;
+        for (const auto& warn : host.logs.warns)
+            frozen_warnings += warn.find("storage is read-only this session") != std::string::npos;
+        CHECK(frozen_warnings == 2u);
+        host.plugin.stop();
+        CHECK(host.logs.unload_failures == 0);
+        CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(),
+                         "frozen unload:shutdown:false") == 2);
+    }
+    std::string alpha_after;
+    std::string beta_after;
+    CHECK(read_file_text(data_dir / "alpha.json", alpha_after) && alpha_after == corrupt);
+    CHECK(read_file_text(data_dir / "beta.json", beta_after) && beta_after == oversized);
+
     return true;
 }
 
