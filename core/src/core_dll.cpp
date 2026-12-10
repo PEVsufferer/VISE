@@ -2303,9 +2303,9 @@ uint64_t native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
     return rax;
 }
 
-// Keeps vise_core loaded until the game exits. Taken before the first watch
-// goes live: a game thread can be inside a hook's stub or detour at any time,
-// even outside the in-flight count, so the module must never unload after.
+// Keeps vise_core loaded until the game exits. Taken before the worker installs
+// any hook: a game thread can be inside a hook's stub or detour at any time,
+// shutdown included, so the module must never unload after.
 bool pin_vise_core() noexcept
 {
     HMODULE self = nullptr;
@@ -2432,11 +2432,6 @@ std::string offer_timecycle_vars(const vise::core::TimecycleVarsHook& hook,
         registry.contains(vise::core::timecycle_var_get_native_hash)) {
         state.native.game = {};
         return "they are already registered";
-    }
-    if (!pin_vise_core()) {
-        state.native.game = {};
-        return "vise_core could not keep itself loaded until the game exits, which a live hook "
-               "needs";
     }
     state.native.thread_ready = &has_valid_title_thread_tls;
     state.native.on_fault = &log_timecycle_vars_fault;
@@ -2900,6 +2895,14 @@ private:
                     "' base=" + format_hex_u64(matched_base) +
                     " image_size=" + std::to_string(match->identity.image_size) +
                     " coff_timestamp=" + format_hex_u32(match->identity.coff_timestamp));
+
+            if (!pin_vise_core()) {
+                log(VISE_LOG_ERROR,
+                    "vise_core could not keep itself loaded until the game exits, which its game "
+                    "hooks need; stopping");
+                g_state.store(VISE_CORE_FAILED, std::memory_order_release);
+                return;
+            }
 
             // Declared before the registry so they outlive it: VISE::_SHOW_HINT's,
             // VISE::_SET_INTERACTION_PROMPT_TEXT's, VISE::_SET_TEXT_LABEL's and
@@ -4077,7 +4080,6 @@ private:
             // guard removes them if the worker leaves by an exception.
             native_watches.reserve(matched_profile->native_watch.size());
             NativeWatchRemoval native_watch_removal{native_watches};
-            bool vise_core_pinned = false;
             for (const auto& entry : matched_profile->native_watch) {
                 const std::string where = entry.name + " (rva=" + format_hex_u32(entry.rva) + ")";
                 if (entry.rva >= match->identity.image_size ||
@@ -4092,15 +4094,6 @@ private:
                     log(VISE_LOG_WARN, "native watch skipped: the code of " + where +
                                            " does not match the profile");
                     continue;
-                }
-                if (!vise_core_pinned) {
-                    vise_core_pinned = pin_vise_core();
-                    if (!vise_core_pinned) {
-                        log(VISE_LOG_WARN,
-                            "native watches skipped: vise_core could not keep itself loaded "
-                            "until the game exits, which a live hook needs");
-                        break;
-                    }
                 }
                 auto* state = new NativeWatchState();
                 state->name = entry.name;
@@ -4142,7 +4135,7 @@ private:
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
                 }
-                g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+                // original_interp stays: a thread already in the detour still calls it.
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
             } else {
@@ -4231,7 +4224,6 @@ private:
                 g_script_bridge.core = nullptr;
                 g_script_bridge.text_labels = nullptr;
             }
-            g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);

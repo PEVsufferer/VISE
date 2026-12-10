@@ -218,9 +218,9 @@ bool InlineHook::uninstall() noexcept
     (void)VirtualProtect(target_, patch_len_, old_prot, &restore_prot);
     (void)FlushInstructionCache(GetCurrentProcess(), target_, patch_len_);
 
-    if (trampoline_ != nullptr)
-        (void)VirtualFree(trampoline_, 0, MEM_RELEASE);
-
+    // The trampoline stays allocated: a thread may be running in it, or be about
+    // to. shortcut: one page per install is never reclaimed, fine while hooks are
+    // installed once per core start.
     target_ = nullptr;
     trampoline_ = nullptr;
     original_bytes_.fill(0);

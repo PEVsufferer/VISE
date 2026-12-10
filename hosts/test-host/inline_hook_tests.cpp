@@ -299,6 +299,7 @@ bool test_win64_inline_hook_lifecycle()
     {
         g_detour_calls = 0;
         g_trampoline = nullptr;
+        TargetFn stale_trampoline = nullptr;
 
         {
             InlineHook scoped_hook;
@@ -309,7 +310,14 @@ bool test_win64_inline_hook_lifecycle()
             g_trampoline = reinterpret_cast<TargetFn>(scoped_hook.trampoline());
             CHECK(target_fn(20) == 127);
             CHECK(g_detour_calls == 1);
+            stale_trampoline = g_trampoline;
         }
+
+        // A thread that read the trampoline before the uninstall may still run it.
+        MEMORY_BASIC_INFORMATION info{};
+        CHECK(VirtualQuery(reinterpret_cast<void*>(stale_trampoline), &info, sizeof(info)) != 0);
+        CHECK(info.State == MEM_COMMIT);
+        CHECK(stale_trampoline(20) == 27);
 
         g_trampoline = nullptr;
         CHECK(std::memcmp(code_page, synthetic_code, sizeof(synthetic_code)) == 0);
