@@ -68,6 +68,11 @@
 #include <unordered_map>
 #include <vector>
 
+// windows.h (via profile/PE headers) aliases exception_code to _exception_code.
+#ifdef exception_code
+#  undef exception_code
+#endif
+
 namespace {
 
 [[noreturn]] void fail_invariant(const char* target,
