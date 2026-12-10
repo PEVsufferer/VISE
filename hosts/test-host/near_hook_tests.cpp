@@ -583,6 +583,34 @@ bool test_win64_restore_and_flush_failures()
         CHECK(target_fn(10) == 17);
     }
 
+    // 5. Install: making the word writable fails. The refusal puts the
+    //    previous output back.
+    {
+        CodePage page;
+        CHECK(load_code(page, 0u));
+        auto* target = static_cast<uint8_t*>(page.ptr);
+        const auto target_fn = reinterpret_cast<TargetFn>(target);
+
+        std::atomic<void*> published{target};
+        g_fail_word_addr = target;
+        g_injected = false;
+        g_fail_prot = PAGE_EXECUTE_READWRITE;
+        NearHook hook;
+        std::string error;
+        {
+            hook_test::IatOverride vp;
+            CHECK(vp.install("VirtualProtect", &fake_near_virtual_protect, g_real_virtual_protect));
+            CHECK(!hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
+                                prologue, 5u, &error, &published));
+        }
+        CHECK(g_injected);
+        CHECK(error.find("writable") != std::string::npos);
+        CHECK(!hook.installed());
+        CHECK(published.load() == target);
+        CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+        CHECK(target_fn(10) == 17);
+    }
+
     return true;
 }
 
