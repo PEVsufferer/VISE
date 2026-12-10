@@ -5276,17 +5276,13 @@ void test_plugin_menu_registry_and_json_bridge() {
     global_plugin_menu_registry().set_menu_open(false);
     CHECK(ext->is_menu_open() == 0);
 
-    // 2. Register, duplicate rejection, invoke action/toggle, re-entrant callback, unregister.
+    // 2. Register, invoke action/toggle, re-entrant callback, unregister.
     PluginMenuRegistry reg{};
     vise_menu_ext_handle_t sub_h = 0u;
     CHECK(reg.register_submenu("", "Invalid", "desc", &sub_h) == VISE_ERR_INVALID_ARG);
     CHECK(reg.register_submenu("drift_mod", "", "desc", &sub_h) == VISE_ERR_INVALID_ARG);
     CHECK(reg.register_submenu("drift_mod", "Drift Physics", "Custom drift tuning", &sub_h) == VISE_OK);
     CHECK(sub_h != 0u);
-
-    vise_menu_ext_handle_t dup_h = 0u;
-    CHECK(reg.register_submenu("drift_mod", "Duplicate", "", &dup_h) == VISE_ERR_ALREADY_REGISTERED);
-    CHECK(dup_h == 0u);
 
     int action_count = 0;
     bool toggle_seen = false;
@@ -5421,10 +5417,30 @@ void test_plugin_menu_registry_and_json_bridge() {
     CHECK(luau_items_after.size() == 2u && luau_items_after[1].toggle_state == false);
     CHECK(reg.find_submenu("drift_mod").has_value());
 
-    // Unregistering submenu removes its items cleanly.
+    // A replacement invalidates cached handles and starts with an empty page.
+    vise_menu_ext_handle_t replacement = 0u;
+    CHECK(reg.register_submenu("drift_mod", "Drift Reloaded", "New description", &replacement) == VISE_OK);
+    CHECK(replacement != 0u && replacement != sub_h);
+    CHECK(reg.unregister_submenu(sub_h) == VISE_ERR_NOT_FOUND);
+    CHECK(reg.snapshot_items("drift_mod").empty());
+    CHECK(!reg.invoke_action(act_h));
+    CHECK(!reg.invoke_toggle(tog_h, true));
+    CHECK(reg.snapshot_items("").size() == 1u);
+    CHECK(reg.snapshot_items("luau_chaos").size() == 2u);
+    const auto reloaded = reg.find_submenu("drift_mod");
+    CHECK(reloaded.has_value() && reloaded->title == "Drift Reloaded" &&
+          reloaded->description == "New description");
+    vise_menu_ext_handle_t new_action = 0u;
+    CHECK(reg.register_action("drift_mod", "New Drift Action", "", [&]() { action_count += 100; },
+                              &new_action) == VISE_OK);
+    CHECK(reg.snapshot_items("drift_mod").size() == 1u);
+    const auto before_reload_action = action_count;
+    CHECK(reg.invoke_action(new_action));
+    CHECK(action_count == before_reload_action + 100);
+
     CHECK(reg.unregister_item(root_act_h) == VISE_OK);
     CHECK(reg.unregister_item(root_act_h) == VISE_ERR_NOT_FOUND);
-    CHECK(reg.unregister_submenu(sub_h) == VISE_OK);
+    CHECK(reg.unregister_submenu(replacement) == VISE_OK);
     CHECK(!reg.find_submenu("drift_mod").has_value());
     CHECK(reg.snapshot_items("drift_mod").empty());
 

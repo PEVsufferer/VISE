@@ -18,6 +18,8 @@ add_library(vise_offline_core STATIC
     src/objective_text.cpp
     src/native_registry.cpp
     src/offline_core.cpp
+    src/offline_plugin_manager.cpp
+    src/plugin_binary.cpp
     src/pattern_scanner.cpp
     src/ped_spawn.cpp
     src/process_scanner.cpp
@@ -114,7 +116,6 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         SUFFIX ".dll"
     )
     target_compile_definitions(vise_core_dll PRIVATE VISE_BUILDING_CORE_DLL)
-    target_include_directories(vise_core_dll PRIVATE "${PROJECT_SOURCE_DIR}/hosts")
     target_link_libraries(vise_core_dll PRIVATE vise::offline_core vise::luau_host_api)
     if(VISE_ENABLE_IMGUI_OVERLAY)
         target_link_libraries(vise_core_dll PRIVATE vise::dx12_overlay)

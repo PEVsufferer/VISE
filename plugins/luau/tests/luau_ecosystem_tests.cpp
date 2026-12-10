@@ -10,7 +10,7 @@
 #include "../src/luau_config.hpp"
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
-#include "../../../hosts/offline_plugin.hpp"
+#include <vise/offline_plugin.hpp>
 #include "luau_ecosystem_config.hpp"
 
 #include <algorithm>

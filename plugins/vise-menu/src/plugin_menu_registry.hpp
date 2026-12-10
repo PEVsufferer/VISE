@@ -250,13 +250,10 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(mutex_);
-        if (submenus_.size() >= kMaxExtSubmenus) {
+        auto existing = std::find_if(submenus_.begin(), submenus_.end(),
+            [&](const SubmenuEntry& sub) { return sub.page_id == clean_id; });
+        if (existing == submenus_.end() && submenus_.size() >= kMaxExtSubmenus) {
             return VISE_ERR_OUT_OF_MEMORY;
-        }
-        for (const auto& sub : submenus_) {
-            if (sub.page_id == clean_id) {
-                return VISE_ERR_ALREADY_REGISTERED;
-            }
         }
 
         const vise_menu_ext_handle_t handle = next_handle_++;
@@ -268,7 +265,12 @@ public:
             ? ("Custom submenu registered by " + std::string(source == ExtSource::LuauJson ? ".luau script." : "C++ plugin."))
             : clean_desc;
         entry.source = source;
-        submenus_.push_back(std::move(entry));
+        if (existing == submenus_.end()) {
+            submenus_.push_back(std::move(entry));
+        } else {
+            erase_page_items(clean_id);
+            *existing = std::move(entry);
+        }
         *out_handle = handle;
         return VISE_OK;
     }
@@ -283,12 +285,8 @@ public:
         if (it == submenus_.end()) {
             return VISE_ERR_NOT_FOUND;
         }
-        const std::string removed_page_id = it->page_id;
+        erase_page_items(it->page_id);
         submenus_.erase(it);
-        items_.erase(
-            std::remove_if(items_.begin(), items_.end(),
-                           [&](const ItemEntry& item) { return item.page_id == removed_page_id; }),
-            items_.end());
         return VISE_OK;
     }
 
@@ -896,6 +894,10 @@ private:
            << "  \"value\": " << (value ? "true" : "false") << "\n"
            << "}\n";
         return menu_settings_detail::atomic_write_text_file(cmd_path, os.str());
+    }
+
+    void erase_page_items(std::string_view page_id) {
+        std::erase_if(items_, [&](const ItemEntry& item) { return item.page_id == page_id; });
     }
 
     mutable std::mutex mutex_;

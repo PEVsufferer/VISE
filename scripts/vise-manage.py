@@ -36,6 +36,7 @@ DEFAULT_VISE_INI = (
     "poll_interval_ms = 25\n"
     "log_level = info\n"
     "enable_luau_watch = true\n"
+    "enable_plugin_watch = false\n"
     "enable_overlay = false\n"
     "profiles_dir = profiles\n"
     "plugins_dir = plugins\n"
@@ -47,6 +48,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "poll_interval_ms": 25,
     "log_level": "info",
     "enable_luau_watch": True,
+    "enable_plugin_watch": False,
     "enable_overlay": False,
     "stop_game_watchdog": False,
     "profiles_dir": "profiles",
@@ -90,6 +92,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "poll_interval_ms",
     "log_level",
     "enable_luau_watch",
+    "enable_plugin_watch",
     "enable_overlay",
     "stop_game_watchdog",
     "profiles_dir",
@@ -131,15 +134,44 @@ MANIFEST_SCHEMA = "vise.manage-manifest.v1"
 
 PRIMARY_RUNNER_EXES: Tuple[str, ...] = (
     "larp.exe",
+    "larpcity.exe",
+    "larp-city.exe",
+    "larp-dilih.exe",
     "larpslop.exe",
+    "dilih.exe",
+    "vodka.exe",
+    "minixs.exe",
+    "jaxe.exe",
+    "jaxe-cli.exe",
     "vesper.exe",
     "victory.exe",
+    "revictory.exe",
     "foxhound.exe",
     "darner.exe",
     "oceandrive.exe",
+    "gimzzy.exe",
+    "ditto.exe",
+    "xmem.exe",
+    "xmem-win.exe",
+    "vice.exe",
+    "scarlett.exe",
 )
 RUNNER_EXES: Tuple[str, ...] = PRIMARY_RUNNER_EXES + ("game_scarlett_master.exe",)
-LINUX_RUNNER_BINS: Tuple[str, ...] = ("xmem", "vesper", "victory", "larp")
+LINUX_RUNNER_BINS: Tuple[str, ...] = (
+    "xmem",
+    "vesper",
+    "victory",
+    "revictory",
+    "larp",
+    "larpcity",
+    "vodka",
+    "minixs",
+    "jaxe",
+    "dilih",
+    "darner",
+    "foxhound",
+    "oceandrive",
+)
 
 # Layer 1 & Layer 2 VFS limits (mirrors plugins/vise-vfs/src/vfs_index.hpp & stream_index.hpp)
 VFS_MAX_LOCAL_PATH_BYTES = 250
@@ -483,7 +515,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["log_level"] = lower
-        elif key in ("enable_luau_watch", "enable_overlay", "stop_game_watchdog"):
+        elif key in ("enable_luau_watch", "enable_plugin_watch", "enable_overlay", "stop_game_watchdog"):
             lower = value.lower()
             if lower in ("true", "1"):
                 result.config[key] = True
@@ -1876,9 +1908,18 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     if direct_primary:
         return requested_dir, requested_dir, False, direct_primary
 
-    # Auto-redirect <root> -> <root>/bin, <root>/larp/bin, <root>/target/release, <root>/target/diag
-    # when a primary runner executable (e.g. larp.exe, vesper.exe, victory.exe) lives there.
-    for rel_sub in (("bin",), ("larp", "bin"), ("target", "release"), ("target", "diag")):
+    # Auto-redirect <root> -> <root>/bin, <root>/<fork>/bin, <root>/target/release, <root>/target/diag
+    # when a primary runner executable (e.g. larp.exe, vodka.exe, minixs.exe, jaxe.exe, vesper.exe, victory.exe) lives there.
+    for rel_sub in (
+        ("bin",),
+        ("larp", "bin"),
+        ("vodka", "bin"),
+        ("minixs", "bin"),
+        ("jaxe", "bin"),
+        ("dilih", "bin"),
+        ("target", "release"),
+        ("target", "diag"),
+    ):
         candidate = requested_dir.joinpath(*rel_sub)
         if candidate.is_dir():
             sub_exes = _find_runner_executables(candidate, primary_only=True)
@@ -3080,6 +3121,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"vise.ini valid (tick_hz={cfg_result.config['tick_hz']}, "
                 f"log_level={cfg_result.config['log_level']}, "
                 f"enable_luau_watch={str(cfg_result.config['enable_luau_watch']).lower()}, "
+                f"enable_plugin_watch={str(cfg_result.config['enable_plugin_watch']).lower()}, "
                 f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()})"
             ),
             path=str(ini_path),

@@ -1,7 +1,7 @@
 #include <vise.hpp>
 
 #include "fixtures.hpp"
-#include "../offline_plugin_manager.hpp"
+#include <vise/offline_plugin_manager.hpp>
 
 #include <chrono>
 #include <cstdio>
@@ -410,8 +410,12 @@ int test_symlink_and_duplicate_load_rejection()
 
 } // namespace
 
-int main()
+int run_plugin_reload_test(std::string_view scenario);
+
+int main(int argc, char** argv)
 {
+    if (argc == 2)
+        return run_plugin_reload_test(argv[1]);
     if (const int status = test_directory_load_and_isolation(); status != 0)
         return status;
     if (const int status = test_non_regular_and_extension_filtering(); status != 0)

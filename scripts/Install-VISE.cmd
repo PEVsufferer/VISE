@@ -44,31 +44,52 @@ $NATIVE_DB_URL = 'https://letilav0.github.io/VISE/'
 
 $PRIMARY_RUNNER_EXES = @(
     'larp.exe',
+    'larpcity.exe',
+    'larp-city.exe',
+    'larp-dilih.exe',
     'larpslop.exe',
+    'dilih.exe',
+    'vodka.exe',
+    'minixs.exe',
+    'jaxe.exe',
+    'jaxe-cli.exe',
     'vesper.exe',
     'victory.exe',
-    'foxhound.exe',
-    'darner.exe',
-    'oceandrive.exe'
-)
-$RUNNER_EXES = @(
-    'larp.exe',
-    'larpslop.exe',
-    'vesper.exe',
-    'victory.exe',
+    'revictory.exe',
     'foxhound.exe',
     'darner.exe',
     'oceandrive.exe',
-    'game_scarlett_master.exe'
+    'gimzzy.exe',
+    'ditto.exe',
+    'xmem.exe',
+    'xmem-win.exe',
+    'vice.exe',
+    'scarlett.exe'
 )
+$RUNNER_EXES = @($PRIMARY_RUNNER_EXES + @('game_scarlett_master.exe'))
 $RUNNER_PROCS = @(
     'larp',
+    'larpcity',
+    'larp-city',
+    'larp-dilih',
     'larpslop',
+    'dilih',
+    'vodka',
+    'minixs',
+    'jaxe',
+    'jaxe-cli',
     'vesper',
     'victory',
+    'revictory',
     'foxhound',
     'darner',
     'oceandrive',
+    'gimzzy',
+    'ditto',
+    'xmem',
+    'xmem-win',
+    'vice',
+    'scarlett',
     'game_scarlett_master'
 )
 
@@ -409,18 +430,20 @@ function Resolve-SubfolderRedirect {
         }
     }
 
-    # Ignition root folder: auto-redirect <root> -> <root>\larp\bin\ when present.
-    $larpBinDir = Join-Path $Dir 'larp\bin'
-    if ([System.IO.Directory]::Exists($larpBinDir)) {
-        $larpBinExes = @(Get-RunnerExesInDir -Dir $larpBinDir -PrimaryOnly)
-        if ($larpBinExes.Count -gt 0) {
-            $normLarpBin = Normalize-DirPath $larpBinDir
-            $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
-            Write-Info "Detected Ignition larp\bin\ folder -> $verb $normLarpBin"
-            return [PSCustomObject]@{
-                DirPath    = $normLarpBin
-                RunnerExes = $larpBinExes
-                Redirected = $true
+    # Ignition / fork root folders: auto-redirect <root> -> <root>\<fork>\bin\ when present.
+    foreach ($sub in @('larp\bin', 'vodka\bin', 'minixs\bin', 'jaxe\bin', 'dilih\bin')) {
+        $forkBinDir = Join-Path $Dir $sub
+        if ([System.IO.Directory]::Exists($forkBinDir)) {
+            $forkBinExes = @(Get-RunnerExesInDir -Dir $forkBinDir -PrimaryOnly)
+            if ($forkBinExes.Count -gt 0) {
+                $normForkBin = Normalize-DirPath $forkBinDir
+                $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
+                Write-Info "Detected runner $sub\ folder -> $verb $normForkBin"
+                return [PSCustomObject]@{
+                    DirPath    = $normForkBin
+                    RunnerExes = $forkBinExes
+                    Redirected = $true
+                }
             }
         }
     }
@@ -481,8 +504,8 @@ function Find-CandidateRunnerFolders {
         if ($exes.Count -gt 0) {
             & $addCandidate $Dir $exes[0] $false $Source
         }
-        # Check CNF-Larp/GIMZZY bin\, Ignition larp\bin\, and Rust target\ folders.
-        foreach ($sub in @('bin', 'larp\bin', 'target\release', 'target\diag')) {
+        # Check CNF-Larp/GIMZZY/fork bin\, Ignition <fork>\bin\, and Rust target\ folders.
+        foreach ($sub in @('bin', 'larp\bin', 'vodka\bin', 'minixs\bin', 'jaxe\bin', 'dilih\bin', 'target\release', 'target\diag')) {
             $subDir = Join-Path $Dir $sub
             if ([System.IO.Directory]::Exists($subDir)) {
                 $subExes = @(Get-RunnerExesInDir -Dir $subDir -PrimaryOnly)
@@ -503,7 +526,7 @@ function Find-CandidateRunnerFolders {
     # 2. Known default runner/launcher locations (%LOCALAPPDATA%\cnf-larp, Ignition, etc.).
     $localApp = $env:LOCALAPPDATA
     if (-not [string]::IsNullOrWhiteSpace($localApp)) {
-        foreach ($knownRel in @('cnf-larp', 'cnf-larp\bin', 'Ignition', 'Ignition\larp', 'Ignition\larp\bin')) {
+        foreach ($knownRel in @('cnf-larp', 'cnf-larp\bin', 'vodka', 'vodka\bin', 'minixs', 'minixs\bin', 'jaxe', 'jaxe\bin', 'Ignition', 'Ignition\larp', 'Ignition\larp\bin', 'Ignition\vodka', 'Ignition\vodka\bin', 'Ignition\minixs', 'Ignition\minixs\bin', 'Ignition\jaxe', 'Ignition\jaxe\bin')) {
             & $inspectDir (Join-Path $localApp $knownRel) 'LocalAppData'
         }
         $ignRoot = Join-Path $localApp 'Ignition'
@@ -555,8 +578,8 @@ function Find-CandidateRunnerFolders {
 
     # 5. Fixed drives: targeted scan of common runner / Games folders.
     $namePatterns = @(
-        '*larp*', '*cnf*', '*gimzzy*', '*ignition*',
-        '*vesper*', '*victory*', '*foxhound*', '*darner*', '*oceandrive*',
+        '*larp*', '*cnf*', '*gimzzy*', '*ignition*', '*vodka*', '*minixs*', '*jaxe*', '*dilih*', '*ditto*',
+        '*vesper*', '*victory*', '*foxhound*', '*darner*', '*oceandrive*', '*xmem*',
         '*runner*', '*gta*', '*vise*'
     )
     try {
@@ -600,7 +623,7 @@ function Find-CandidateRunnerFolders {
 }
 
 function Show-FolderBrowserDialog {
-    param([string]$Description = 'Select your runner folder (containing larp.exe, vesper.exe, victory.exe, foxhound.exe, darner.exe, or oceandrive.exe)')
+    param([string]$Description = 'Select your runner folder (containing larp.exe, vodka.exe, minixs.exe, jaxe.exe, vesper.exe, victory.exe, or another fork .exe)')
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $owner = New-Object System.Windows.Forms.Form
@@ -681,7 +704,7 @@ function Resolve-TargetRunnerFolder {
         [Parameter(Mandatory = $true)][string]$Mode # 'install' or 'uninstall'
     )
 
-    Write-Info 'Scanning for runner folders (larp.exe, larpslop.exe, vesper.exe, victory.exe, foxhound.exe, darner.exe, oceandrive.exe)...'
+    Write-Info 'Scanning for runner folders (larp, vodka, minixs, jaxe, dilih, vesper, victory, foxhound, darner, oceandrive, etc.)...'
     $detected = @(Find-CandidateRunnerFolders)
 
     while ($true) {
@@ -765,8 +788,8 @@ function Resolve-TargetRunnerFolder {
             Write-Host '  ====================================================================' -ForegroundColor Red
             Write-Err  'WRONG FOLDER DETECTED!'
             Write-Host '      This looks like your GTA VI .rpf game files folder (no runner .exe).' -ForegroundColor Red
-            Write-Host '      Select your RUNNER folder instead (where larp.exe, vesper.exe,' -ForegroundColor Yellow
-            Write-Host '      victory.exe, foxhound.exe, darner.exe, or oceandrive.exe lives).' -ForegroundColor Yellow
+            Write-Host '      Select your RUNNER folder instead (where larp.exe, vodka.exe, minixs.exe,' -ForegroundColor Yellow
+            Write-Host '      jaxe.exe, vesper.exe, victory.exe, or your fork .exe lives).' -ForegroundColor Yellow
             Write-Host '  ====================================================================' -ForegroundColor Red
             continue
         }

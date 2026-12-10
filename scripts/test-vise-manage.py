@@ -2058,6 +2058,7 @@ class ViseManageTests(unittest.TestCase):
                 "tick_hz = 60\n"
                 "TICK_HZ = 120\n"
                 "poll_interval_ms = 25\n"
+                "enable_plugin_watch = 1\n"
                 "enable_overlay = false\n",
                 encoding="utf-8",
             )
@@ -2066,6 +2067,8 @@ class ViseManageTests(unittest.TestCase):
             rep_dup = json.loads(res_dup.stdout)
             self.assertEqual(rep_dup["status"], "warnings")
             self.assertEqual(len(rep_dup["config"]["duplicate_keys"]), 1)
+            cfg_chk = next(c for c in rep_dup["checks"] if c["id"] == "config.vise_ini")
+            self.assertIn("enable_plugin_watch=true", cfg_chk["message"])
             dup_chk = next(c for c in rep_dup["checks"] if c["id"] == "config.vise_ini.duplicate_key.tick_hz")
             self.assertEqual(dup_chk["severity"], "warn")
             self.assertEqual(dup_chk["status"], "warn")
@@ -2084,6 +2087,7 @@ class ViseManageTests(unittest.TestCase):
                 "poll_interval_ms = 2\n"
                 "log_level = verbose\n"
                 "enable_overlay = maybe\n"
+                "enable_plugin_watch = maybe\n"
                 "max_source_bytes = 2048\n"
                 "max_storage_bytes = huge\n",
                 encoding="utf-8",
@@ -2111,6 +2115,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertIn("poll_interval_ms=2 is out of range [5, 1000]", combined_msgs)
             self.assertIn("invalid log_level", combined_msgs)
             self.assertIn("invalid boolean for enable_overlay", combined_msgs)
+            self.assertIn("invalid boolean for enable_plugin_watch", combined_msgs)
             self.assertIn("invalid integer for max_storage_bytes", combined_msgs)
 
             # 3. Embedded NUL byte rejected like core_config.cpp.
