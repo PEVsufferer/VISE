@@ -24,6 +24,10 @@ public:
     explicit OfflineModule(const std::filesystem::path& file)
         : path_(file)
     {
+        if (path_.empty()) {
+            error_message_ = "module path is empty";
+            return;
+        }
         std::filesystem::path load_path = path_;
         if (!load_path.empty() && !load_path.is_absolute()) {
             std::error_code ec;
@@ -108,12 +112,13 @@ public:
     template <typename Function>
     Function symbol(const char* name) const noexcept
     {
-        if (!module_ || !name)
+        if (!module_ || !name || name[0] == '\0')
             return nullptr;
 #ifdef _WIN32
         return reinterpret_cast<Function>(
             GetProcAddress(module_, name));
 #else
+        dlerror();
         void* raw = dlsym(module_, name);
         Function fn = nullptr;
         static_assert(sizeof(Function) == sizeof(void*));

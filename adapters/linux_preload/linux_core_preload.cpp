@@ -88,10 +88,10 @@ std::mutex g_core_dispatch_mutex{};
 
 struct LiveScriptBridge {
     std::atomic<bool> active{false};
-    std::atomic<uint32_t> in_dispatch{0u};
+    std::atomic<uint32_t> in_detour{0u};
     std::atomic_flag dispatch_lock{};
     std::atomic<void*> original_interp{nullptr};
-    vise::offline::Core* core = nullptr;
+    std::atomic<vise::offline::Core*> core{nullptr};
     std::chrono::steady_clock::duration tick_interval{};
     std::chrono::steady_clock::time_point last_tick{};
     std::chrono::steady_clock::time_point next_tick{};
@@ -111,9 +111,11 @@ bool safe_read_self_memory(uint64_t address, void* out, std::size_t length) noex
 {
     if (address == 0u || out == nullptr || length == 0u)
         return false;
+    if (length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()))
+        return false;
 
 #if defined(__linux__)
-    if (length <= static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
+    {
         struct iovec local_iov{};
         local_iov.iov_base = out;
         local_iov.iov_len = length;
@@ -124,10 +126,13 @@ bool safe_read_self_memory(uint64_t address, void* out, std::size_t length) noex
 
         ssize_t read_bytes = -1;
         do {
+            errno = 0;
             read_bytes = process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0);
         } while (read_bytes < 0 && errno == EINTR);
         if (read_bytes == static_cast<ssize_t>(length))
             return true;
+        if (read_bytes != -1 || (errno != EPERM && errno != ENOSYS))
+            return false;
     }
 #endif
 
@@ -451,6 +456,14 @@ vise_status_t live_gta6_native_trampoline(void* user,
 
 void VISE_MS_ABI script_tick_detour(void* script_thread)
 {
+    g_script_bridge.in_detour.fetch_add(1u, std::memory_order_acq_rel);
+    struct DetourScopeGuard {
+        ~DetourScopeGuard() noexcept
+        {
+            g_script_bridge.in_detour.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    } detour_guard{};
+
     const Gta6ScriptInterpFn orig =
         ptr_to_script_interp(g_script_bridge.original_interp.load(std::memory_order_acquire));
     if (orig)
@@ -466,18 +479,17 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
     if (g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire))
         return;
 
-    g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
     struct DispatchScopeGuard {
         bool& reentrancy_flag;
         ~DispatchScopeGuard() noexcept
         {
             reentrancy_flag = false;
-            g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
             g_script_bridge.dispatch_lock.clear(std::memory_order_release);
         }
     } guard{in_vise_tick};
 
-    if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
+    if (g_script_bridge.active.load(std::memory_order_acquire) &&
+        g_script_bridge.core.load(std::memory_order_acquire) != nullptr) {
         const auto now = std::chrono::steady_clock::now();
         if (!g_script_bridge.initialized_clock) {
             g_script_bridge.last_tick = now;
@@ -493,9 +505,10 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
             in_vise_tick = true;
             try {
                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                if (g_script_bridge.active.load(std::memory_order_acquire) &&
-                    g_script_bridge.core) {
-                    (void)g_script_bridge.core->dispatch(dt_seconds);
+                if (auto* active_core = g_script_bridge.core.load(std::memory_order_acquire);
+                    g_script_bridge.active.load(std::memory_order_acquire) &&
+                    active_core != nullptr) {
+                    (void)active_core->dispatch(dt_seconds);
                 }
             } catch (...) {
             }
@@ -605,7 +618,8 @@ bool read_text_file_bounded(const std::filesystem::path& path,
         const std::streamsize count = stream.gcount();
         if (count > 0) {
             const auto chunk_size = static_cast<std::size_t>(count);
-            if (out_contents.size() > max_bytes - chunk_size) {
+            if (chunk_size > max_bytes || out_contents.size() > max_bytes - chunk_size) {
+                out_contents.clear();
                 out_error = "file exceeds maximum supported size";
                 return false;
             }
@@ -614,6 +628,7 @@ bool read_text_file_bounded(const std::filesystem::path& path,
     }
 
     if (stream.bad()) {
+        out_contents.clear();
         out_error = "failed to read file";
         return false;
     }
@@ -897,11 +912,11 @@ public:
             return 0;
         }
 
-        if (const char* skip_tls = std::getenv("VISE_LINUX_SKIP_TLS_CHECK");
-            skip_tls != nullptr && std::string_view(skip_tls) == "1") {
-            g_skip_tls_check.store(true, std::memory_order_relaxed);
+        const char* skip_tls = std::getenv("VISE_LINUX_SKIP_TLS_CHECK");
+        const bool skip_tls_enabled = (skip_tls != nullptr && std::string_view(skip_tls) == "1");
+        g_skip_tls_check.store(skip_tls_enabled, std::memory_order_relaxed);
+        if (skip_tls_enabled)
             log(VISE_LOG_WARN, "VISE_LINUX_SKIP_TLS_CHECK=1 active; bypassing GS/TEB TLS probe");
-        }
 
         log(VISE_LOG_INFO, "libvise_core.so bootstrap started; root=" + path_to_utf8(root_path));
 
@@ -983,6 +998,7 @@ public:
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
+        g_skip_tls_check.store(false, std::memory_order_relaxed);
         g_state.store(VISE_CORE_STOPPED, std::memory_order_release);
         active_ = false;
 
@@ -1143,6 +1159,27 @@ private:
                      std::vector<vise::core::Profile> profiles,
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
+        vise::linux_preload::LinuxInlineHook script_hook{};
+        bool using_script_thread_hook = false;
+        const auto deactivate_script_hook = [&]() noexcept {
+            g_script_bridge.active.store(false, std::memory_order_release);
+            const auto drain_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (g_script_bridge.in_detour.load(std::memory_order_acquire) != 0u &&
+                   std::chrono::steady_clock::now() < drain_deadline) {
+                std::this_thread::yield();
+            }
+            if (using_script_thread_hook) {
+                (void)script_hook.uninstall();
+                using_script_thread_hook = false;
+            }
+            {
+                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                g_script_bridge.core.store(nullptr, std::memory_order_release);
+            }
+            g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+        };
+
         try {
             std::optional<vise::core::MappedImageMatch> match;
             const vise::core::Profile* matched_profile = nullptr;
@@ -1330,8 +1367,6 @@ private:
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                     std::chrono::duration<double>(1.0 / static_cast<double>(safe_tick_hz)));
 
-            vise::linux_preload::LinuxInlineHook script_hook{};
-            bool using_script_thread_hook = false;
             if (matched_profile->script_tick.has_value() &&
                 matched_profile->script_tick->rva < match->identity.image_size) {
                 const auto& hook_cfg = *matched_profile->script_tick;
@@ -1340,7 +1375,7 @@ private:
                 std::string hook_error;
 
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
-                g_script_bridge.core = &core;
+                g_script_bridge.core.store(&core, std::memory_order_release);
                 g_script_bridge.tick_interval = tick_interval;
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.initialized_clock = false;
@@ -1362,7 +1397,7 @@ private:
                             ", near_relay=" +
                             std::string(script_hook.used_near_relay() ? "true" : "false") + ")");
                 } else {
-                    g_script_bridge.core = nullptr;
+                    g_script_bridge.core.store(nullptr, std::memory_order_release);
                     g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
                     log(VISE_LOG_WARN,
                         "script-thread inline hook skipped (" + hook_error +
@@ -1372,22 +1407,12 @@ private:
 
             uint64_t total_ticks = 0u;
             if (using_script_thread_hook) {
-                std::unique_lock<std::mutex> lock(wait_mutex_);
-                wait_cv_.wait(lock, [this]() { return stop_requested_; });
-
-                g_script_bridge.active.store(false, std::memory_order_release);
-                const auto drain_deadline =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                while (g_script_bridge.in_dispatch.load(std::memory_order_acquire) != 0u &&
-                       std::chrono::steady_clock::now() < drain_deadline) {
-                    std::this_thread::yield();
-                }
-                (void)script_hook.uninstall();
                 {
-                    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                    g_script_bridge.core = nullptr;
+                    std::unique_lock<std::mutex> lock(wait_mutex_);
+                    wait_cv_.wait(lock, [this]() { return stop_requested_; });
                 }
-                g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+
+                deactivate_script_hook();
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
             } else {
@@ -1432,12 +1457,7 @@ private:
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "libvise_core.so worker stopped");
         } catch (...) {
-            g_script_bridge.active.store(false, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                g_script_bridge.core = nullptr;
-            }
-            g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+            deactivate_script_hook();
             log(VISE_LOG_ERROR, "unexpected exception in libvise_core.so worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);
