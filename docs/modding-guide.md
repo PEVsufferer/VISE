@@ -178,14 +178,15 @@ end)
 
 - **Syntax or initialization errors**: Candidate edits compile and initialize inside an isolated VM before committing. On error, the candidate is discarded and the previously running VM and its timers continue uninterrupted.
 - **Undo preservation**: Restoring the exact previously running source after a rejected edit keeps the active VM and its in-flight timers intact without resetting.
-- **Per-handler fault isolation**: A runtime error inside one tick handler retires only that handler and its timer; peer handlers keep ticking.
+- **Per-handler fault isolation**: A runtime error inside one tick handler retires only that handler and its timer; peer handlers keep ticking. The log shows the error, its stack trace (`  at boom.luau:2 function explode`, one line per frame) and `on_tick handler stopped; edit and save boom.luau to reload it`: the script reloads, with all its handlers, once the file is saved with changes.
+- **Too many scripts**: When the scripts folder holds more loadable `.luau` files than `max_scripts`, new files and edits are not loaded (running scripts keep running) and the log says once how many there are, the limit, and to raise `max_scripts` under `[luau]` in `vise.ini` or run `vise-manage scripts disable <name>`. The folder may also hold at most 4 entries of any kind per script (at least 64).
 - **Files over the source limit**: A `.luau` file larger than `max_source_bytes` is not loaded and the log names it and the limit once. If a version of the script is already running it keeps running, unless the folder is at its `max_scripts` limit and a loadable file needs the slot.
 - **Clean replacement**: Valid edits replace the script with a fresh interpreter and automatically clean up prior `vise.events` subscriptions and timers.
 - **Unload handlers**: Before the previous version is released, its `vise.on_unload` handlers run so it can delete what it spawned and put game state back. A rejected edit runs no handlers: the running version stays as it is.
 
 ### Sandbox Limits
 
-The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `require`, `loadfile`, `dofile` are unavailable). Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
+The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `require`, `loadfile`, `dofile` are unavailable). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
 
 | Resource | Limit |
 | :--- | :--- |

@@ -63,6 +63,7 @@ constexpr unsigned interrupt_limit = 20000;
 constexpr std::size_t handler_limit = 8;
 constexpr std::size_t log_limit = 16;
 constexpr std::size_t log_length = 256;
+constexpr std::size_t max_native_name_in_error = 128;
 constexpr int color_stack_limit = 64;
 constexpr int font_stack_limit = 32;
 constexpr std::size_t max_event_name_bytes = 128;
@@ -574,6 +575,12 @@ void open_library(lua_State* vm, const char* name, lua_CFunction loader)
     lua_call(vm, 1, 0);
 }
 
+// Calling a nil `print` only says "attempt to call a nil value"; name the replacement instead.
+int removed_print(lua_State* vm)
+{
+    luaL_errorL(vm, "print is not available in VISE Luau; use vise.log(message)");
+}
+
 float check_finite_float(lua_State* vm, int idx, const char* err_msg)
 {
     const double val = luaL_checknumber(vm, idx);
@@ -1052,6 +1059,7 @@ private:
     int font_stack_depth_ = 0;
     int font_stack_floor_ = 0;
     bool loading_ = true;
+    std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
     std::array<uint8_t, 256> input_prev_{};
     std::array<uint8_t, 256> input_curr_{};
@@ -1181,6 +1189,7 @@ bool Script::load(const std::string& source, const char* chunk)
         return false;
     }
 
+    chunk_ = chunk;
     auto* vm = vm_.get();
     auto* callbacks = lua_callbacks(vm);
     callbacks->userdata = this;
@@ -1213,7 +1222,7 @@ int Script::install_api(lua_State* vm)
 {
     open_library(vm, "", luaopen_base);
     // Keep host log sink as the sole output channel.
-    lua_pushnil(vm);
+    lua_pushcfunction(vm, removed_print, "print");
     lua_setglobal(vm, "print");
     open_library(vm, LUA_MATHLIBNAME, luaopen_math);
     open_library(vm, LUA_STRLIBNAME, luaopen_string);
@@ -1943,8 +1952,9 @@ int Script::native_call(lua_State* vm)
     } else {
         const vise_status_t resolve_status = self.host_.resolve_native_name(target, &hash);
         if (resolve_status != VISE_OK) {
-            luaL_errorL(vm, "vise.native.call resolve failed: %s",
-                       vise_status_name(resolve_status));
+            luaL_errorL(vm, "vise.native.call resolve failed for '%.*s': %s",
+                        static_cast<int>(std::min(target.size(), max_native_name_in_error)),
+                        target.data(), vise_status_name(resolve_status));
         }
     }
 
@@ -2853,6 +2863,19 @@ void Script::step(Handler& handler, double dt)
             return;
         }
         report(handler.thread, "Luau tick failed");
+        // A failed resume keeps the coroutine's frames, so the trace shows where it failed.
+        std::string_view trace = lua_debugtrace(handler.thread);
+        while (!trace.empty()) {
+            const std::size_t end = std::min(trace.find('\n'), trace.size());
+            if (end > 0)
+                host_.log(VISE_LOG_ERROR, "  at " + std::string(trace.substr(0, end)));
+            trace.remove_prefix(std::min(end + 1, trace.size()));
+        }
+        if (chunk_.starts_with('@'))
+            host_.log(VISE_LOG_ERROR, "on_tick handler stopped; edit and save " +
+                                          chunk_.substr(1) + " to reload it");
+        else
+            host_.log(VISE_LOG_ERROR, "on_tick handler stopped until the script is reloaded");
     }
 
     release_thread(handler);
@@ -3284,7 +3307,7 @@ struct Runtime {
         const bool was_unavailable = directory->unavailable();
         const auto* sources = directory->poll(dt);
         if (!was_unavailable && directory->unavailable())
-            host.log(VISE_LOG_WARN, "Luau directory unavailable or over its limits");
+            report_directory_unavailable();
         if (!sources)
             return;
 
@@ -3336,6 +3359,35 @@ struct Runtime {
             }
         }
         directory->accept();
+    }
+
+    // Scripts that are running keep running; new files and edits wait until the folder is usable.
+    void report_directory_unavailable()
+    {
+        using Unavailable = vise::luau::DirectoryWatch::Unavailable;
+        std::string line;
+        switch (directory->unavailable_reason()) {
+        case Unavailable::too_many_scripts:
+            line = "Luau scripts folder has " + std::to_string(directory->scripts_found()) +
+                   " .luau scripts, over max_scripts = " +
+                   std::to_string(directory->max_scripts()) +
+                   ", so new scripts and edits are not loaded; raise max_scripts under [luau] "
+                   "in vise.ini (up to " + std::to_string(vise::luau::upper_max_scripts) +
+                   ") or run 'vise-manage scripts disable <name> --target <game folder>'";
+            break;
+        case Unavailable::too_many_entries:
+            line = "Luau scripts folder has more than " +
+                   std::to_string(directory->entry_limit()) +
+                   " entries, so new scripts and edits are not loaded; move files that are not "
+                   "scripts out of it or raise max_scripts under [luau] in vise.ini (the folder "
+                   "may hold 4 entries per script)";
+            break;
+        default:
+            line = "Luau scripts folder is missing or unreadable, so new scripts and edits are "
+                   "not loaded";
+            break;
+        }
+        host.log(VISE_LOG_WARN, line);
     }
 
     // Says once per file why a script over the source limit is not (re)loaded, and once
