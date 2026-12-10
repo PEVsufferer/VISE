@@ -3814,7 +3814,9 @@ struct MockListMenu {
     std::map<uint64_t, uint32_t> texts;      // localized text -> its label
     uint64_t next_text = 0x1000u;
     std::vector<std::string> calls;          // list and label calls, in order
-    uint32_t pressed = 0;                    // the input action just pressed this tick
+    uint32_t pressed = 0;                    // the input action held down this tick
+    bool down_frame_seen = true;             // false: it went down on a frame between script
+                                             // ticks, so IS_CONTROL_JUST_PRESSED misses it
     int32_t command = 0;                     // what the driver script does this tick
     bool labels_offered = true;              // false: the text label natives raise
 
@@ -3945,10 +3947,19 @@ vise_status_t mock_list_close(void* user, vise::core::NativeCallContext&) noexce
     return VISE_OK;
 }
 
+vise_status_t mock_list_pressed(void* user, vise::core::NativeCallContext& ctx) noexcept
+{
+    const auto& st = list_mock(user);
+    const bool down = ctx.arg_i32(0u) == 0 && st.pressed != 0u &&
+                      static_cast<uint32_t>(ctx.arg_u64(1u)) == st.pressed;
+    ctx.set_return_u64(down ? 1u : 0u);
+    return VISE_OK;
+}
+
 vise_status_t mock_list_just_pressed(void* user, vise::core::NativeCallContext& ctx) noexcept
 {
     const auto& st = list_mock(user);
-    const bool pressed = ctx.arg_i32(0u) == 0 && st.pressed != 0u &&
+    const bool pressed = ctx.arg_i32(0u) == 0 && st.pressed != 0u && st.down_frame_seen &&
                          static_cast<uint32_t>(ctx.arg_u64(1u)) == st.pressed;
     ctx.set_return_u64(pressed ? 1u : 0u);
     return VISE_OK;
@@ -4039,12 +4050,17 @@ end)
 vise.log("DRIVER loaded")
 )luau";
 
-bool list_tick(Host& host, MockListMenu& st, uint32_t pressed = 0u, int32_t command = 0)
+// One tick with `pressed` held down (0: nothing). `down_frame_seen` false: the
+// button went down on a frame between script ticks, or was already down.
+bool list_tick(Host& host, MockListMenu& st, uint32_t pressed = 0u, int32_t command = 0,
+               bool down_frame_seen = true)
 {
     st.pressed = pressed;
     st.command = command;
+    st.down_frame_seen = down_frame_seen;
     const bool ok = host.core.dispatch(1.0 / 60.0) == VISE_OK;
     st.pressed = 0u;
+    st.down_frame_seen = true;
     return ok && host.logs.tick_failures == 0u && host.logs.reload_failures == 0u;
 }
 
@@ -4123,6 +4139,7 @@ bool list_menu_helpers_tests()
     CHECK(reg.register_native(0x147BAA06E0592E15ULL, mock_list_close, &st, "HUD::_CLOSE_LIST_MENU") == VISE_OK);
     CHECK(reg.register_native(0x9D63480FCE794239ULL, mock_list_item_state, &st, "HUD::_UPDATE_LIST_MENU_ITEM_STATE") == VISE_OK);
     CHECK(reg.register_native(0xE224B6D0A7FBE8EFULL, mock_list_just_pressed, &st, "PAD::IS_CONTROL_JUST_PRESSED") == VISE_OK);
+    CHECK(reg.register_native(0x6A8DA5B50C5DE432ULL, mock_list_pressed, &st, "PAD::IS_CONTROL_PRESSED") == VISE_OK);
     CHECK(reg.register_native(0x5445535400000001ULL, mock_list_command, &st, "TEST::_LIST_COMMAND") == VISE_OK);
 
     TempDir dir("list-menu");
@@ -4166,9 +4183,12 @@ bool list_menu_helpers_tests()
 
         // Presses are followed, wrapping at both ends, and never answered with
         // a highlight on the same tick: down, down, down (wraps to row 1), up
-        // (wraps to row 3). The highlight is set 15 ticks after the last press.
+        // (wraps to row 3), letting go between two presses of one button. The
+        // highlight is set 15 ticks after the last press.
         CHECK(list_tick(host, st, down));
+        CHECK(list_tick(host, st));
         CHECK(list_tick(host, st, down));
+        CHECK(list_tick(host, st));
         CHECK(list_tick(host, st, down));
         CHECK(list_tick(host, st, up));
         CHECK(st.calls.empty());
@@ -4317,6 +4337,44 @@ bool list_menu_helpers_tests()
         CHECK(list_tick(host, st, cancel));
         CHECK(list_logged(host, "EVENT back 1"));
         CHECK(list_calls_are(st, "back without labels", {"close"}));
+
+        // A press is a button down on this tick and up on the last. A tap whose
+        // down frame fell between two script ticks is one, though
+        // IS_CONTROL_JUST_PRESSED never reports it.
+        CHECK(list_tick(host, st, 0u, 3));
+        CHECK(list_calls_are(st, "open for a late tap", {"items cleared", "row INTERACT_OPEN", "highlight 0", "open 1 2 3"}));
+        host.logs.infos.clear();
+        CHECK(list_tick(host, st, accept, 0, false));
+        CHECK(list_logged(host, "EVENT picked 1"));
+        CHECK(list_calls_are(st, "late tap", {"close"}));
+
+        // The A that opened the list is still down when it opens: no pick on
+        // that tick or while it stays held. A new press after letting go is one.
+        host.logs.infos.clear();
+        CHECK(list_tick(host, st, accept, 3));
+        CHECK(list_logged(host, "OPEN ok"));
+        CHECK(list_calls_are(st, "open with A down", {"items cleared", "row INTERACT_OPEN", "highlight 0", "open 1 2 3"}));
+        CHECK(list_tick(host, st, accept, 0, false));
+        CHECK(list_tick(host, st, accept, 0, false));
+        CHECK(host.logs.infos.size() == 1u);
+        CHECK(list_tick(host, st));
+        CHECK(list_tick(host, st, accept));
+        CHECK(list_logged(host, "EVENT picked 1"));
+        CHECK(list_calls_are(st, "A after letting go", {"close"}));
+
+        // A button held down over several ticks is one press.
+        st.labels_offered = true;
+        host.logs.infos.clear();
+        CHECK(list_tick(host, st, 0u, 1));
+        CHECK(list_logged(host, "OPEN ok"));
+        st.calls.clear();
+        CHECK(list_tick(host, st, down));
+        CHECK(list_tick(host, st, down, 0, false));
+        CHECK(list_tick(host, st, down, 0, false));
+        CHECK(list_tick(host, st));
+        CHECK(list_tick(host, st, accept));
+        CHECK(list_logged(host, "EVENT picked 2"));
+        st.calls.clear();
         CHECK(host.logs.tick_failures == 0u && host.logs.reload_failures == 0u);
         host.plugin.stop();
     }
