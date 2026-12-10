@@ -18,6 +18,7 @@
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
+#  include <malloc.h>
 #  include <windows.h>
 #  ifdef exception_code
 #    undef exception_code
@@ -548,6 +549,9 @@ FaultReport invoke_guarded(GuardedFn fn, void* user) noexcept
     CapturedFault captured{};
     if (!invoke_seh_raw(fn, user, &captured))
         return report;
+
+    if (captured.exception_code == static_cast<std::uint32_t>(EXCEPTION_STACK_OVERFLOW))
+        (void)_resetstkoflw();
 
     report.faulted = true;
     report.exception_code = captured.exception_code;
