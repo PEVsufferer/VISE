@@ -3653,12 +3653,18 @@ private:
             for (const auto& plugin_name : manager.loaded_names()) {
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
             }
+            for (const auto& plain_name : report.plain) {
+                log(VISE_LOG_INFO,
+                    "loaded plain ASI '" + plain_name +
+                        "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)");
+            }
             for (const auto& failure : report.failures) {
                 log(VISE_LOG_ERROR, failure.message);
             }
             log(VISE_LOG_INFO,
                 "plugin directory load complete: loaded=" + std::to_string(report.loaded) +
-                    ", failed=" + std::to_string(report.failures.size()));
+                    ", failed=" + std::to_string(report.failures.size()) +
+                    ", plain=" + std::to_string(report.plain.size()));
 
             const auto luau_set_gameui_bridge =
                 manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
