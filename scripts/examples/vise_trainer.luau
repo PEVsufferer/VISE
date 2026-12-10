@@ -276,6 +276,39 @@ local function toggle_slow_mo()
     end
 end
 
+local function cleanup_on_unload(reason: string?)
+    if vise.native.available() then
+        local ped = get_player_ped()
+        if invincible and ped then
+            pcall(vise.native.call, "ENTITY::SET_ENTITY_INVINCIBLE", "h,b->", ped, false)
+        end
+        if never_wanted then
+            pcall(vise.native.call, "PLAYER::SET_MAX_WANTED_LEVEL", "i32->", 6)
+            if ped then
+                pcall(vise.native.call, "PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
+            end
+        end
+        if infinite_ammo and ped then
+            pcall(vise.native.call, "WEAPON::_SET_PED_INFINITE_AMMO_ALL", "h,b->", ped, false)
+            pcall(vise.native.call, "WEAPON::_SET_PED_INFINITE_AMMO_CLIP", "h,b->", ped, false)
+        end
+        if slow_mo then
+            pcall(vise.native.call, "MISC::SET_TIME_SCALE", "f32->", 1.0)
+        end
+    end
+
+    invincible = false
+    never_wanted = false
+    infinite_ammo = false
+    slow_mo = false
+    table.clear(key_down)
+    vise.log("vise_trainer: restored active toggles on unload (" .. tostring(reason or "unload") .. ")")
+end
+
+if type(vise.on_unload) == "function" then
+    pcall(vise.on_unload, cleanup_on_unload)
+end
+
 vise.on_tick(function()
     if not initialized then
         initialized = true
