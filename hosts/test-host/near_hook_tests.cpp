@@ -528,6 +528,8 @@ bool test_win64_restore_and_flush_failures()
         CHECK(error.find("instruction cache") != std::string::npos);
         CHECK(hook.installed());
         CHECK(published.load() != nullptr);
+        // The shim failed the flush; run the new bytes only after a real one.
+        CHECK(FlushInstructionCache(GetCurrentProcess(), target, NearHook::patch_len) != 0);
         g_trampoline = reinterpret_cast<TargetFn>(published.load());
         CHECK(target_fn(10) == 117);
         g_trampoline = nullptr;
@@ -556,6 +558,8 @@ bool test_win64_restore_and_flush_failures()
         CHECK(g_injected);
         CHECK(!hook.installed());
         CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+        // The shim failed the flush; run the new bytes only after a real one.
+        CHECK(FlushInstructionCache(GetCurrentProcess(), target, NearHook::patch_len) != 0);
         CHECK(target_fn(10) == 17);
     }
 

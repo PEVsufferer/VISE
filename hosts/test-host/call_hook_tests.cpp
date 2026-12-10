@@ -210,6 +210,9 @@ bool test_win64_refuses_split_operand_preserves_state()
     std::memcpy(original, sum_args, sizeof(sum_args));
     const auto expected = write_caller(site, original);
     CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+    // Page two keeps PAGE_EXECUTE_READWRITE for the check below, so flush it alone.
+    CHECK(FlushInstructionCache(GetCurrentProcess(), page.bytes + CodePage::size,
+                                CodePage::size) != 0);
 
     CallHook hook;
     std::string error;
@@ -354,6 +357,8 @@ bool test_call_reports_restore_and_flush_failures()
         CHECK(error.find("instruction cache") != std::string::npos);
         CHECK(hook.installed());
         CHECK(g_original.load() == original);
+        // The shim failed the flush; run the new bytes only after a real one.
+        CHECK(FlushInstructionCache(GetCurrentProcess(), site, CallHook::patch_len) != 0);
         const auto caller = reinterpret_cast<TargetFn>(site - 4u);
         CHECK(caller(1, 2, 3) == 106);
         CHECK(hook.uninstall());
@@ -384,6 +389,8 @@ bool test_call_reports_restore_and_flush_failures()
         CHECK(g_injected);
         CHECK(!hook.installed());
         CHECK(std::memcmp(site, expected.data(), expected.size()) == 0);
+        // The shim failed the flush; run the new bytes only after a real one.
+        CHECK(FlushInstructionCache(GetCurrentProcess(), site, CallHook::patch_len) != 0);
         const auto caller = reinterpret_cast<TargetFn>(site - 4u);
         CHECK(caller(1, 2, 3) == 6);
     }

@@ -326,6 +326,8 @@ bool test_jump_reports_restore_and_flush_failures()
         CHECK(error.find("instruction cache") != std::string::npos);
         CHECK(hook.installed());
         CHECK(g_trampoline.load() != nullptr);
+        // The shim failed the flush; run the new bytes only after a real one.
+        CHECK(FlushInstructionCache(GetCurrentProcess(), entry, JumpHook::patch_len) != 0);
         const auto fn = reinterpret_cast<TargetFn>(entry);
         CHECK(fn(1, 2, 3) == 106);
         CHECK(hook.uninstall());
