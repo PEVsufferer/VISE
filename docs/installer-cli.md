@@ -72,7 +72,7 @@ Performs read-only checks on `<runner_dir>`:
 2. **Configuration (`vise.ini`):** Validates sections, keys, integer ranges (`tick_hz`, `poll_interval_ms`), `log_level`, booleans, and relative directory paths using the same rules as `core/src/core_config.cpp`.
 3. **Profiles:** Validates `profiles/1.0.2.1.json` (`vise.profile.v1` + `hooks.script_tick`) and `profiles/natives.1.0.2.1.json` (`vise.native_map.v1` + entry count).
 4. **Plugins (`plugins/` & `plugins/.disabled/`):** Inspects PE64/ELF64 headers and dynamic export tables in pure Python to confirm each active `.asi`/`.so` exports `vise_plugin_init`.
-5. **Luau scripts (`scripts/` & `scripts/.disabled/`):** Inventories `.luau` scripts, checks the 8-script / 64 KiB watcher limits, and verifies an enabled Luau plugin (`vise-luau.asi` / `libvise-luau.so`) when scripts are active.
+5. **Luau scripts (`scripts/` & `scripts/.disabled/`):** Inventories `.luau` scripts, checks the 8-script / 256 KiB watcher limits, and verifies an enabled Luau plugin (`vise-luau.asi` / `libvise-luau.so`) when scripts are active.
 6. **Runtime log (`vise.log`):** Extracts matched image base, verified native count, loaded plugins, Luau directory watch state, script-thread inline hook status (`0x03DE2550`), and every `[WARN]`/`[ERROR]` line paired with actionable fixes.
 
 Exits `0` when healthy (or warnings-only) and `1` if any error is detected.
@@ -148,7 +148,7 @@ Searches VISE's binary-verified GTA VI `1.0.2.1` datasets completely offline:
 ### 7. `validate` — Static Luau Script Validator
 
 ```text
-vise-manage validate [paths...] [--strict] [--check] [--repo <path>] [--json]
+vise-manage validate [paths...] [--strict] [--check] [--repo <path>] [--max-source-bytes <n>] [--json]
 ```
 
 Delegates to `scripts/validate-luau-scripts.py` to statically verify `.luau` scripts (defaulting to `scripts/`) against `profiles/natives.1.0.2.1.json` and `docs/ragetools-pr-patches.json` (catching unknown native names/hashes, NOOP stubs, crash hazards, `u64` width mismatches, and radian-vs-degree pitfalls):
@@ -160,6 +160,8 @@ Delegates to `scripts/validate-luau-scripts.py` to statically verify `.luau` scr
 # Validate a single mod script with JSON output
 ./scripts/vise-manage.sh validate ./my-hud/my_hud.luau --strict --json
 ```
+
+`--max-source-bytes <n>` is passed on to the validator: give it the `max_source_bytes` value from your `vise.ini` when that differs from the 256 KiB default.
 
 Exits `0` on pass, `1` on validation errors (or warnings under `--strict`), and `2` if a path or validator file is missing.
 

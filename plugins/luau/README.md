@@ -99,7 +99,7 @@ working scripts active.
 
 A `.luau` file over the source size limit is not loaded, and the log says so
 once, naming the file and the limit: `Luau script not loaded: big.luau is over
-the 65536-byte source limit (raise max_source_bytes in vise.ini or move code
+the 262144-byte source limit (raise max_source_bytes in vise.ini or move code
 into require() modules)`. If a version of that script is already running, it
 keeps running, the same as after an edit that fails to load (`Luau script not
 reloaded: ...; its last working version keeps running`). The one exception is
@@ -240,7 +240,7 @@ Each script can register up to eight tick handlers and eight unload
 handlers. Each interpreter has an
 8 MiB allocator quota (it counts Luau's 16 or 32 KiB object pages, not live
 data) and a budget of 20,000 VM safepoints per init or resume.
-The input source is capped at 64 KiB. Each script can emit up to 16 log
+The input source is capped at 256 KiB by default. Each script can emit up to 16 log
 messages of 256 bytes per tick and buffer up to 16 messages at init. The
 sandbox exposes safe Luau base helpers (`pcall`, `tostring`, `tonumber`,
 `type`, `assert`, `pairs`, `ipairs`), `math`, `string`, `table`, `bit32`, and

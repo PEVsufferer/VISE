@@ -51,13 +51,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
     "max_scripts": 8,
-    "max_source_bytes": 64 * 1024,
+    "max_source_bytes": 256 * 1024,
     "max_storage_bytes": 64 * 1024,
 }
 
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
 LUAU_MAX_SCRIPT_COUNT = 8
-LUAU_MAX_SCRIPT_BYTES = 64 * 1024
+LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
 LUAU_MAX_SCRIPTS_UPPER = 64
@@ -3854,7 +3854,7 @@ def cmd_scripts(args: argparse.Namespace) -> int:
                 print("  (no .luau scripts found)")
             for s in items:
                 state = "ENABLED " if s["state"] == "enabled" else "DISABLED"
-                warn = " [>64KiB]" if s["over_size_limit"] else ""
+                warn = " [over the size limit]" if s["over_size_limit"] else ""
                 print(f"  [{state}] {s['name']} ({s['size_bytes']} bytes){warn}")
         return 0
 
@@ -4813,6 +4813,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
         cmd.append("--strict")
     if args.check:
         cmd.append("--check")
+    if args.max_source_bytes is not None:
+        cmd.extend(["--max-source-bytes", str(args.max_source_bytes)])
     if args.json:
         cmd.append("--json")
 
@@ -5836,6 +5838,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo",
         default=None,
         help="Optional path to VISE repository root for native & ABI profiles.",
+    )
+    p_validate.add_argument(
+        "--max-source-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Source size limit to check against: the max_source_bytes value from vise.ini (default: 262144).",
     )
     p_validate.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_validate.set_defaults(func=cmd_validate)

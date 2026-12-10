@@ -12,7 +12,7 @@ Pure Python 3.11+ stdlib tool (zero external dependencies) that verifies:
   4. Input key parity: named keys and single-character symbols in
      plugins/luau/src/input_keys.cpp match scripts/validate-luau-scripts.py.
   5. Scripts watcher cap: all scripts/examples/*.luau and scripts/lib/*.luau
-     stay within VISE_LUAU_MAX_SOURCE_BYTES (65,536 bytes / 64 KiB).
+     stay within VISE_LUAU_MAX_SOURCE_BYTES (262,144 bytes / 256 KiB).
   6. README doc links: every relative docs/... markdown link in README.md
      resolves to an existing file or directory inside the repository.
 
@@ -37,7 +37,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 EXPECTED_NATIVE_MAP_SCHEMA = "vise.native_map.v1"
 EXPECTED_PATCHES_SCHEMA = "vise.vi-natives-abi-audit.v1"
-VISE_LUAU_MAX_SOURCE_BYTES = 64 * 1024  # 65,536 bytes
+VISE_LUAU_MAX_SOURCE_BYTES = 256 * 1024  # 262,144 bytes
 
 HEX64_RE = re.compile(r"^0x[0-9A-Fa-f]{16}$")
 HEX_RVA_RE = re.compile(r"^0x[0-9A-Fa-f]{1,8}$")
@@ -653,7 +653,7 @@ def check_watcher_size_cap(
     max_bytes: int = VISE_LUAU_MAX_SOURCE_BYTES,
     repo_root: Optional[pathlib.Path] = None,
 ) -> CheckResult:
-    """Verify all *.luau scripts under scripts/examples and scripts/lib stay within 64 KiB."""
+    """Verify all *.luau scripts under scripts/examples and scripts/lib stay within 256 KiB."""
     check_name = "watcher-size-cap"
     diags: list[Diagnostic] = []
     files_checked = 0

@@ -67,7 +67,7 @@ If you prefer manual extraction or reversible staging from a local build:
   │   ├── vise-menu.asi      # First-party trainer (D3D11 click-through overlay)
   │   └── vise-luau.asi      # Sandboxed Luau 0.748 runtime (KERNEL32.dll-only)
   └── scripts/
-      └── *.luau             # Up to 8 active hot-reloadable scripts (64 KiB cap)
+      └── *.luau             # Up to 8 active hot-reloadable scripts (256 KiB cap)
   ```
 - **Reversible Staging from Source (Windows):**
   ```powershell
@@ -114,7 +114,7 @@ VISE ships **18** strict-validated `.luau` scripts (`scripts/lib/vise_helpers.lu
 
 1. **Enable scripts live**:
    - Use **VISE Menu -> Luau Scripts**, **or**
-   - Copy `.luau` files into `<runner_dir>/scripts/` (up to **8** active scripts per watched directory, `64 KiB` max each), **or**
+   - Copy `.luau` files into `<runner_dir>/scripts/` (up to **8** active scripts per watched directory, `256 KiB` max each), **or**
    - Toggle via CLI:
      ```powershell
      .\scripts\vise-manage.ps1 scripts list --target "F:\gta6\ReVIctory"
