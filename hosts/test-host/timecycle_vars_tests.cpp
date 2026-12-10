@@ -3,11 +3,13 @@
 // override written after the game's update and only there, replacing and
 // clearing it, the game's own value read back, unknown variables, the slot
 // limit, argument and thread checks, the natives turning themselves off after
-// a fault, and the hook read from code pattern results.
+// a fault (also after a core restart), and the hook read from code pattern
+// results.
 
 #include <vise/timecycle_vars.hpp>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -396,6 +398,43 @@ bool test_fault_disables()
     return true;
 }
 
+// The fault latch outlives the state: the natives of a core started again in
+// the same game stay off, and a latch nothing faulted on leaves them working.
+bool test_fault_latch_outlives_a_restart()
+{
+#if defined(_WIN32) && defined(_MSC_VER)
+    reset_fake();
+    std::atomic<bool> latch{false};
+    uint64_t ok = 0u;
+    {
+        TimecycleVarsNative first;
+        make_native(first);
+        first.fault_latch = &latch;
+        g_fake.names_ptr = reinterpret_cast<TimecycleVarName*>(uintptr_t{0x10});
+        CHECK(set(first, kVignette, 0.0f, ok) == VISE_ERR_INTERNAL);
+        CHECK(latch.load());
+    }
+
+    g_fake.names_ptr = g_fake.names.data();
+    TimecycleVarsNative restarted;
+    make_native(restarted);
+    restarted.fault_latch = &latch;
+    float seen = 0.0f;
+    CHECK(set(restarted, kVignette, 0.0f, ok) == VISE_ERR_UNAVAILABLE);
+    CHECK(get(restarted, kVignette, seen) == VISE_ERR_UNAVAILABLE);
+    CHECK(clear(restarted, kVignette, ok) == VISE_ERR_UNAVAILABLE);
+    CHECK(g_fake.faults == 1);
+
+    std::atomic<bool> clean{false};
+    TimecycleVarsNative fresh;
+    make_native(fresh);
+    fresh.fault_latch = &clean;
+    CHECK(set(fresh, kVignette, 0.0f, ok) == VISE_OK && ok == 1u);
+    CHECK(!clean.load());
+#endif
+    return true;
+}
+
 bool test_resolve()
 {
     TimecycleVarsHook hook{};
@@ -497,6 +536,7 @@ int main()
         {"wrong_thread", test_wrong_thread},
         {"not_set_up", test_not_set_up},
         {"fault_disables", test_fault_disables},
+        {"fault_latch_outlives_a_restart", test_fault_latch_outlives_a_restart},
         {"resolve", test_resolve},
         {"from_located", test_from_located},
     };

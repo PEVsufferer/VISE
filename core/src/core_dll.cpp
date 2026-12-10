@@ -2370,6 +2370,21 @@ struct TimecycleUpdateHook {
     std::atomic<void*> original{nullptr};
 };
 
+// The timecycle natives' fault latch: one for the whole process, so a core
+// restart inside the same game keeps them off after a fault.
+std::atomic<bool> g_timecycle_vars_faulted{false};
+
+// Takes the timecycle update hook out when the worker leaves by any path, an
+// exception included. The state stays allocated (see TimecycleUpdateHook).
+struct TimecycleHookRemoval {
+    TimecycleUpdateHook*& state;
+    ~TimecycleHookRemoval() noexcept
+    {
+        if (state != nullptr && state->hook.installed())
+            (void)state->hook.uninstall();
+    }
+};
+
 // Entered from the NearHook stub as detour(rcx, state). Runs the game's update
 // exactly once, then writes the overrides.
 uint64_t timecycle_update_detour(void* rcx, TimecycleUpdateHook* state)
@@ -2402,6 +2417,8 @@ std::string offer_timecycle_vars(const vise::core::TimecycleVarsHook& hook,
                                  TimecycleUpdateHook& state,
                                  vise::core::NativeRegistry& registry)
 {
+    if (g_timecycle_vars_faulted.load(std::memory_order_acquire))
+        return "they faulted earlier in this game and stay off until it restarts";
     if (!vise::core::resolve_timecycle_vars(hook, image_base, image_size, state.native.game))
         return "an address lies outside the game";
     void* const update = reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + hook.update));
@@ -2423,6 +2440,7 @@ std::string offer_timecycle_vars(const vise::core::TimecycleVarsHook& hook,
     }
     state.native.thread_ready = &has_valid_title_thread_tls;
     state.native.on_fault = &log_timecycle_vars_fault;
+    state.native.fault_latch = &g_timecycle_vars_faulted;
     std::string hook_error;
     if (!state.hook.install(update, reinterpret_cast<void*>(&timecycle_update_detour), &state,
                             hook.update_prologue, hook.update_move_len, &hook_error,
@@ -2894,6 +2912,7 @@ private:
             vise::core::OutfitCollectionsNative outfit_collections_state{};
             vise::core::VehicleCreateNative vehicle_create_state{};
             TimecycleUpdateHook* timecycle_hook_state = nullptr;
+            TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             bool text_labels_offered = false;
@@ -3383,7 +3402,8 @@ private:
             // and VISE::_GET_TIMECYCLE_VAR: offered only when the profile's
             // hooks.timecycle_vars code patterns found the game's timecycle
             // update and its tables. The state is never freed (see
-            // TimecycleUpdateHook); the hook comes out at shutdown.
+            // TimecycleUpdateHook); the hook comes out when the worker stops,
+            // by any path (TimecycleHookRemoval).
             if (timecycle_vars_cfg.has_value()) {
                 timecycle_hook_state = new TimecycleUpdateHook();
                 const std::string refused =

@@ -108,6 +108,10 @@ struct TimecycleVarsNative {
     void (*on_fault)(const void* target, const FaultReport& report) noexcept = nullptr;
     // Set after any fault: the natives then refuse every call.
     std::atomic<bool> disabled{false};
+    // Optional latch that outlives this state (one for the whole process): set
+    // on a fault like `disabled`, and checked on every call, so the natives of
+    // a core started again in the same game stay off after a fault.
+    std::atomic<bool>* fault_latch = nullptr;
 
     // Each slot holds 0 (free) or (value bits << 32) | (index + 1), stored in
     // one atomic write so the frame hook never sees half of a change. A
