@@ -3,7 +3,7 @@
 #include <vise/fiber_scheduler.hpp>
 #include <vise/offline_core.hpp>
 
-#include "../offline_module.hpp"
+#include <vise/offline_module.hpp>
 
 #include <array>
 #include <cstddef>

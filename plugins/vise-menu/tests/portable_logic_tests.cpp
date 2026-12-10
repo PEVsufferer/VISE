@@ -1548,8 +1548,6 @@ void test_plugin_menu_registry() {
     CHECK(reg.register_submenu("my_mod", "   ", "", &sub_h) == VISE_ERR_INVALID_ARG);
     CHECK(reg.register_submenu("my_mod", "My Mod", "Test submenu", &sub_h) == VISE_OK);
     CHECK(sub_h != 0u);
-    vise_menu_ext_handle_t dup_h = 0u;
-    CHECK(reg.register_submenu("my_mod", "Dup", "", &dup_h) == VISE_ERR_ALREADY_REGISTERED);
 
     // Non-empty invalid page_id must return VISE_ERR_INVALID_ARG, NOT silently register at root.
     vise_menu_ext_handle_t bad_item_h = 0u;
@@ -1586,8 +1584,14 @@ void test_plugin_menu_registry() {
     CHECK(reg.set_toggle_state(sub_tog_h, false) == VISE_OK);
     CHECK(reg.set_toggle_state(sub_act_h, true) == VISE_ERR_NOT_FOUND);
 
-    // Unregistering submenu removes child items but preserves root item.
-    CHECK(reg.unregister_submenu(sub_h) == VISE_OK);
+    // Re-registration invalidates old handles and preserves root items.
+    vise_menu_ext_handle_t replacement = 0u;
+    CHECK(reg.register_submenu("my_mod", "Reloaded Mod", "", &replacement) == VISE_OK);
+    CHECK(replacement != sub_h);
+    CHECK(reg.unregister_submenu(sub_h) == VISE_ERR_NOT_FOUND);
+    CHECK(!reg.invoke_action(sub_act_h) && !reg.invoke_toggle(sub_tog_h, true));
+    CHECK(reg.snapshot_items("my_mod").empty());
+    CHECK(reg.unregister_submenu(replacement) == VISE_OK);
     CHECK(reg.submenu_count() == 0u);
     CHECK(reg.item_count() == 1u);
     CHECK(reg.unregister_item(root_act_h) == VISE_OK);

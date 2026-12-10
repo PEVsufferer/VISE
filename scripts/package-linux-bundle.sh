@@ -406,6 +406,7 @@ cat <<'EOF' > "${BUNDLE_ROOT}/vise.ini"
 tick_hz = 60
 log_level = info
 poll_interval_ms = 25
+enable_plugin_watch = false
 enable_luau_watch = true
 scripts_dir = scripts
 EOF

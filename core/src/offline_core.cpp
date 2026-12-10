@@ -303,6 +303,12 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
     return VISE_OK;
 }
 
+void Core::log(vise_log_level_t level, std::string_view message) const noexcept
+{
+    if (sink_)
+        sink_(log_context_, level, {message.data(), message.size()});
+}
+
 Core::Plugin::Plugin(Core& core) noexcept
     : core_(core),
       api_{sizeof(vise_host_api_v1), VISE_ABI_MAJOR, VISE_ABI_MINOR, this,
@@ -507,6 +513,8 @@ vise_status_t VISE_CALL Core::Plugin::unregister_tick(void* ctx, vise_handle_t h
     if (!ctx)
         return VISE_ERR_INVALID_ARG;
     auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ == State::stopped)
+        return VISE_ERR_NOT_FOUND;
     auto* slot = plugin.core_.find(handle);
     if (!slot || slot->owner != &plugin)
         return VISE_ERR_NOT_FOUND;
@@ -539,6 +547,8 @@ vise_status_t VISE_CALL Core::Plugin::register_ui(void* ctx, vise_str_view_t tab
         return VISE_ERR_INVALID_ARG;
 
     auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ == State::stopped)
+        return VISE_ERR_UNAVAILABLE;
     if (!plugin.core_.overlay_enabled_)
         return VISE_ERR_NOT_SUPPORTED;
     if (!out || !callback || !tab_name.data || tab_name.len == 0 ||
@@ -554,6 +564,8 @@ vise_status_t VISE_CALL Core::Plugin::unregister_ui(void* ctx, vise_handle_t han
     if (!ctx)
         return VISE_ERR_INVALID_ARG;
     auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ == State::stopped)
+        return VISE_ERR_NOT_FOUND;
     if (!plugin.core_.overlay_enabled_)
         return VISE_ERR_NOT_SUPPORTED;
 

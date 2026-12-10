@@ -36,6 +36,7 @@ DEFAULT_VISE_INI = (
     "poll_interval_ms = 25\n"
     "log_level = info\n"
     "enable_luau_watch = true\n"
+    "enable_plugin_watch = false\n"
     "enable_overlay = false\n"
     "profiles_dir = profiles\n"
     "plugins_dir = plugins\n"
@@ -47,6 +48,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "poll_interval_ms": 25,
     "log_level": "info",
     "enable_luau_watch": True,
+    "enable_plugin_watch": False,
     "enable_overlay": False,
     "stop_game_watchdog": False,
     "profiles_dir": "profiles",
@@ -90,6 +92,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "poll_interval_ms",
     "log_level",
     "enable_luau_watch",
+    "enable_plugin_watch",
     "enable_overlay",
     "stop_game_watchdog",
     "profiles_dir",
@@ -512,7 +515,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["log_level"] = lower
-        elif key in ("enable_luau_watch", "enable_overlay", "stop_game_watchdog"):
+        elif key in ("enable_luau_watch", "enable_plugin_watch", "enable_overlay", "stop_game_watchdog"):
             lower = value.lower()
             if lower in ("true", "1"):
                 result.config[key] = True
@@ -3118,6 +3121,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"vise.ini valid (tick_hz={cfg_result.config['tick_hz']}, "
                 f"log_level={cfg_result.config['log_level']}, "
                 f"enable_luau_watch={str(cfg_result.config['enable_luau_watch']).lower()}, "
+                f"enable_plugin_watch={str(cfg_result.config['enable_plugin_watch']).lower()}, "
                 f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()})"
             ),
             path=str(ini_path),

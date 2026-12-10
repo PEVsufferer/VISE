@@ -28,7 +28,7 @@
 #  include <vise/dx12_imgui_overlay.hpp>
 #endif
 
-#include <offline_plugin_manager.hpp>
+#include <vise/plugin_worker.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -76,6 +76,7 @@ HMODULE g_core_module = nullptr;
 std::atomic<int32_t> g_state{VISE_CORE_STOPPED};
 std::atomic<uint32_t> g_loaded_plugins{0u};
 std::atomic<uint32_t> g_failed_plugins{0u};
+std::atomic<uint32_t> g_reloadable_plugins{0u};
 std::atomic<uint64_t> g_matched_image_base{0u};
 std::atomic<uint64_t> g_tick_count{0u};
 std::atomic<uint32_t> g_luau_watch_active{0u};
@@ -2488,6 +2489,7 @@ std::string_view log_level_label(vise_log_level_t level) noexcept
 std::string format_config_summary(const vise::core::CoreConfig& config)
 {
     return "tick_hz=" + std::to_string(config.tick_hz) +
+           " enable_plugin_watch=" + (config.enable_plugin_watch ? "true" : "false") +
            " poll_interval_ms=" + std::to_string(config.poll_interval_ms) +
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
            " enable_luau_watch=" + std::string(config.enable_luau_watch ? "true" : "false") +
@@ -2637,6 +2639,7 @@ public:
 
         g_loaded_plugins.store(0u, std::memory_order_relaxed);
         g_failed_plugins.store(0u, std::memory_order_relaxed);
+        g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
@@ -2645,6 +2648,7 @@ public:
         {
             std::lock_guard<std::mutex> wait_lock(wait_mutex_);
             stop_requested_ = false;
+            plugin_reload_requests_.clear();
         }
 
         try {
@@ -2662,6 +2666,25 @@ public:
         }
 
         active_ = true;
+        return 1;
+    }
+
+    int request_plugin_reload(const char* name_or_path)
+    {
+        auto path = name_or_path ? utf8_to_path(name_or_path) : std::filesystem::path{};
+        {
+            std::lock_guard lock(wait_mutex_);
+            if (stop_requested_ || g_state.load(std::memory_order_acquire) != VISE_CORE_ACTIVE)
+                return 0;
+            if (std::find(plugin_reload_requests_.begin(), plugin_reload_requests_.end(), path) !=
+                plugin_reload_requests_.end()) {
+                return 1;
+            }
+            if (plugin_reload_requests_.size() >= 32u)
+                return 0;
+            plugin_reload_requests_.push_back(std::move(path));
+        }
+        wait_cv_.notify_all();
         return 1;
     }
 
@@ -2689,6 +2712,7 @@ public:
 
         g_loaded_plugins.store(0u, std::memory_order_relaxed);
         g_failed_plugins.store(0u, std::memory_order_relaxed);
+        g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
@@ -3812,7 +3836,11 @@ private:
                     "native registry attached to core (count=" +
                         std::to_string(native_registry.count()) + ")");
             }
-            vise::offline::PluginManager manager(core);
+            vise::offline::PluginManager manager(core, {
+                .watch = config.enable_plugin_watch,
+                .extension = u8".asi",
+                .dispatch_mutex = &g_core_dispatch_mutex,
+            });
 
             const std::filesystem::path plugins_dir =
                 root_path / utf8_to_path(config.plugins_dir);
@@ -3841,7 +3869,7 @@ private:
 
             const auto luau_set_gameui_bridge =
                 manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
-                    "vise_luau_set_gameui_bridge");
+                    "vise_luau_set_gameui_bridge", "vise-luau.asi");
             bool luau_gameui_bound = false;
             if (luau_set_gameui_bridge != nullptr) {
                 const vise_status_t bound = luau_set_gameui_bridge(game_ui_api);
@@ -3869,7 +3897,7 @@ private:
             if (config.enable_luau_watch) {
                 const auto watch_dir =
                     manager.find_loaded_symbol<vise_luau_watch_directory_fn>(
-                        "vise_luau_watch_directory");
+                        "vise_luau_watch_directory", "vise-luau.asi");
                 if (watch_dir != nullptr) {
                     std::error_code scripts_ec;
                     if (std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec) {
@@ -3893,14 +3921,13 @@ private:
                 }
             }
 
-            const auto loaded_count = static_cast<uint32_t>(
-                std::min<std::size_t>(report.loaded, std::numeric_limits<uint32_t>::max()));
-            const auto failed_count = static_cast<uint32_t>(
-                std::min<std::size_t>(report.failures.size(),
-                                      std::numeric_limits<uint32_t>::max()));
-
-            g_loaded_plugins.store(loaded_count, std::memory_order_relaxed);
-            g_failed_plugins.store(failed_count, std::memory_order_relaxed);
+            const auto publish_plugin_counts = [](vise::offline::PluginManager::Counts counts) {
+                g_loaded_plugins.store(static_cast<uint32_t>(counts.loaded), std::memory_order_relaxed);
+                g_failed_plugins.store(static_cast<uint32_t>(counts.failed), std::memory_order_relaxed);
+                g_reloadable_plugins.store(static_cast<uint32_t>(counts.reloadable),
+                                           std::memory_order_relaxed);
+            };
+            publish_plugin_counts(manager.counts());
             g_matched_image_base.store(matched_base, std::memory_order_relaxed);
             g_tick_count.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_ACTIVE, std::memory_order_release);
@@ -3913,10 +3940,10 @@ private:
             bool luau_ui_bound = false;
             if (config.enable_overlay) {
                 luau_set_ui_bridge = manager.find_loaded_symbol<vise_luau_set_ui_bridge_fn>(
-                    "vise_luau_set_ui_bridge");
+                    "vise_luau_set_ui_bridge", "vise-luau.asi");
                 const auto luau_dispatch_ui =
                     manager.find_loaded_symbol<vise_luau_dispatch_ui_fn>(
-                        "vise_luau_dispatch_ui");
+                        "vise_luau_dispatch_ui", "vise-luau.asi");
 
                 vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
                 overlay_cfg.prefer_warp = false;
@@ -4129,11 +4156,16 @@ private:
                         std::to_string(kNativeWatchMaxDumps) + " calls each)");
             }
 
-            uint64_t total_ticks = 0u;
+            auto total_ticks = vise::offline::run_plugin_worker(
+                manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_},
+                config.enable_plugin_watch, !using_script_thread_hook, tick_interval,
+                [&core](double dt_seconds, uint64_t ticks) {
+                    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                    (void)core.dispatch(dt_seconds);
+                    g_tick_count.store(ticks, std::memory_order_relaxed);
+                },
+                publish_plugin_counts);
             if (using_script_thread_hook) {
-                std::unique_lock<std::mutex> lock(wait_mutex_);
-                wait_cv_.wait(lock, [this]() { return stop_requested_; });
-
                 g_script_bridge.active.store(false, std::memory_order_release);
                 drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
                 (void)script_hook.uninstall();
@@ -4145,38 +4177,6 @@ private:
                 g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
-            } else {
-                auto last_tick = std::chrono::steady_clock::now();
-                auto next_tick = last_tick + tick_interval;
-
-                while (true) {
-                    {
-                        std::unique_lock<std::mutex> lock(wait_mutex_);
-                        const auto wait_now = std::chrono::steady_clock::now();
-                        const auto remaining = (next_tick > wait_now)
-                                                   ? (next_tick - wait_now)
-                                                   : std::chrono::steady_clock::duration::zero();
-                        if (wait_cv_.wait_for(lock, remaining,
-                                              [this]() { return stop_requested_; }))
-                            break;
-                    }
-
-                    const auto now = std::chrono::steady_clock::now();
-                    const double raw_dt = std::chrono::duration<double>(now - last_tick).count();
-                    last_tick = now;
-
-                    const double dt_seconds = std::clamp(raw_dt, 0.001, 0.25);
-                    {
-                        std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                        (void)core.dispatch(dt_seconds);
-                    }
-                    ++total_ticks;
-                    g_tick_count.store(total_ticks, std::memory_order_relaxed);
-
-                    next_tick += tick_interval;
-                    if (next_tick < now)
-                        next_tick = now + tick_interval;
-                }
             }
 
             remove_native_watches(native_watches);
@@ -4246,6 +4246,7 @@ private:
     std::condition_variable wait_cv_;
     bool active_ = false;
     bool stop_requested_ = false;
+    std::vector<std::filesystem::path> plugin_reload_requests_;
     std::thread worker_;
 };
 
@@ -4354,6 +4355,21 @@ VISE_CORE_API int VISE_CALL vise_core_get_status(vise_core_status_info_t* out_st
 
     std::memcpy(out_status, &snapshot, copy_size);
     return 1;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_reload_plugin(const char* name_or_path)
+{
+    try {
+        return runtime().request_plugin_reload(name_or_path);
+    } catch (...) {
+        return 0;
+    }
+}
+
+VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void)
+{
+    return g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE
+        ? g_reloadable_plugins.load(std::memory_order_relaxed) : 0u;
 }
 
 } // extern "C"

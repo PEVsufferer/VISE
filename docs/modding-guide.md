@@ -567,6 +567,7 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 | `poll_interval_ms` | `25` | Integer in `[5, 1000]` | Milliseconds between address-space scans (`VirtualQuery` / `/proc/self/maps`) while waiting for a target PE matching `profiles/*.json`. |
 | `log_level` | `info` | `trace`, `debug`, `info`, `warn`, `error` | Minimum severity logged for plugin messages in `vise.log` (core lifecycle messages are always logged). |
 | `enable_luau_watch` | `true` | `true`, `false`, `1`, `0` | Automatically attaches `vise-luau.asi` / `libvise-luau.so` directory watching to `<root_dir>/<scripts_dir>`. |
+| `enable_plugin_watch` | `false` | `true`, `false`, `1`, `0` | Shadow-copy and watch eligible native plugins in `<root_dir>/<plugins_dir>`. |
 | `enable_overlay` | `false` | `true`, `false`, `1`, `0` | Opt-in switch for VISE's in-process DX12 Dear ImGui overlay hook (disabled by default for maximum stability; `vise-menu.asi` uses its own click-through D3D11 overlay and works with `enable_overlay = false`). |
 | `stop_game_watchdog` | `false` | `true`, `false`, `1`, `0` | For debugging plugins only: stops the game's own watchdog thread, which otherwise ends the game after 30 s without progress (see [The game's own 30 s watchdog](#the-games-own-30-s-watchdog)). There is no way back until the game restarts: a real hang then lasts until you close the game. |
 | `profiles_dir` | `profiles` | Safe relative subdirectory | Directory under `<root_dir>` containing `*.json` build profiles and `natives*.json` catalogs. |
@@ -582,11 +583,20 @@ tick_hz = 60
 poll_interval_ms = 25
 log_level = info
 enable_luau_watch = true
+enable_plugin_watch = false
 enable_overlay = false
 profiles_dir = profiles
 plugins_dir = plugins
 scripts_dir = scripts
 ```
+
+### Reloading native plugins
+
+Set `enable_plugin_watch = true` before launching VISE. Rebuild or copy your usual SDK `.asi` on Windows or `.so` on Linux into `plugins/`. VISE loads eligible plugins from `plugins/.vise-hot/` so the source binary is available for replacement. New or changed files are considered after their size and modification time have held steady for at least 300 ms. Plain native libraries and the first-party menu, Luau, VFS, and MnK bridges stay outside the watcher.
+
+If VISE cannot validate or load a replacement, the running generation stays active. Once the replacement loads, VISE clears the previous generation's callbacks and starts the new one. If initialization fails, fix the build and replace the file again. In vise-menu, open **Extensions & Custom Menus → Reload Eligible Plugins** to request a reload, including for quarantined plugins. Runtime hosts can also queue a specific filename through `vise_core_reload_plugin`. Watch mode lets you replace an already-loaded Windows source binary.
+
+Stop background work and unregister external callbacks from `vise_plugin_shutdown`. VISE keeps retired code mapped until runtime teardown and pins quarantined code until process exit. Linux libraries that resolve private dependencies relative to `$ORIGIN` should account for the shadow directory being one level below `plugins/`.
 
 ---
 

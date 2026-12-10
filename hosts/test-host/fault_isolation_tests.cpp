@@ -2,9 +2,9 @@
 #include <vise.hpp>
 
 #include "fault_isolation_config.hpp"
-#include "../offline_module.hpp"
-#include "../offline_plugin.hpp"
-#include "../offline_plugin_manager.hpp"
+#include <vise/offline_module.hpp>
+#include <vise/offline_plugin.hpp>
+#include <vise/offline_plugin_manager.hpp>
 
 #include <cstdint>
 #include <cstdio>

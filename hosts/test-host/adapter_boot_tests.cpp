@@ -47,6 +47,7 @@ static_assert(sizeof(vise_core_status_info_t) == 40u);
 constexpr std::string_view synthetic_build = "0.0.0-synthetic";
 constexpr std::string_view staged_config_ini =
     "[vise]\n"
+    "enable_plugin_watch = true\n"
     "tick_hz = 100\n"
     "poll_interval_ms = 10\n"
     "log_level = info\n"
@@ -521,7 +522,7 @@ int test_proxy_adapter_boot(const ScopedVirtualImage& image)
     if (!std::filesystem::create_directory(scripts_dir, ec) || ec)
         return fail("could not create scripts staging subdirectory");
 
-    const auto staged_luau = plugins_dir / "03-vise-luau.asi";
+    const auto staged_luau = plugins_dir / "vise-luau.asi";
     const auto staged_script = scripts_dir / "boot_tick.luau";
     if (!copy_staged_file(luau_fixture, staged_luau))
         return fail("could not copy staged vise-luau.asi into temporary directory");
@@ -689,6 +690,36 @@ int test_proxy_adapter_boot(const ScopedVirtualImage& image)
             static_cast<unsigned>(status.luau_watch_active),
             static_cast<unsigned>(expected_luau_watch_active));
         return fail("vise_core.dll reported unexpected status counts, ticks, or matched image base");
+    }
+
+    using CountPlugins = uint32_t (VISE_CALL*)();
+    using ReloadPlugin = int (VISE_CALL*)(const char*);
+    const auto count_reloadable = reinterpret_cast<CountPlugins>(
+        reinterpret_cast<void*>(GetProcAddress(core_module, "vise_core_get_reloadable_plugin_count")));
+    const auto reload = reinterpret_cast<ReloadPlugin>(
+        reinterpret_cast<void*>(GetProcAddress(core_module, "vise_core_reload_plugin")));
+    if (!count_reloadable || !reload || count_reloadable() != 1u)
+        return fail("core reload exports did not report the one eligible startup plugin");
+
+    const auto watched = plugins_dir / "watched.asi";
+    if (!copy_staged_file(c_fixture, watched))
+        return fail("could not stage new watched plugin");
+    const auto wait_for = [](auto predicate) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < until) {
+            if (predicate())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return false;
+    };
+    if (!wait_for([&] { return count_reloadable() == 2u; }))
+        return fail("runtime watcher did not load the new plugin");
+    if (reload("watched.asi") != 1 || !wait_for([&] {
+        std::string log;
+        return read_text_file(log_path, log) && contains(log, "C fixture shutdown");
+    })) {
+        return fail("runtime worker did not execute the queued reload");
     }
 
     // Shut down core outside the OS loader lock before FreeLibrary on the proxy DLL,

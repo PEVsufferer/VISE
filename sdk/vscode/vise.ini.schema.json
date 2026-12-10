@@ -22,8 +22,8 @@
           "type": "integer",
           "minimum": 5,
           "maximum": 1000,
-          "default": 100,
-          "description": "Fallback polling interval in milliseconds (5..1000)."
+          "default": 25,
+          "description": "Interval in milliseconds between scans for a matching game image (5..1000)."
         },
         "log_level": {
           "type": "string",
@@ -41,6 +41,11 @@
           "type": "boolean",
           "default": true,
           "description": "Enable live hot-reload watching of .luau scripts in scripts_dir."
+        },
+        "enable_plugin_watch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Watch and shadow-copy eligible native plugins for hot reload."
         },
         "enable_overlay": {
           "type": "boolean",
