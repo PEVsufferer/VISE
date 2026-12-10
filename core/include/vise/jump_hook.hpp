@@ -47,7 +47,9 @@ public:
     // patch goes live. A refused install leaves out_trampoline alone. Once the
     // jump is written the hook is installed and install() returns true; if
     // restoring page protection or flushing the instruction cache then fails,
-    // out_error says so.
+    // out_error says so. A detour that calls the original must load it from
+    // out_trampoline, and no other hook may get that output while a detour of
+    // this one may still read it.
     bool install(void* target, void* detour, std::span<const uint8_t> expected_prologue,
                  std::size_t move_len = 0u, std::optional<RipRelative> rip_relative = std::nullopt,
                  std::string* out_error = nullptr, std::atomic<void*>* out_trampoline = nullptr);
@@ -58,6 +60,8 @@ public:
     // in-flight calls.
     bool uninstall() noexcept;
 
+    // Set after the patch is live, so only the thread that installs and
+    // uninstalls may read it.
     void* trampoline() const noexcept { return trampoline_; }
     bool installed() const noexcept { return target_ != nullptr; }
 

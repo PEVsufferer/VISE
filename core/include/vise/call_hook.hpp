@@ -34,7 +34,8 @@ public:
     // output alone. Once the new displacement is written the hook is installed
     // and install() returns true; if restoring page protection or flushing the
     // instruction cache then fails, out_error says so. Keep the output and
-    // detour alive for in-flight calls.
+    // detour alive for in-flight calls, and give no other hook this output
+    // while a detour of this one may still read it.
     bool install(void* site, void* detour, std::span<const uint8_t, patch_len> expected_call,
                  std::atomic<void*>& out_original, std::string* out_error = nullptr);
 
