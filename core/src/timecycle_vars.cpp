@@ -70,6 +70,8 @@ bool find_index(TimecycleVarsNative& native, uint32_t hash, uint32_t& index) noe
     const FaultReport report = invoke_guarded(find_thunk, &call);
     if (report.faulted) {
         native.disabled.store(true, std::memory_order_release);
+        if (native.fault_latch)
+            native.fault_latch->store(true, std::memory_order_release);
         if (native.on_fault)
             native.on_fault(static_cast<const void*>(native.game.names), report);
         return false;
@@ -85,7 +87,8 @@ vise_status_t check_call(const TimecycleVarsNative* native, const NativeCallCont
     if (!native || !native->thread_ready || !native->game.frame || !native->game.names ||
         !native->game.name_count)
         return VISE_ERR_INTERNAL;
-    if (native->disabled.load(std::memory_order_acquire))
+    if (native->disabled.load(std::memory_order_acquire) ||
+        (native->fault_latch && native->fault_latch->load(std::memory_order_acquire)))
         return VISE_ERR_UNAVAILABLE;
     if (ctx.arg_count != args)
         return VISE_ERR_INVALID_ARG;
