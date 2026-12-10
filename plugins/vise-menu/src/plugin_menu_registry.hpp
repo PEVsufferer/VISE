@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -304,6 +305,9 @@ public:
         *out_handle = 0u;
 
         const std::string clean_page = plugin_menu_detail::sanitize_ext_id(page_id);
+        if (!page_id.empty() && clean_page.empty()) {
+            return VISE_ERR_INVALID_ARG;
+        }
         const std::string clean_label = plugin_menu_detail::sanitize_ext_text(label, 80u);
         const std::string clean_desc = plugin_menu_detail::sanitize_ext_text(description, 240u);
         const std::string clean_cmd = plugin_menu_detail::sanitize_ext_id(command_id);
@@ -356,6 +360,9 @@ public:
         *out_handle = 0u;
 
         const std::string clean_page = plugin_menu_detail::sanitize_ext_id(page_id);
+        if (!page_id.empty() && clean_page.empty()) {
+            return VISE_ERR_INVALID_ARG;
+        }
         const std::string clean_label = plugin_menu_detail::sanitize_ext_text(label, 80u);
         const std::string clean_desc = plugin_menu_detail::sanitize_ext_text(description, 240u);
         const std::string clean_cmd = plugin_menu_detail::sanitize_ext_id(command_id);
@@ -919,12 +926,24 @@ inline vise_status_t VISE_CALL ext_register_submenu(const char* page_id,
     if (!page_id || !title || !out_handle) {
         return VISE_ERR_INVALID_ARG;
     }
-    return global_plugin_menu_registry().register_submenu(
-        page_id, title, description ? description : "", out_handle, ExtSource::NativePlugin);
+    try {
+        return global_plugin_menu_registry().register_submenu(
+            page_id, title, description ? description : "", out_handle, ExtSource::NativePlugin);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }
 
 inline vise_status_t VISE_CALL ext_unregister_submenu(vise_menu_ext_handle_t handle) {
-    return global_plugin_menu_registry().unregister_submenu(handle);
+    try {
+        return global_plugin_menu_registry().unregister_submenu(handle);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }
 
 inline vise_status_t VISE_CALL ext_register_action(const char* page_id,
@@ -936,13 +955,19 @@ inline vise_status_t VISE_CALL ext_register_action(const char* page_id,
     if (!label || !fn || !out_handle) {
         return VISE_ERR_INVALID_ARG;
     }
-    return global_plugin_menu_registry().register_action(
-        page_id ? page_id : "",
-        label,
-        description ? description : "",
-        [fn, user]() { fn(user); },
-        out_handle,
-        ExtSource::NativePlugin);
+    try {
+        return global_plugin_menu_registry().register_action(
+            page_id ? page_id : "",
+            label,
+            description ? description : "",
+            [fn, user]() { fn(user); },
+            out_handle,
+            ExtSource::NativePlugin);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }
 
 inline vise_status_t VISE_CALL ext_register_toggle(const char* page_id,
@@ -955,23 +980,41 @@ inline vise_status_t VISE_CALL ext_register_toggle(const char* page_id,
     if (!label || !fn || !out_handle) {
         return VISE_ERR_INVALID_ARG;
     }
-    return global_plugin_menu_registry().register_toggle(
-        page_id ? page_id : "",
-        label,
-        description ? description : "",
-        initial_value != 0,
-        [fn, user](bool enabled) { fn(user, enabled ? 1 : 0); },
-        out_handle,
-        ExtSource::NativePlugin);
+    try {
+        return global_plugin_menu_registry().register_toggle(
+            page_id ? page_id : "",
+            label,
+            description ? description : "",
+            initial_value != 0,
+            [fn, user](bool enabled) { fn(user, enabled ? 1 : 0); },
+            out_handle,
+            ExtSource::NativePlugin);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }
 
 inline vise_status_t VISE_CALL ext_unregister_item(vise_menu_ext_handle_t handle) {
-    return global_plugin_menu_registry().unregister_item(handle);
+    try {
+        return global_plugin_menu_registry().unregister_item(handle);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }
 
 inline vise_status_t VISE_CALL ext_set_toggle_state(vise_menu_ext_handle_t handle,
                                                    int32_t enabled) {
-    return global_plugin_menu_registry().set_toggle_state(handle, enabled != 0);
+    try {
+        return global_plugin_menu_registry().set_toggle_state(handle, enabled != 0);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }
 
 inline int32_t VISE_CALL ext_is_menu_open(void) {

@@ -272,7 +272,12 @@ public:
     MenuUi();
 
     void set_settings(const MenuSettings& s) noexcept {
+        const MenuSettings defaults{};
         MenuSettings clean = s;
+        clean.theme = std::clamp(clean.theme, 0, static_cast<int>(ThemeId::Count) - 1);
+        clean.width = std::isfinite(clean.width) ? std::clamp(clean.width, 0.18f, 0.30f) : defaults.width;
+        clean.pos_x = std::isfinite(clean.pos_x) ? std::clamp(clean.pos_x, 0.01f, 0.75f) : defaults.pos_x;
+        clean.pos_y = std::isfinite(clean.pos_y) ? std::clamp(clean.pos_y, 0.01f, 0.40f) : defaults.pos_y;
         clean.ui_scale = sanitize_ui_scale(clean.ui_scale);
         clean.font_scale = sanitize_font_scale(clean.font_scale);
         clean.menu_opacity = sanitize_menu_opacity(clean.menu_opacity);

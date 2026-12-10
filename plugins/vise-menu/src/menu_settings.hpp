@@ -235,11 +235,13 @@ namespace menu_settings_detail {
             case '\n': out += "\\n";  break;
             case '\r': out += "\\r";  break;
             case '\t': out += "\\t";  break;
-            default:
-                if (static_cast<unsigned char>(c) >= 0x20u) {
+            default: {
+                const auto uc = static_cast<unsigned char>(c);
+                if (uc >= 0x20u && uc != 0x7Fu) {
                     out.push_back(c);
                 }
                 break;
+            }
         }
     }
     return out;
@@ -419,17 +421,35 @@ namespace menu_settings_detail {
     return parse_quoted_string(obj, vpos, out);
 }
 
+[[nodiscard]] inline bool is_json_value_delim(char c) noexcept {
+    return c == '\0' || c == ',' || c == '}' || c == ']' ||
+           std::isspace(static_cast<unsigned char>(c)) != 0;
+}
+
 [[nodiscard]] inline bool find_json_number(std::string_view obj,
                                            std::string_view key,
                                            double& out) {
     const std::size_t vpos = find_member_value_pos(obj, key);
-    if (vpos == std::string_view::npos) {
+    if (vpos == std::string_view::npos || vpos >= obj.size()) {
+        return false;
+    }
+    const char first = obj[vpos];
+    if (first != '-' && (first < '0' || first > '9')) {
+        return false;
+    }
+    // Reject non-JSON hex float literals accepted by strtod (e.g. 0x10, -0X10).
+    const std::size_t digit_pos = (first == '-') ? (vpos + 1u) : vpos;
+    if (digit_pos >= obj.size() || obj[digit_pos] < '0' || obj[digit_pos] > '9') {
+        return false;
+    }
+    if (obj[digit_pos] == '0' && digit_pos + 1u < obj.size() &&
+        (obj[digit_pos + 1u] == 'x' || obj[digit_pos + 1u] == 'X')) {
         return false;
     }
     const std::string tail(obj.substr(vpos));
     char* end_ptr = nullptr;
     const double val = std::strtod(tail.c_str(), &end_ptr);
-    if (end_ptr == tail.c_str() || !std::isfinite(val)) {
+    if (end_ptr == tail.c_str() || !is_json_value_delim(*end_ptr) || !std::isfinite(val)) {
         return false;
     }
     out = val;
@@ -477,11 +497,13 @@ namespace menu_settings_detail {
     if (vpos == std::string_view::npos) {
         return false;
     }
-    if (obj.substr(vpos, 4u) == "true") {
+    if (obj.substr(vpos, 4u) == "true" &&
+        (vpos + 4u >= obj.size() || is_json_value_delim(obj[vpos + 4u]))) {
         out = true;
         return true;
     }
-    if (obj.substr(vpos, 5u) == "false") {
+    if (obj.substr(vpos, 5u) == "false" &&
+        (vpos + 5u >= obj.size() || is_json_value_delim(obj[vpos + 5u]))) {
         out = false;
         return true;
     }
@@ -696,7 +718,10 @@ public:
             if (!std::isfinite(bm.x) || !std::isfinite(bm.y) || !std::isfinite(bm.z)) {
                 continue;
             }
-            bm.heading_rad = std::isfinite(bm.heading_rad) ? bm.heading_rad : 0.0f;
+            bm.x = std::clamp(bm.x, -50000.0f, 50000.0f);
+            bm.y = std::clamp(bm.y, -50000.0f, 50000.0f);
+            bm.z = std::clamp(bm.z, -50000.0f, 50000.0f);
+            bm.heading_rad = normalize_heading_rad(bm.heading_rad);
             bm.name = menu_settings_detail::sanitize_bookmark_name(bm.name);
             if (bm.name.empty()) {
                 bm.name = std::string(classify_leonida_region(bm.x, bm.y)) + " #" +
@@ -748,10 +773,10 @@ public:
             return std::nullopt;
         }
         CustomBookmark bm{};
-        bm.x = x;
-        bm.y = y;
-        bm.z = z;
-        bm.heading_rad = std::isfinite(heading_rad) ? heading_rad : 0.0f;
+        bm.x = std::clamp(x, -50000.0f, 50000.0f);
+        bm.y = std::clamp(y, -50000.0f, 50000.0f);
+        bm.z = std::clamp(z, -50000.0f, 50000.0f);
+        bm.heading_rad = normalize_heading_rad(heading_rad);
         bm.name = menu_settings_detail::sanitize_bookmark_name(name);
         if (bm.name.empty()) {
             bm.name = make_auto_bookmark_name(x, y);
@@ -872,13 +897,17 @@ public:
         const std::size_t count = std::min<std::size_t>(data_.bookmarks.size(), kMaxBookmarks);
         for (std::size_t i = 0u; i < count; ++i) {
             const auto& bm = data_.bookmarks[i];
-            char coord_buf[192]{};
+            const float sx = std::isfinite(bm.x) ? std::clamp(bm.x, -50000.0f, 50000.0f) : 0.0f;
+            const float sy = std::isfinite(bm.y) ? std::clamp(bm.y, -50000.0f, 50000.0f) : 0.0f;
+            const float sz = std::isfinite(bm.z) ? std::clamp(bm.z, -50000.0f, 50000.0f) : 0.0f;
+            const float sh = normalize_heading_rad(bm.heading_rad);
+            char coord_buf[256]{};
             std::snprintf(coord_buf, sizeof(coord_buf),
                           "\"x\": %.3f, \"y\": %.3f, \"z\": %.3f, \"heading_rad\": %.4f",
-                          static_cast<double>(bm.x),
-                          static_cast<double>(bm.y),
-                          static_cast<double>(bm.z),
-                          static_cast<double>(bm.heading_rad));
+                          static_cast<double>(sx),
+                          static_cast<double>(sy),
+                          static_cast<double>(sz),
+                          static_cast<double>(sh));
             os << "    {\"name\": \"" << menu_settings_detail::escape_json(bm.name) << "\", "
                << coord_buf << "}";
             if (i + 1u < count) {
@@ -1072,10 +1101,14 @@ public:
                     !menu_settings_detail::try_double_to_float(z, bm.z)) {
                     continue;
                 }
+                bm.x = std::clamp(bm.x, -50000.0f, 50000.0f);
+                bm.y = std::clamp(bm.y, -50000.0f, 50000.0f);
+                bm.z = std::clamp(bm.z, -50000.0f, 50000.0f);
                 if (menu_settings_detail::find_json_number(bm_obj, "heading_rad", h) ||
                     menu_settings_detail::find_json_number(bm_obj, "heading", h)) {
                     (void)menu_settings_detail::try_double_to_float(h, bm.heading_rad);
                 }
+                bm.heading_rad = normalize_heading_rad(bm.heading_rad);
                 (void)menu_settings_detail::find_json_string(bm_obj, "name", bm.name);
                 bm.name = menu_settings_detail::sanitize_bookmark_name(bm.name);
                 if (bm.name.empty()) {
@@ -1138,6 +1171,18 @@ public:
     }
 
 private:
+    [[nodiscard]] static float normalize_heading_rad(float rad) noexcept {
+        if (!std::isfinite(rad)) {
+            return 0.0f;
+        }
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        float wrapped = std::fmod(rad, kTwoPi);
+        if (!std::isfinite(wrapped) || wrapped == -0.0f) {
+            return 0.0f;
+        }
+        return wrapped;
+    }
+
     std::filesystem::path file_path_;
     MenuProfileData data_{};
 };

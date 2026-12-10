@@ -1583,10 +1583,14 @@ void MenuUi::step_row_horizontal(int delta) {
             break;
         }
         case RowKind::FloatSlider: {
-            const float step = row.float_step > 0.0f ? row.float_step : 0.1f;
-            const float lo = std::min(row.float_min, row.float_max);
-            const float hi = std::max(row.float_min, row.float_max);
-            float next = std::clamp(row.float_val + static_cast<float>(delta) * step, lo, hi);
+            const float step = (std::isfinite(row.float_step) && row.float_step > 0.0f) ? row.float_step : 0.1f;
+            const float raw_min = std::isfinite(row.float_min) ? row.float_min : 0.0f;
+            const float raw_max = std::isfinite(row.float_max) ? row.float_max : 1.0f;
+            const float lo = std::min(raw_min, raw_max);
+            const float hi = std::max(raw_min, raw_max);
+            const float base_val = std::isfinite(row.float_val) ? row.float_val : lo;
+            const float candidate = base_val + static_cast<float>(delta) * step;
+            float next = std::isfinite(candidate) ? std::clamp(candidate, lo, hi) : lo;
             if (std::fabs(next) < 1e-6f) {
                 next = 0.0f;
             }
