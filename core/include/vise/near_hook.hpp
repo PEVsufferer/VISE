@@ -50,6 +50,8 @@ public:
     static constexpr std::size_t max_move_len = 16u;
 
     NearHook() noexcept = default;
+    // Attempts uninstall() and ignores a refusal. Before releasing the detour,
+    // its context or the output, call uninstall() and check that it returned true.
     ~NearHook() noexcept;
 
     NearHook(const NearHook&) = delete;
@@ -59,7 +61,9 @@ public:
     // move_len of them, at most 64); nothing is changed if they differ.
     // out_trampoline, if given, receives the trampoline before the patch goes
     // live, so a detour that runs at once can already call it; uninstall
-    // leaves it set, since a thread may still be on its way through.
+    // leaves it set, since a thread may still be on its way through. While a
+    // detour of this installation may still read it, leave its value alone:
+    // give it to no other hook and not to this object's next install().
     bool install(void* target,
                  void* detour,
                  void* context,

@@ -28,6 +28,8 @@ public:
     };
 
     JumpHook() noexcept = default;
+    // Attempts uninstall() and ignores a refusal. Before releasing the detour
+    // or the output, call uninstall() and check that it returned true.
     ~JumpHook() noexcept;
 
     JumpHook(const JumpHook&) = delete;
@@ -50,8 +52,9 @@ public:
     // jump is written the hook is installed and install() returns true; if
     // restoring page protection or flushing the instruction cache then fails,
     // out_error says so. A detour that calls the original must load it from
-    // out_trampoline, and no other hook may get that output while a detour of
-    // this one may still read it.
+    // out_trampoline. While a detour of this installation may still read that
+    // output, leave its value alone: give it to no other hook and not to this
+    // object's next install().
     bool install(void* target, void* detour, std::span<const uint8_t> expected_prologue,
                  std::size_t move_len = 0u, std::optional<RipRelative> rip_relative = std::nullopt,
                  std::string* out_error = nullptr, std::atomic<void*>* out_trampoline = nullptr);

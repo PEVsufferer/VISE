@@ -24,6 +24,8 @@ public:
     static constexpr std::size_t patch_len = 5u;
 
     CallHook() noexcept = default;
+    // Attempts uninstall() and ignores a refusal. Before releasing the detour
+    // or the output, call uninstall() and check that it returned true.
     ~CallHook() noexcept;
 
     CallHook(const CallHook&) = delete;
@@ -34,8 +36,9 @@ public:
     // output alone. Once the new displacement is written the hook is installed
     // and install() returns true; if restoring page protection or flushing the
     // instruction cache then fails, out_error says so. Keep the output and
-    // detour alive for in-flight calls, and give no other hook this output
-    // while a detour of this one may still read it.
+    // detour alive for in-flight calls. While a detour of this installation
+    // may still read the output, leave its value alone: give it to no other
+    // hook and not to this object's next install().
     bool install(void* site, void* detour, std::span<const uint8_t, patch_len> expected_call,
                  std::atomic<void*>& out_original, std::string* out_error = nullptr);
 
