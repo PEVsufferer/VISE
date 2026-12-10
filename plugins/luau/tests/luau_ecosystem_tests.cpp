@@ -5726,7 +5726,9 @@ bool ui_kit_tests()
 
     // One step a tick: a tick has an execution budget, and drawing a menu is
     // most of one.
-    CHECK(dir.write("check_ui_kit.luau", R"(
+    // A named constant: CHECK prints its argument, which would make the whole
+    // script one string literal, past MSVC's limit of 16,380 bytes a literal.
+    static const char* const ui_kit_script = R"(
         local UI = require("ui_kit")
         local Draw, Input = UI.draw, UI.input
         Draw.use("record")
@@ -6569,7 +6571,8 @@ bool ui_kit_tests()
                 UI.tick(1 / 60)
             end
         end)
-    )"));
+    )";
+    CHECK(dir.write("check_ui_kit.luau", ui_kit_script));
 
     Host host;
     CHECK(host.start());
