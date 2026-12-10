@@ -2075,7 +2075,7 @@ class ViseManageTests(unittest.TestCase):
 
             # 2. Unknown section, unknown keys with typo suggestions, invalid types, and out-of-range bounds.
             (target / "vise.ini").write_text(
-                "[luau]\n"
+                "[runtime]\n"
                 "tick_rate = 60\n"
                 "max_script_bytes = 65536\n"
                 "instruction_limit = 500000\n"
@@ -2102,7 +2102,8 @@ class ViseManageTests(unittest.TestCase):
 
             combined_fixes = "\n".join(c["fix"] for c in ini_checks)
             combined_msgs = "\n".join(c["message"] for c in ini_checks)
-            self.assertIn("core_config.cpp", combined_fixes)
+            self.assertIn("unsupported section '[runtime]'", combined_msgs)
+            self.assertIn("[luau]", combined_fixes)
             self.assertIn("tick_hz", combined_fixes)
             self.assertIn("max_source_bytes", combined_fixes)
             self.assertIn("instruction_limit", combined_msgs)
@@ -2579,6 +2580,131 @@ class ViseManageTests(unittest.TestCase):
                 self.assertIn("maximum inspection size", info.error or "")
             finally:
                 mod.MAX_BINARY_INSPECT_BYTES = orig_cap
+
+    def test_doctor_accepts_luau_section_and_warns_on_keys_it_ignores(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            # 1. Luau limits under [luau] are valid, as core_config.cpp and luau_config.cpp read them.
+            (target / "vise.ini").write_text(
+                "[vise]\n"
+                "tick_hz = 60\n"
+                "enable_overlay = false\n"
+                "[luau]\n"
+                "max_scripts = 16\n"
+                "max_source_bytes = 131072\n"
+                "max_storage_bytes = 131072\n",
+                encoding="utf-8",
+            )
+            res_ok = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            rep_ok = json.loads(res_ok.stdout)
+            self.assertTrue(rep_ok["config"]["ok"])
+            self.assertEqual(rep_ok["config"]["values"]["max_scripts"], 16)
+            self.assertEqual(rep_ok["config"]["values"]["max_storage_bytes"], 131072)
+            self.assertEqual(rep_ok["config"]["ignored_luau_keys"], [])
+            limits_chk = next(c for c in rep_ok["checks"] if c["id"] == "config.luau_limits")
+            self.assertEqual(limits_chk["severity"], "ok")
+
+            # 2. Other keys under [luau] are skipped by the core: warn, keep defaults, never fail.
+            (target / "vise.ini").write_text(
+                "[luau]\n"
+                "tick_hz = 30\n"
+                "max_scrpts = 4\n"
+                "instruction_limit = 500000\n",
+                encoding="utf-8",
+            )
+            res_ign = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_ign.returncode, 0, res_ign.stdout + res_ign.stderr)
+            rep_ign = json.loads(res_ign.stdout)
+            self.assertEqual(rep_ign["status"], "warnings")
+            self.assertTrue(rep_ign["config"]["ok"])
+            self.assertEqual(rep_ign["config"]["values"]["tick_hz"], 60)
+            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 8)
+            fixes = {
+                c["id"].rsplit(".", 1)[-1]: c["fix"]
+                for c in rep_ign["checks"]
+                if c["id"].startswith("config.vise_ini.ignored_luau_key.")
+            }
+            self.assertEqual(set(fixes), {"tick_hz", "max_scrpts", "instruction_limit"})
+            self.assertIn("under [vise]", fixes["tick_hz"])
+            self.assertIn("'max_scripts'", fixes["max_scrpts"])
+            self.assertIn("Remove 'instruction_limit'", fixes["instruction_limit"])
+
+            # 3. Syntax errors under [luau] still fail, as core_config.cpp rejects them in any section.
+            (target / "vise.ini").write_text("[luau]\nmax_scripts\n", encoding="utf-8")
+            res_syn = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(res_syn.returncode, 1)
+            self.assertFalse(json.loads(res_syn.stdout)["config"]["ok"])
+
+    def test_install_force_config_backs_up_a_changed_vise_ini(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            install = ("install", "--target", str(target), "--bundle", str(win_zip))
+            self.assertEqual(run_cli(*install).returncode, 0)
+            self.assertEqual(list(target.glob("vise.ini.bak-*")), [])
+
+            custom_ini = "[vise]\ntick_hz = 120\nenable_overlay = false\n"
+            (target / "vise.ini").write_text(custom_ini, encoding="utf-8")
+
+            # Dry run reports the backup without writing it.
+            res_dry = run_cli(*install, "--force-config", "--dry-run", "--json")
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertIn("backup", [a["action"] for a in json.loads(res_dry.stdout)["actions"]])
+            self.assertEqual(list(target.glob("vise.ini.bak-*")), [])
+
+            res = run_cli(*install, "--force-config")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            backups = list(target.glob("vise.ini.bak-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertRegex(backups[0].name, r"^vise\.ini\.bak-\d{8}-\d{6}$")
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), custom_ini)
+            self.assertIn(f"Previous vise.ini saved to {backups[0]}", res.stdout)
+            self.assertNotEqual((target / "vise.ini").read_text(encoding="utf-8"), custom_ini)
+
+            # vise.ini now matches the bundle default: nothing to back up.
+            res_same = run_cli(*install, "--force-config", "--json")
+            self.assertEqual(res_same.returncode, 0, res_same.stderr)
+            self.assertIsNone(json.loads(res_same.stdout)["vise_ini_backup"])
+            self.assertEqual(len(list(target.glob("vise.ini.bak-*"))), 1)
+
+            # Each later change gets its own backup (a -N suffix within the same second).
+            (target / "vise.ini").write_text(custom_ini, encoding="utf-8")
+            self.assertEqual(run_cli(*install, "--force-config").returncode, 0)
+            (target / "vise.ini").write_text(custom_ini, encoding="utf-8")
+            self.assertEqual(run_cli(*install, "--force-config").returncode, 0)
+            self.assertEqual(len(list(target.glob("vise.ini.bak-*"))), 3)
+
+    def test_lookup_suggests_close_native_names_when_nothing_matches(self) -> None:
+        res = run_cli("lookup", "PLAYER_PED_IDD", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["total_matches"], 0)
+        self.assertEqual(data["suggestions"][0], "PLAYER::PLAYER_PED_ID")
+
+        res_ns = run_cli("lookup", "PLAYER::PLAYER_PED_IDD", "--json")
+        self.assertEqual(json.loads(res_ns.stdout)["suggestions"][0], "PLAYER::PLAYER_PED_ID")
+
+        res_tbl = run_cli("lookup", "PLAYER_PED_IDD")
+        self.assertEqual(res_tbl.returncode, 0, res_tbl.stderr)
+        self.assertIn("No matches found. Did you mean: PLAYER::PLAYER_PED_ID", res_tbl.stdout)
+
+        # Matches and unrelated queries carry no suggestions.
+        self.assertEqual(json.loads(run_cli("lookup", "PLAYER_PED_ID", "--json").stdout)["suggestions"], [])
+        res_none = run_cli("lookup", "zzzzqqqq", "--json")
+        self.assertEqual(json.loads(res_none.stdout)["suggestions"], [])
+        self.assertNotIn("Did you mean", run_cli("lookup", "zzzzqqqq").stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -310,6 +311,8 @@ class ConfigParseResult:
     explicit_keys: Dict[str, str] = field(default_factory=dict)
     duplicate_keys: List[Dict[str, Any]] = field(default_factory=list)
     clamped_limits: List[Dict[str, Any]] = field(default_factory=list)
+    # Keys under [luau] other than the Luau limits: the core skips them, so they have no effect.
+    ignored_luau_keys: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -358,6 +361,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
         text = text[1:]
 
     seen_keys: Dict[str, Tuple[int, str]] = {}
+    active_section = "vise"  # Keys before any header belong to [vise], as in core_config.cpp.
     lines = text.split("\n")
     for line_no, raw_line in enumerate(lines, start=1):
         line = _strip_inline_comment(raw_line)
@@ -370,25 +374,19 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                     "malformed_section",
                     line_no,
                     "malformed section header",
-                    "Use a properly closed '[vise]' section header in vise.ini.",
+                    "Use a properly closed '[vise]' or '[luau]' section header in vise.ini.",
                 )
                 continue
             section = line[1:-1].strip(" \t\r")
-            if section.lower() != "vise":
-                if section.lower() == "luau":
-                    fix_hint = (
-                        "Move Luau limit keys under [vise]; core_config.cpp rejects non-[vise] "
-                        "sections in vise.ini."
-                    )
-                else:
-                    fix_hint = (
-                        f"Remove unsupported section '[{section}]' and place valid keys under [vise]."
-                    )
+            if section.lower() in ("vise", "luau"):
+                active_section = section.lower()
+            else:
                 _add_error(
                     "unknown_section",
                     line_no,
                     f"unsupported section '[{section}]'",
-                    fix_hint,
+                    f"Remove unsupported section '[{section}]'. vise.ini accepts [vise] for core "
+                    "settings and [luau] for " + ", ".join(LUAU_LIMIT_BOUNDS) + ".",
                 )
             continue
 
@@ -423,6 +421,19 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             continue
 
         key = raw_key.lower()
+        if active_section == "luau" and key not in LUAU_LIMIT_BOUNDS:
+            suggestion = _suggest_vise_ini_key(raw_key)
+            result.ignored_luau_keys.append(
+                {
+                    "key": key,
+                    "line": line_no,
+                    "value": value,
+                    "suggestion": suggestion if suggestion in LUAU_LIMIT_BOUNDS else None,
+                    "core_key": key in ALL_KNOWN_INI_KEYS,
+                }
+            )
+            continue
+
         if key in seen_keys:
             first_line, first_value = seen_keys[key]
             result.duplicate_keys.append(
@@ -1600,6 +1611,17 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
     return False
 
 
+def _next_vise_ini_backup_path(target_dir: Path) -> Path:
+    """vise.ini.bak-<YYYYmmdd-HHMMSS>, with a counter so an earlier backup is never overwritten."""
+    base = target_dir / f"vise.ini.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    candidate = base
+    counter = 2
+    while candidate.exists() or candidate.is_symlink():
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+    return candidate
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     target_dir = Path(args.target).resolve()
     if target_dir.exists() and not target_dir.is_dir():
@@ -1652,6 +1674,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     safe_ini_bytes = enforce_safe_default_vise_ini(bundle_ini_bytes)
 
     actions: List[Dict[str, str]] = []
+    ini_backup: Optional[Path] = None
     if not target_dir.exists():
         actions.append({"action": "mkdir", "path": "."})
 
@@ -1666,6 +1689,15 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
     else:
         act = "update" if ini_dest.is_file() else "create"
+        if ini_dest.is_file() and ini_dest.read_bytes() != safe_ini_bytes:
+            ini_backup = _next_vise_ini_backup_path(target_dir)
+            actions.append(
+                {
+                    "action": "backup",
+                    "path": "vise.ini",
+                    "detail": f"existing vise.ini -> {ini_backup.name}",
+                }
+            )
         actions.append(
             {
                 "action": act,
@@ -1723,6 +1755,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         if backup_xinput:
             if not bak_path.exists():
                 shutil.copy2(target_dir / "xinput1_4.dll", bak_path)
+        if ini_backup is not None:
+            shutil.copy2(ini_dest, ini_backup)
 
         manifest_files: List[Dict[str, str]] = []
         for rel, payload in sorted(selected.items()):
@@ -1756,6 +1790,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         "dry_run": bool(args.dry_run),
         "actions": actions,
         "skipped_non_runtime_entries": skipped_unrecognized,
+        "vise_ini_backup": str(ini_backup) if ini_backup is not None else None,
     }
 
     if args.json:
@@ -1770,6 +1805,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         if args.dry_run:
             print("Dry run complete: no files were modified.")
         else:
+            if ini_backup is not None:
+                print(f"Previous vise.ini saved to {ini_backup}")
             print("Install complete. Run 'vise-manage doctor --target ...' to verify.")
             if platform == "linux":
                 print(
@@ -3085,7 +3122,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"vise.ini duplicate key '{dup['key']}' on line {dup['line']} "
                 f"(overrides line {dup['first_line']}: '{dup['first_value']}' -> '{dup['value']}')"
             ),
-            f"Remove the duplicate '{dup['key']}' entry in vise.ini and keep a single definition under [vise].",
+            f"Remove the duplicate '{dup['key']}' entry in vise.ini and keep a single definition.",
+            path=str(ini_path),
+        )
+
+    for ignored in cfg_result.ignored_luau_keys:
+        if ignored["core_key"]:
+            fix = f"Move '{ignored['key']}' under [vise]; [luau] only takes {', '.join(LUAU_LIMIT_BOUNDS)}."
+        elif ignored["suggestion"]:
+            fix = f"Replace '{ignored['key']}' with '{ignored['suggestion']}' under [luau]."
+        else:
+            fix = f"Remove '{ignored['key']}'; [luau] only takes {', '.join(LUAU_LIMIT_BOUNDS)}."
+        add_check(
+            f"config.vise_ini.ignored_luau_key.{ignored['key']}",
+            "warn",
+            f"vise.ini key '{ignored['key']}' on line {ignored['line']} is under [luau], so VISE ignores it",
+            fix,
             path=str(ini_path),
         )
 
@@ -3806,6 +3858,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "errors": cfg_result.errors,
             "duplicate_keys": cfg_result.duplicate_keys,
             "clamped_limits": cfg_result.clamped_limits,
+            "ignored_luau_keys": cfg_result.ignored_luau_keys,
         },
         "profiles": {
             "dir": str(profiles_dir),
@@ -4284,6 +4337,7 @@ def perform_lookup(
     datasets_loaded: List[str] = []
     datasets_missing: List[str] = []
     scored: List[Tuple[Tuple[int, int, int, str], Dict[str, Any]]] = []
+    native_names: List[str] = []
 
     def add_match(tier: int, entry: Dict[str, Any]) -> None:
         sort_key = (
@@ -4441,6 +4495,7 @@ def perform_lookup(
                     continue
                 h_upper = h_raw.upper()
                 seen_native_hashes[h_upper] = True
+                native_names.append(name)
                 disc_item = disc_by_hash.get(h_upper)
                 src = (
                     "profiles/natives.1.0.2.1.json+discovered-unnamed-natives.json"
@@ -4900,6 +4955,7 @@ def perform_lookup(
     scored.sort(key=lambda pair: pair[0])
     total_matches = len(scored)
     results = [item for _, item in scored[:limit]]
+    suggestions = _suggest_native_names(clean_query, native_names) if total_matches == 0 else []
 
     return {
         "schema": "vise.lookup.v1",
@@ -4913,7 +4969,22 @@ def perform_lookup(
         "datasets_loaded": datasets_loaded,
         "datasets_missing": datasets_missing,
         "results": results,
+        "suggestions": suggestions,
     }
+
+
+def _suggest_native_names(query: str, native_names: Sequence[str], limit: int = 5) -> List[str]:
+    """Closest catalog names for a query that matched nothing, with or without NAMESPACE::."""
+    by_lower: Dict[str, str] = {}
+    for full in native_names:
+        by_lower.setdefault(full.lower(), full)
+        by_lower.setdefault(full.split("::", 1)[-1].lower(), full)
+    suggestions: List[str] = []
+    for close in difflib.get_close_matches(query.lower(), list(by_lower), n=limit * 2, cutoff=0.75):
+        full = by_lower[close]
+        if full not in suggestions:
+            suggestions.append(full)
+    return suggestions[:limit]
 
 
 def _format_lookup_table(payload: Dict[str, Any]) -> str:
@@ -4923,6 +4994,8 @@ def _format_lookup_table(payload: Dict[str, Any]) -> str:
         f"kind={payload['kind']} ({payload['returned']} of {payload['total_matches']} match(es))"
     )
     if not results:
+        if payload.get("suggestions"):
+            return header + "\n  No matches found. Did you mean: " + ", ".join(payload["suggestions"]) + "?"
         return header + "\n  No matches found."
 
     rows: List[Tuple[str, str, str, str, str]] = []
