@@ -11,6 +11,7 @@ add_library(vise_offline_core STATIC
     src/interaction_text.cpp
     src/outfit_collections.cpp
     src/vehicle_create.cpp
+    src/timecycle_vars.cpp
     src/inline_hook.cpp
     src/jump_hook.cpp
     src/near_hook.cpp
