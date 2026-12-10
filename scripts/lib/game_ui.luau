@@ -1029,9 +1029,18 @@ local function add_poi_blip(entry: MapEntry): (number?, string?)
     return id, nil
 end
 
+-- MAP::DOES_BLIP_EXIST answers only for blips the calling game script made,
+-- and ticks run under more than one script, so a live blip can read as gone.
+-- MAP::GET_BLIP_COORDS finds a blip by id under any script and gives 0, 0, 0
+-- for one the game does not have; only then is DOES_BLIP_EXIST asked, which
+-- keeps a blip at the origin.
 local function blip_exists(id: number): boolean
     if not vise.native.available() then
         return false
+    end
+    local found, x, y, z = pcall(vise.native.call, "MAP::GET_BLIP_COORDS", "i32->v3", id)
+    if found and (x ~= 0 or y ~= 0 or z ~= 0) then
+        return true
     end
     local ok, alive = pcall(vise.native.call, "MAP::DOES_BLIP_EXIST", "i32->b", id)
     return ok and alive == true
