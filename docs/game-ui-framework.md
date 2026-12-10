@@ -326,6 +326,12 @@ cleared or the game exits; `close_all` clears labels this module set.
 handle>`, plus optional `style` (default `0x85C4987B`), `color`, `sprite` and
 `scale`. `color`/`sprite` are joaat hashes. `remove_blip` passes the id through a
 4-byte buffer because `MAP::REMOVE_BLIP` takes an `i32*` out-ref and zeroes it.
+`MAP::REMOVE_BLIP` only removes a blip the calling game script made, and VISE's
+ticks run under more than one script. A blip the game left in place on the
+tick of the call is tried again on every `GameUI.update` and goes on the next
+tick under the script that made it, so `remove_blip`, `map.remove_poi` and
+`map.clear` answer `true` for it. A script that unloads before that tick
+leaves the blip on the map.
 
 `image` draws through `vise.ui.draw_image` from a `vise.ui.on_hud` /
 `vise.ui.on_menu` callback, not from the tick. `sound` calls `vise.audio.play`.

@@ -5289,7 +5289,8 @@ bool audio_opus_tests()
 // the title does, answer MAP::DOES_BLIP_EXIST and MAP::REMOVE_BLIP only for
 // blips the calling script made, while MAP::GET_BLIP_COORDS answers for any
 // script: a point's blip made under one script stays the only one while ticks
-// run under another, and a blip the title removed comes back.
+// run under another, a blip the title removed comes back, and a point removed
+// under another script loses its blip on a tick of the script that made it.
 struct MapPointsTitle {
     int32_t next_blip = 100;
     uint32_t script = 1u;
@@ -5373,13 +5374,16 @@ bool game_ui_map_points_tests()
 
     CHECK(dir.write("points.luau", R"(
         local GameUI = require("game_ui")
-        local placed = false
+        local point: number? = nil
+        local ticks = 0
         vise.on_tick(function()
             GameUI.update()
-            if not placed then
-                placed = true
-                vise.log("POINT " .. tostring(GameUI.map.poi("Lookout", { 7, 8, 9 }, "custom",
-                    { persist = false })))
+            ticks += 1
+            if point == nil then
+                point = GameUI.map.poi("Lookout", { 7, 8, 9 }, "custom", { persist = false })
+                vise.log("POINT " .. tostring(point))
+            elseif ticks == 120 then
+                vise.log("REMOVED " .. tostring(GameUI.map.remove_poi(point)))
             end
         end)
     )"));
@@ -5410,6 +5414,19 @@ bool game_ui_map_points_tests()
     title.live.clear();
     CHECK(ticks(40));
     CHECK(title.adds == 2 && title.live.size() == 1u);
+
+    // The point is removed on a tick under the script that did not make its
+    // blip: the blip goes on the next tick under the one that did.
+    title.script = 1u;
+    CHECK(ticks(40));
+    CHECK(has_info(host.logs, "REMOVED true"));
+    CHECK(title.live.size() == 1u);
+    title.script = 2u;
+    CHECK(ticks(1));
+    CHECK(title.live.empty());
+    CHECK(ticks(40));
+    CHECK(title.adds == 2 && title.live.empty());
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
     return true;
 }
 
