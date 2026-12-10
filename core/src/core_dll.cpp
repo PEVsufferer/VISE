@@ -3468,9 +3468,11 @@ private:
                                    (g_game_ui.settings_ready ? "ready" : "unavailable"));
 
             if (g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
-                constexpr std::array<uint8_t, 16> asset_prologue = {
+                // 15, not 16: one more byte splits `mov r14, r9`, r14 stays
+                // unset and the resolver faults reading through it.
+                constexpr std::array<uint8_t, 15> asset_prologue = {
                     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
-                    0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1, 0x4D,
+                    0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1,
                 };
                 std::string hook_error;
                 std::atomic<void*> asset_trampoline{nullptr};
