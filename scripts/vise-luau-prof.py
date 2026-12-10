@@ -5,7 +5,7 @@ Pure Python 3 stdlib tool (zero external dependencies) that inspects `.luau`
 scripts or directories (default: `scripts/`) and performs four static passes:
 
   1. Watcher size & headroom budget:
-     Exact byte size vs. VISE's 65,536 B (64 KiB) watcher cap + headroom %.
+     Exact byte size vs. VISE's 262,144 B (256 KiB) source cap + headroom %.
   2. Native call inventory & hotspot analysis:
      Resolves every `vise.native.call`, `vise.native.resolve`, and `VISE::*`
      invocation against `profiles/natives.1.0.2.1.json` (plus VISE built-in
@@ -41,8 +41,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_NATIVES_PATH = REPO_ROOT / "profiles" / "natives.1.0.2.1.json"
 DEFAULT_SCRIPTS_DIR = REPO_ROOT / "scripts"
 
-# Authoritative VISE Luau runtime defaults (plugins/luau/src/luau_config.hpp)
-WATCHER_CAP_BYTES = 64 * 1024  # 65,536 bytes
+# Authoritative VISE Luau runtime default (plugins/luau/src/luau_config.hpp
+# default_max_source_bytes).
+WATCHER_CAP_BYTES = 256 * 1024  # 262,144 bytes
 MAX_REQUIRE_DEPTH = 16
 DEFAULT_WARN_HEADROOM_PCT = 10.0
 
@@ -66,6 +67,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
     "VISE::_CLEAR_TEXT_LABEL": {
         "name": "VISE::_CLEAR_TEXT_LABEL",
         "hash": "0x5649534554584C30",
+        "signature": "u32->b",
+    },
+    "VISE::_ADD_TEXT_MESSAGE": {
+        "name": "VISE::_ADD_TEXT_MESSAGE",
+        "hash": "0x5649534554584D31",
         "signature": "u32->b",
     },
 }

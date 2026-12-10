@@ -39,7 +39,12 @@ inline bool utf8_to_path(std::string_view utf8, std::filesystem::path& out)
     u8.reserve(utf8.size());
     for (char ch : utf8)
         u8.push_back(static_cast<char8_t>(static_cast<unsigned char>(ch)));
-    out = std::filesystem::path(std::move(u8));
+    try {
+        out = std::filesystem::path(std::move(u8));
+    } catch (const std::system_error&) {
+        out.clear();
+        return false;
+    }
     return true;
 }
 

@@ -846,7 +846,9 @@ bool natives()
         CHECK(host.queue(trainer_on) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
-        CHECK(host.logs.info_count == trainer_before + 1);
+        // Reload runs the previous script's on_unload (one info line) before
+        // the new script's first tick logs the clock line.
+        CHECK(host.logs.info_count == trainer_before + 2);
         CHECK(host.logs.last() == "vise_trainer: clock=14:35 | pos=(123.50, -45.25, 18.75)");
 
         host.plugin.stop();

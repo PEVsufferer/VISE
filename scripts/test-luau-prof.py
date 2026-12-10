@@ -326,7 +326,8 @@ class TestLiveRepoSmokeRun(unittest.TestCase):
 
         by_path = {s["path"]: s for s in data["scripts"]}
         self.assertIn("lib/vise_helpers.luau", by_path)
-        self.assertEqual(by_path["lib/vise_helpers.luau"]["budget"]["status"], "tight")
+        self.assertEqual(by_path["lib/vise_helpers.luau"]["budget"]["status"], "ok")
+        self.assertLessEqual(by_path["lib/vise_helpers.luau"]["budget"]["size_bytes"], 262144)
         self.assertIn("examples/gravity_sandbox.luau", by_path)
         self.assertTrue(by_path["examples/gravity_sandbox.luau"]["hygiene"]["has_on_unload"])
         self.assertEqual(by_path["examples/gravity_sandbox.luau"]["hygiene"]["score"], 100)
