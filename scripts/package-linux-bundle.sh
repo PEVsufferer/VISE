@@ -79,13 +79,13 @@ resolve_path() {
     esac
 
     if [ -d "$candidate" ]; then
-        (cd "$candidate" && pwd -P)
+        (cd -- "$candidate" && pwd -P)
     else
         local parent base abs_parent
-        parent="$(dirname "$candidate")"
-        base="$(basename "$candidate")"
+        parent="$(dirname -- "$candidate")"
+        base="$(basename -- "$candidate")"
         if [ -d "$parent" ]; then
-            abs_parent="$(cd "$parent" && pwd -P)"
+            abs_parent="$(cd -- "$parent" && pwd -P)"
             printf '%s/%s' "${abs_parent%/}" "$base"
         else
             printf '%s' "$candidate"
@@ -139,7 +139,7 @@ verify_elf64_x86_64() {
 
     if command -v file >/dev/null 2>&1; then
         local finfo
-        finfo="$(file -b "$file_path" 2>&1)" || die "file(1) failed on $label ('$file_path'): $finfo"
+        finfo="$(file -Lb "$file_path" 2>&1)" || die "file(1) failed on $label ('$file_path'): $finfo"
         printf '%s\n' "$finfo" | grep -Eq 'ELF 64-bit LSB (shared object|pie executable), x86-64' \
             || die "$label failed ELF64 x86-64 verification: $finfo"
         checked=1
@@ -214,6 +214,11 @@ if [[ "$VERSION" =~ ^v[0-9] ]]; then
 fi
 if [[ ! "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
     die "Invalid --version '$VERSION': expected 1-64 characters from [0-9A-Za-z._-]."
+fi
+
+[ -n "$BUILD_DIR" ] || die "Invalid --build-dir: path must not be empty."
+if [ -n "${SOURCE_DATE_EPOCH:-}" ] && [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+    die "Invalid SOURCE_DATE_EPOCH '${SOURCE_DATE_EPOCH}': expected a non-negative integer."
 fi
 
 BUILD_ROOT="$(resolve_path "$BUILD_DIR" "$REPO_ROOT")"
@@ -352,9 +357,9 @@ copy_elf() {
     local src="$1"
     local rel="$2"
     verify_elf64_x86_64 "$src" "Source binary '${rel}'"
-    mkdir -p "$(dirname "${BUNDLE_ROOT}/${rel}")"
-    cp "$src" "${BUNDLE_ROOT}/${rel}"
-    chmod 0755 "${BUNDLE_ROOT}/${rel}"
+    mkdir -p -- "$(dirname -- "${BUNDLE_ROOT}/${rel}")"
+    cp -L -- "$src" "${BUNDLE_ROOT}/${rel}"
+    chmod 0755 -- "${BUNDLE_ROOT}/${rel}"
     ELF_BINARIES+=("$rel")
 }
 
@@ -362,9 +367,9 @@ copy_data() {
     local src="$1"
     local rel="$2"
     local dest="${BUNDLE_ROOT}/${rel}"
-    mkdir -p "$(dirname "$dest")"
-    cp "$src" "$dest"
-    chmod 0644 "$dest"
+    mkdir -p -- "$(dirname -- "$dest")"
+    cp -L -- "$src" "$dest"
+    chmod 0644 -- "$dest"
 }
 
 BUNDLED_PLUGINS=()
@@ -469,11 +474,21 @@ PAYLOAD_LIST="${WORK_DIR}/payload_files.txt"
     find . -type f | sed 's|^\./||' | LC_ALL=C sort > "$EXPECTED_LIST"
 )
 
-mkdir -p "$OUT_ROOT"
-TEMP_ARCHIVE="${ARCHIVE_PATH}.tmp.$$"
-rm -f "$TEMP_ARCHIVE"
+mkdir -p -- "$OUT_ROOT"
+TEMP_ARCHIVE="$(mktemp "${OUT_ROOT}/.${BUNDLE_NAME}.tar.gz.tmp.XXXXXX")"
 
-tar -C "$STAGE_DIR" -czf "$TEMP_ARCHIVE" "$BUNDLE_NAME"
+ARCHIVE_MTIME="${SOURCE_DATE_EPOCH:-0}"
+if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+    tar -C "$STAGE_DIR" \
+        --sort=name \
+        --owner=0 \
+        --group=0 \
+        --numeric-owner \
+        --mtime="@${ARCHIVE_MTIME}" \
+        -cf - "$BUNDLE_NAME" | gzip -n > "$TEMP_ARCHIVE"
+else
+    tar -C "$STAGE_DIR" -cf - "$BUNDLE_NAME" | gzip -n > "$TEMP_ARCHIVE"
+fi
 
 # Validate archive SHA-256, extracted inventory, SHA256SUMS.txt, and ELF64 headers.
 ARCHIVE_SHA256="$(sha256_of_file "$TEMP_ARCHIVE")"
@@ -508,7 +523,7 @@ for elf_rel in "${ELF_BINARIES[@]}"; do
     verify_elf64_x86_64 "${EXTRACTED_ROOT}/${elf_rel}" "Packaged binary '${elf_rel}'"
 done
 
-mv -f "$TEMP_ARCHIVE" "$ARCHIVE_PATH"
+mv -f -- "$TEMP_ARCHIVE" "$ARCHIVE_PATH"
 TEMP_ARCHIVE=""
 
 FINAL_ARCHIVE_SHA256="$(sha256_of_file "$ARCHIVE_PATH")"
