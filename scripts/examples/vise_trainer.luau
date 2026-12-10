@@ -1,6 +1,6 @@
 -- VISE GTA VI showcase trainer using ABI 1.1 native bindings and edge-triggered hotkeys.
 -- Safe in offline hosts: logs a single notice and stays idle when natives are unavailable.
--- Hotkeys:
+-- Hotkeys (they do nothing until you turn them on in SETTINGS below):
 --   F4       : Log live clock and player coordinates
 --   F5       : Toggle player invincibility (godmode)
 --   F6       : Toggle never-wanted + police ignore
@@ -11,6 +11,13 @@
 --   F11      : Toggle infinite ammo & clip
 --   PageUp   : Boost current vehicle forward speed
 --   PageDown : Toggle slow-motion time scale (0.3x / 1.0x)
+
+-- Settings: change them here and save; VISE reloads the script by itself.
+local SETTINGS = {
+    -- The hotkeys above stay off until this is true, so a copy of every example in
+    -- scripts\ can't lift the player or slow the game when a key is pressed.
+    hotkeys = false,
+}
 
 local VK_PAGEUP   = 0x21
 local VK_PAGEDOWN = 0x22
@@ -273,8 +280,15 @@ vise.on_tick(function()
     if not initialized then
         initialized = true
         log_status()
-    elseif key_pressed(VK_F4) then
+        if not SETTINGS.hotkeys then
+            vise.log("vise_trainer: hotkeys off; set hotkeys = true at the top of vise_trainer.luau to use them")
+        end
+    elseif SETTINGS.hotkeys and key_pressed(VK_F4) then
         log_status()
+    end
+
+    if not SETTINGS.hotkeys then
+        return
     end
 
     if key_pressed(VK_F5) then

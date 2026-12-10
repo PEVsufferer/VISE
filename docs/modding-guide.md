@@ -89,7 +89,7 @@ VISE ships [`scripts/lib/vise_helpers.luau`](../scripts/lib/vise_helpers.luau) (
 | [`world_director.luau`](../scripts/examples/world_director.luau) | Weather, Clock, Slow-Mo, Rain/Wind, Lightning, and City Blackout studio panel + status bar |
 | [`vehicle_sandbox.luau`](../scripts/examples/vehicle_sandbox.luau) | Smooth Nitro Boost (`Hold E`), Instant Repair & Wash (`F5`), Auto-Flip, and pure-Luau Digital Speedometer HUD |
 | [`ped_companions.luau`](../scripts/examples/ped_companions.luau) | Combat Aura, Peacekeeper (Police Ignore / Friendly), Clear Nearby Threats, hostile radar, and Nearest Road Teleport |
-| [`vise_trainer.luau`](../scripts/examples/vise_trainer.luau) | All-in-one hotkey trainer (Godmode, Never Wanted, Infinite Ammo, Waypoint TP, Vehicle Boost/Repair, Clock, Slow-Mo) |
+| [`vise_trainer.luau`](../scripts/examples/vise_trainer.luau) | All-in-one hotkey trainer (Godmode, Never Wanted, Infinite Ammo, Waypoint TP, Vehicle Boost/Repair, Clock, Slow-Mo); hotkeys off until `hotkeys = true` at its top |
 | [`custom_hud_example.luau`](../scripts/examples/custom_hud_example.luau) | Custom-styled *Neon Dusk* floating `vise.ui.on_menu` window paired with a screen-space telemetry HUD |
 | [`heartbeat.luau`](../scripts/examples/heartbeat.luau) & [`state_machine.luau`](../scripts/examples/state_machine.luau) | Minimal `WAIT(ms)` coroutine, `dt` accumulator, and multi-handler state-machine references |
 
