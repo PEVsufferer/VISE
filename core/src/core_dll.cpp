@@ -3980,6 +3980,14 @@ private:
                     luau_ui_bridge.pop_font = imgui_bridge.pop_font;
                     luau_ui_bridge.measure_text = imgui_bridge.measure_text;
                     luau_ui_bridge.draw_text_ex = imgui_bridge.draw_text_ex;
+                    luau_ui_bridge.create_canvas = imgui_bridge.create_canvas;
+                    luau_ui_bridge.update_canvas = imgui_bridge.update_canvas;
+                    luau_ui_bridge.draw_canvas = imgui_bridge.draw_canvas;
+                    luau_ui_bridge.destroy_canvas = imgui_bridge.destroy_canvas;
+                    luau_ui_bridge.get_viewport_size = imgui_bridge.get_viewport_size;
+                    luau_ui_bridge.push_clip_rect = imgui_bridge.push_clip_rect;
+                    luau_ui_bridge.pop_clip_rect = imgui_bridge.pop_clip_rect;
+                    luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
                         luau_ui_bound = true;
                         overlay.set_hud_fn([&overlay, luau_dispatch_ui]() {
@@ -4370,6 +4378,24 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void)
 {
     return g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE
         ? g_reloadable_plugins.load(std::memory_order_relaxed) : 0u;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size)
+{
+    if (out_bridge == nullptr || bridge_size < sizeof(uint32_t))
+        return 0;
+#ifdef _WIN32
+    auto bridge = vise::core::make_imgui_ui_draw_bridge();
+    const uint32_t copy_size =
+        bridge_size < sizeof(bridge) ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
+    bridge.size = copy_size;
+    std::memcpy(out_bridge, &bridge, copy_size);
+    return 1;
+#else
+    (void)out_bridge;
+    (void)bridge_size;
+    return 0;
+#endif
 }
 
 } // extern "C"

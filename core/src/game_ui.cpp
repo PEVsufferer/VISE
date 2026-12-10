@@ -5057,6 +5057,66 @@ vise_status_t VISE_CALL api_phone_picture_set(void* ctx, uint64_t picture_key) n
     return VISE_ERR_NOT_SUPPORTED;
 }
 
+vise_status_t VISE_CALL api_phone_is_open(void* ctx, int32_t* out_open) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || !out_open)
+        return VISE_ERR_INVALID_ARG;
+    *out_open = (runtime->phone_home.load(std::memory_order_acquire) != 0u) ? 1 : 0;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_screen_rect(
+    void* ctx,
+    float* out_x,
+    float* out_y,
+    float* out_w,
+    float* out_h) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || !out_x || !out_y || !out_w || !out_h)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t xb = runtime->phone_screen_x_bits.load(std::memory_order_acquire);
+    const uint32_t yb = runtime->phone_screen_y_bits.load(std::memory_order_acquire);
+    const uint32_t wb = runtime->phone_screen_w_bits.load(std::memory_order_acquire);
+    const uint32_t hb = runtime->phone_screen_h_bits.load(std::memory_order_acquire);
+    std::memcpy(out_x, &xb, sizeof(float));
+    std::memcpy(out_y, &yb, sizeof(float));
+    std::memcpy(out_w, &wb, sizeof(float));
+    std::memcpy(out_h, &hb, sizeof(float));
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_set_screen_rect(
+    void* ctx,
+    float x,
+    float y,
+    float w,
+    float h) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+        x < 0.0f || y < 0.0f || w <= 0.0f || h <= 0.0f ||
+        x + w > 1.0001f || y + h > 1.0001f) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    uint32_t xb = 0u;
+    uint32_t yb = 0u;
+    uint32_t wb = 0u;
+    uint32_t hb = 0u;
+    std::memcpy(&xb, &x, sizeof(float));
+    std::memcpy(&yb, &y, sizeof(float));
+    std::memcpy(&wb, &w, sizeof(float));
+    std::memcpy(&hb, &h, sizeof(float));
+    runtime->phone_screen_x_bits.store(xb, std::memory_order_release);
+    runtime->phone_screen_y_bits.store(yb, std::memory_order_release);
+    runtime->phone_screen_w_bits.store(wb, std::memory_order_release);
+    runtime->phone_screen_h_bits.store(hb, std::memory_order_release);
+    return VISE_OK;
+}
+
 vise_status_t VISE_CALL api_pause_row_add(void* ctx, const char* label, uint32_t* out_id) noexcept
 {
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
@@ -6479,6 +6539,9 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.picture_load = &api_picture_load;
     api.picture_release = &api_picture_release;
     api.picture_bind = &api_picture_bind;
+    api.phone_is_open = &api_phone_is_open;
+    api.phone_screen_rect = &api_phone_screen_rect;
+    api.phone_set_screen_rect = &api_phone_set_screen_rect;
     return &api;
 }
 

@@ -282,6 +282,11 @@ struct GameUiRuntime {
     bool radio_registry_ok = false; // audRadioAudioEntity symbols verified
     uint32_t radio_published = 0u;  // registry slots replaced by our stations
 
+    std::atomic<uint32_t> phone_screen_x_bits{0x3F466666u}; // 0.775f
+    std::atomic<uint32_t> phone_screen_y_bits{0x3EE3D70Au}; // 0.445f
+    std::atomic<uint32_t> phone_screen_w_bits{0x3E333333u}; // 0.175f
+    std::atomic<uint32_t> phone_screen_h_bits{0x3EF851ECu}; // 0.485f
+
     std::array<char, 768> status_text{};
     uint32_t status_hud_verified = 0u;
     uint32_t status_hud_missing = 0u;

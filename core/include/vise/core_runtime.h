@@ -83,6 +83,10 @@ VISE_CORE_API int VISE_CALL vise_core_reload_plugin(const char* name_or_path);
 /* Snapshot of eligible native plugins, including quarantined generations. */
 VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void);
 
+/* Copies the host's ImGui/Canvas UI draw bridge (ViseUiDrawBridge) into
+ * `out_bridge` up to `bridge_size` bytes. Returns 1 on success, 0 on error. */
+VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size);
+
 #ifdef __cplusplus
 }
 #endif

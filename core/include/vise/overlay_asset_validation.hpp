@@ -19,8 +19,53 @@ inline constexpr std::size_t kMaxAssetRelativePathBytes = 1024u;
 inline constexpr uint64_t kMaxFontFileBytes = 32ull * 1024ull * 1024ull;
 inline constexpr uint32_t kMaxOverlayImageDim = 4096u;
 inline constexpr uint64_t kMaxOverlayImagePixels = 16ull * 1024ull * 1024ull;
+inline constexpr uint32_t kMaxLiveCanvasDim = 1024u;
+inline constexpr uint64_t kMaxLiveCanvasPixels = 1024ull * 1024ull;
+inline constexpr std::size_t kMaxLiveCanvases = 16u;
 inline constexpr float kMinFontSizePx = 6.0f;
 inline constexpr float kMaxFontSizePx = 128.0f;
+
+inline bool validate_live_canvas_dimensions(uint32_t width, uint32_t height) noexcept
+{
+    if (width == 0u || height == 0u ||
+        width > kMaxLiveCanvasDim || height > kMaxLiveCanvasDim) {
+        return false;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    return pixels > 0u && pixels <= kMaxLiveCanvasPixels;
+}
+
+inline bool validate_live_canvas_update(uint32_t width,
+                                        uint32_t height,
+                                        std::size_t byte_len,
+                                        uint32_t stride_bytes,
+                                        uint32_t& out_effective_stride) noexcept
+{
+    out_effective_stride = 0u;
+    if (!validate_live_canvas_dimensions(width, height))
+        return false;
+    const uint64_t tight_row = static_cast<uint64_t>(width) * 4ull;
+    const uint64_t stride = (stride_bytes == 0u) ? tight_row : static_cast<uint64_t>(stride_bytes);
+    if (stride < tight_row || stride > static_cast<uint64_t>(kMaxLiveCanvasDim) * 16ull)
+        return false;
+    const uint64_t required =
+        stride * static_cast<uint64_t>(height - 1u) + tight_row;
+    if (required > static_cast<uint64_t>(byte_len))
+        return false;
+    out_effective_stride = static_cast<uint32_t>(stride);
+    return true;
+}
+
+inline bool validate_normalized_rect(float x, float y, float w, float h) noexcept
+{
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h))
+        return false;
+    if (x < 0.0f || y < 0.0f || w <= 0.0f || h <= 0.0f)
+        return false;
+    if (x + w > 1.0001f || y + h > 1.0001f)
+        return false;
+    return true;
+}
 
 inline bool are_finite_floats(std::initializer_list<float> values) noexcept
 {

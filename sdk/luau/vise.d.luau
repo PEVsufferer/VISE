@@ -7425,6 +7425,47 @@ type ViseUiApi = {
     pop_font: () -> (),
     -- Measures text in pixels. font_id nil or 0 uses the active font. 0, 0 when unavailable.
     measure_text: (text: string, font_id: number?) -> (number, number),
+    -- Creates a live streaming RGBA8 texture canvas (1..1024 per axis, up to 16 active).
+    -- Returns a positive integer handle, or nil when unavailable or over limit.
+    -- Safe at top level, on tick, and in UI callbacks; auto-destroyed on script reload/unload.
+    canvas_create: (width: number, height: number) -> number?,
+    -- Streams RGBA8 pixel bytes from a Luau buffer into a live canvas owned by this script.
+    -- Optional stride_bytes defaults to tightly packed width * 4. Safe from tick or UI callbacks.
+    canvas_update: (id: number, pixels: buffer, stride_bytes: number?) -> boolean,
+    -- Draws a live canvas owned by this script onto the HUD overlay (requires active UI callback).
+    -- Optional RGBA tint channels default to (1, 1, 1, 1).
+    canvas_draw: (
+        id: number,
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        r: number?,
+        g: number?,
+        b: number?,
+        a: number?
+    ) -> boolean,
+    -- Destroys a live canvas owned by this script immediately.
+    canvas_destroy: (id: number) -> boolean,
+    -- Returns the current overlay viewport dimensions (width, height) in pixels, or (0, 0) offline.
+    viewport_size: () -> (number, number),
+    -- Pushes a scissor clip rectangle onto the active HUD draw list (auto-balanced on exit/error).
+    push_clip_rect: (x: number, y: number, w: number, h: number) -> (),
+    -- Pops one scissor clip rectangle pushed by this callback.
+    pop_clip_rect: () -> (),
+    -- Draws an outlined screen-space rectangle on the HUD overlay.
+    draw_rect_outline: (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        r: number,
+        g: number,
+        b: number,
+        a: number,
+        rounding: number?,
+        thickness: number?
+    ) -> (),
 }
 
 type ViseVersionInfo = {
@@ -7468,6 +7509,12 @@ type ViseGameUiPhoneApi = {
     feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
     wallpaper_set: (picture_key: ViseGameUiKey) -> (boolean, string?),
     picture_set: (picture_key: ViseGameUiKey) -> (boolean, string?),
+    -- Returns true while the in-game phone home screen is currently open (safe on UI & tick threads).
+    is_open: () -> boolean,
+    -- Returns normalized (0..1) phone screen rect (x, y, w, h), or nil when bridge is unavailable.
+    screen_rect: () -> (number?, number?, number?, number?),
+    -- Updates the normalized (0..1) phone screen rect calibration for custom resolutions/aspect ratios.
+    set_screen_rect: (x: number, y: number, w: number, h: number) -> (boolean, string?),
 }
 
 type ViseGameUiPauseApi = {

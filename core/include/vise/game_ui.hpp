@@ -244,6 +244,23 @@ typedef struct vise_gameui_api_v1 {
         void* ctx,
         uint64_t asset_key,
         uint64_t picture_key);
+
+    /* Appended phone state & screen-rect queries (safe from both script and
+     * render/UI threads). Callers with older tables must check
+     * size >= offsetof(field) + sizeof(field). */
+    vise_status_t (VISE_CALL* phone_is_open)(void* ctx, int32_t* out_open);
+    vise_status_t (VISE_CALL* phone_screen_rect)(
+        void* ctx,
+        float* out_x,
+        float* out_y,
+        float* out_w,
+        float* out_h);
+    vise_status_t (VISE_CALL* phone_set_screen_rect)(
+        void* ctx,
+        float x,
+        float y,
+        float w,
+        float h);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

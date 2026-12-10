@@ -66,6 +66,7 @@ constexpr std::size_t log_length = 256;
 constexpr std::size_t max_native_name_in_error = 128;
 constexpr int color_stack_limit = 64;
 constexpr int font_stack_limit = 32;
+constexpr int clip_stack_limit = 32;
 constexpr std::size_t max_event_name_bytes = 128;
 constexpr std::size_t max_event_subs_per_script = 64;
 constexpr std::size_t max_event_emit_depth = 8;
@@ -834,6 +835,7 @@ public:
 
     ~Script() noexcept
     {
+        release_owned_canvases();
         if (event_bus_)
             event_bus_->unsubscribe_owner(this);
     }
@@ -976,6 +978,14 @@ private:
     static int ui_push_font(lua_State*);
     static int ui_pop_font(lua_State*);
     static int ui_measure_text(lua_State*);
+    static int ui_canvas_create(lua_State*);
+    static int ui_canvas_update(lua_State*);
+    static int ui_canvas_draw(lua_State*);
+    static int ui_canvas_destroy(lua_State*);
+    static int ui_viewport_size(lua_State*);
+    static int ui_push_clip_rect(lua_State*);
+    static int ui_pop_clip_rect(lua_State*);
+    static int ui_draw_rect_outline(lua_State*);
     static int gameui_available(lua_State*);
     static int gameui_status(lua_State*);
     static int gameui_notice(lua_State*);
@@ -999,6 +1009,9 @@ private:
     static int gameui_phone_feed_post(lua_State*);
     static int gameui_phone_wallpaper_set(lua_State*);
     static int gameui_phone_picture_set(lua_State*);
+    static int gameui_phone_is_open(lua_State*);
+    static int gameui_phone_screen_rect(lua_State*);
+    static int gameui_phone_set_screen_rect(lua_State*);
     static int gameui_pause_row_add(lua_State*);
     static int gameui_pause_row_remove(lua_State*);
     static int gameui_settings_section_add(lua_State*);
@@ -1024,6 +1037,7 @@ private:
     int schedule_timer(lua_State* vm, double delay_ms, double interval_ms, bool repeating);
     void compact_timers() noexcept;
     void run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& bridge);
+    void release_owned_canvases() noexcept;
     void release_thread(Handler& handler);
     void report(lua_State* vm, std::string_view phase);
     void reset_execution() noexcept;
@@ -1058,6 +1072,9 @@ private:
     int color_stack_floor_ = 0;
     int font_stack_depth_ = 0;
     int font_stack_floor_ = 0;
+    int clip_stack_depth_ = 0;
+    int clip_stack_floor_ = 0;
+    std::vector<uint32_t> owned_canvases_;
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
@@ -1344,7 +1361,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "menu");
 
-    lua_createtable(vm, 0, 21);
+    lua_createtable(vm, 0, 29);
     lua_pushcfunction(vm, ui_available, "vise.ui.available");
     lua_setfield(vm, -2, "available");
     lua_pushcfunction(vm, ui_on_menu, "vise.ui.on_menu");
@@ -1387,6 +1404,22 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "pop_font");
     lua_pushcfunction(vm, ui_measure_text, "vise.ui.measure_text");
     lua_setfield(vm, -2, "measure_text");
+    lua_pushcfunction(vm, ui_canvas_create, "vise.ui.canvas_create");
+    lua_setfield(vm, -2, "canvas_create");
+    lua_pushcfunction(vm, ui_canvas_update, "vise.ui.canvas_update");
+    lua_setfield(vm, -2, "canvas_update");
+    lua_pushcfunction(vm, ui_canvas_draw, "vise.ui.canvas_draw");
+    lua_setfield(vm, -2, "canvas_draw");
+    lua_pushcfunction(vm, ui_canvas_destroy, "vise.ui.canvas_destroy");
+    lua_setfield(vm, -2, "canvas_destroy");
+    lua_pushcfunction(vm, ui_viewport_size, "vise.ui.viewport_size");
+    lua_setfield(vm, -2, "viewport_size");
+    lua_pushcfunction(vm, ui_push_clip_rect, "vise.ui.push_clip_rect");
+    lua_setfield(vm, -2, "push_clip_rect");
+    lua_pushcfunction(vm, ui_pop_clip_rect, "vise.ui.pop_clip_rect");
+    lua_setfield(vm, -2, "pop_clip_rect");
+    lua_pushcfunction(vm, ui_draw_rect_outline, "vise.ui.draw_rect_outline");
+    lua_setfield(vm, -2, "draw_rect_outline");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "ui");
 
@@ -1424,7 +1457,7 @@ int Script::install_api(lua_State* vm)
     lua_pushcfunction(vm, gameui_page_poll, "vise.gameui.page_poll");
     lua_setfield(vm, -2, "page_poll");
 
-    lua_createtable(vm, 0, 7);
+    lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
     lua_setfield(vm, -2, "app_add");
     lua_pushcfunction(vm, gameui_phone_app_remove, "vise.gameui.phone.app_remove");
@@ -1439,6 +1472,12 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "wallpaper_set");
     lua_pushcfunction(vm, gameui_phone_picture_set, "vise.gameui.phone.picture_set");
     lua_setfield(vm, -2, "picture_set");
+    lua_pushcfunction(vm, gameui_phone_is_open, "vise.gameui.phone.is_open");
+    lua_setfield(vm, -2, "is_open");
+    lua_pushcfunction(vm, gameui_phone_screen_rect, "vise.gameui.phone.screen_rect");
+    lua_setfield(vm, -2, "screen_rect");
+    lua_pushcfunction(vm, gameui_phone_set_screen_rect, "vise.gameui.phone.set_screen_rect");
+    lua_setfield(vm, -2, "set_screen_rect");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "phone");
 
@@ -2537,6 +2576,7 @@ int Script::ui_window(lua_State* vm)
 
     const int depth_after_bg = self.color_stack_depth_;
     const int font_depth_before_window = self.font_stack_depth_;
+    const int clip_depth_before_window = self.clip_stack_depth_;
     const int open =
         bridge.begin_window ? bridge.begin_window(bridge.ctx, title, x, y, w, h, flags) : 0;
 
@@ -2544,12 +2584,26 @@ int Script::ui_window(lua_State* vm)
     if (open != 0) {
         const int saved_floor = self.color_stack_floor_;
         const int saved_font_floor = self.font_stack_floor_;
+        const int saved_clip_floor = self.clip_stack_floor_;
         self.color_stack_floor_ = depth_after_bg;
         self.font_stack_floor_ = font_depth_before_window;
+        self.clip_stack_floor_ = clip_depth_before_window;
         lua_pushvalue(vm, 2);
         status = lua_pcall(vm, 0, 0, 0);
         self.color_stack_floor_ = saved_floor;
         self.font_stack_floor_ = saved_font_floor;
+        self.clip_stack_floor_ = saved_clip_floor;
+    }
+
+    if (self.clip_stack_depth_ > clip_depth_before_window) {
+        const int leaked_clips = self.clip_stack_depth_ - clip_depth_before_window;
+        if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, pop_clip_rect),
+                          sizeof(bridge.pop_clip_rect)) &&
+            bridge.pop_clip_rect != nullptr) {
+            for (int i = 0; i < leaked_clips; ++i)
+                bridge.pop_clip_rect(bridge.ctx);
+        }
+        self.clip_stack_depth_ = clip_depth_before_window;
     }
 
     if (self.font_stack_depth_ > font_depth_before_window) {
@@ -3065,6 +3119,7 @@ void Script::unload(UnloadReason reason)
 
     in_tick_event_ = prev_in_tick_event;
     storage_frozen_ = false;
+    release_owned_canvases();
     stop_script_audio();
 }
 
@@ -3116,6 +3171,21 @@ void Script::pump_gameui_settings()
     }
 }
 
+void Script::release_owned_canvases() noexcept
+{
+    if (owned_canvases_.empty())
+        return;
+    const vise_luau_ui_bridge_v1* bridge = bound_ui_bridge();
+    if (bridge != nullptr &&
+        ui_bridge_has(*bridge, offsetof(vise_luau_ui_bridge_v1, destroy_canvas),
+                      sizeof(bridge->destroy_canvas)) &&
+        bridge->destroy_canvas != nullptr) {
+        for (uint32_t id : owned_canvases_)
+            bridge->destroy_canvas(bridge->ctx, id);
+    }
+    owned_canvases_.clear();
+}
+
 void Script::run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& bridge)
 {
     if (handler_ref == LUA_NOREF)
@@ -3129,6 +3199,8 @@ void Script::run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& brid
     color_stack_floor_ = 0;
     font_stack_depth_ = 0;
     font_stack_floor_ = 0;
+    clip_stack_depth_ = 0;
+    clip_stack_floor_ = 0;
 
     lua_getref(vm, handler_ref);
     const int status = lua_pcall(vm, 0, 0, 0);
@@ -3145,6 +3217,15 @@ void Script::run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& brid
     }
     font_stack_depth_ = 0;
     font_stack_floor_ = 0;
+    if (clip_stack_depth_ > 0 &&
+        ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, pop_clip_rect),
+                      sizeof(bridge.pop_clip_rect)) &&
+        bridge.pop_clip_rect != nullptr) {
+        for (int i = 0; i < clip_stack_depth_; ++i)
+            bridge.pop_clip_rect(bridge.ctx);
+    }
+    clip_stack_depth_ = 0;
+    clip_stack_floor_ = 0;
     ui_bridge_active_ = nullptr;
 
     if (status != LUA_OK) {
@@ -3608,6 +3689,213 @@ int Script::ui_measure_text(lua_State* vm)
     return 2;
 }
 
+int Script::ui_canvas_create(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double w_num = luaL_checknumber(vm, 1);
+    const double h_num = luaL_checknumber(vm, 2);
+    if (!std::isfinite(w_num) || std::trunc(w_num) != w_num || w_num < 1.0 || w_num > 4294967295.0)
+        luaL_argerror(vm, 1, "canvas width must be a positive integer");
+    if (!std::isfinite(h_num) || std::trunc(h_num) != h_num || h_num < 1.0 || h_num > 4294967295.0)
+        luaL_argerror(vm, 2, "canvas height must be a positive integer");
+
+    const vise_luau_ui_bridge_v1* bridge = self.bound_ui_bridge();
+    if (bridge == nullptr ||
+        !ui_bridge_has(*bridge, offsetof(vise_luau_ui_bridge_v1, create_canvas),
+                       sizeof(bridge->create_canvas)) ||
+        bridge->create_canvas == nullptr) {
+        lua_pushnil(vm);
+        return 1;
+    }
+
+    const uint32_t handle = bridge->create_canvas(
+        bridge->ctx, static_cast<uint32_t>(w_num), static_cast<uint32_t>(h_num));
+    if (handle == 0u) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    self.owned_canvases_.push_back(handle);
+    lua_pushnumber(vm, static_cast<double>(handle));
+    return 1;
+}
+
+int Script::ui_canvas_update(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double id_num = luaL_checknumber(vm, 1);
+    if (!std::isfinite(id_num) || std::trunc(id_num) != id_num || id_num < 1.0 ||
+        id_num > 4294967295.0) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto id = static_cast<uint32_t>(id_num);
+
+    std::size_t byte_len = 0u;
+    const void* pixels = luaL_checkbuffer(vm, 2, &byte_len);
+    uint32_t stride = 0u;
+    if (!lua_isnoneornil(vm, 3)) {
+        const double stride_num = luaL_checknumber(vm, 3);
+        if (!std::isfinite(stride_num) || std::trunc(stride_num) != stride_num ||
+            stride_num < 0.0 || stride_num > 4294967295.0) {
+            luaL_argerror(vm, 3, "canvas stride must be a non-negative integer");
+        }
+        stride = static_cast<uint32_t>(stride_num);
+    }
+
+    const bool owned = std::find(self.owned_canvases_.begin(), self.owned_canvases_.end(), id) !=
+                       self.owned_canvases_.end();
+    const vise_luau_ui_bridge_v1* bridge = self.bound_ui_bridge();
+    if (!owned || pixels == nullptr || byte_len == 0u || bridge == nullptr ||
+        !ui_bridge_has(*bridge, offsetof(vise_luau_ui_bridge_v1, update_canvas),
+                       sizeof(bridge->update_canvas)) ||
+        bridge->update_canvas == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+
+    const int ok = bridge->update_canvas(
+        bridge->ctx, id, static_cast<const uint8_t*>(pixels), byte_len, stride);
+    lua_pushboolean(vm, ok != 0 ? 1 : 0);
+    return 1;
+}
+
+int Script::ui_canvas_draw(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto& bridge = self.require_ui_bridge(vm, "canvas_draw");
+    const double id_num = luaL_checknumber(vm, 1);
+    if (!std::isfinite(id_num) || std::trunc(id_num) != id_num || id_num < 1.0 ||
+        id_num > 4294967295.0) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto id = static_cast<uint32_t>(id_num);
+    const float x = check_finite_float(vm, 2, "canvas_draw x must be finite");
+    const float y = check_finite_float(vm, 3, "canvas_draw y must be finite");
+    const float w = check_finite_float(vm, 4, "canvas_draw w must be finite");
+    const float h = check_finite_float(vm, 5, "canvas_draw h must be finite");
+    const float r = opt_finite_float(vm, 6, 1.0f, "canvas_draw r must be finite");
+    const float g = opt_finite_float(vm, 7, 1.0f, "canvas_draw g must be finite");
+    const float b = opt_finite_float(vm, 8, 1.0f, "canvas_draw b must be finite");
+    const float a = opt_finite_float(vm, 9, 1.0f, "canvas_draw a must be finite");
+
+    const bool owned = std::find(self.owned_canvases_.begin(), self.owned_canvases_.end(), id) !=
+                       self.owned_canvases_.end();
+    if (!owned ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_canvas),
+                       sizeof(bridge.draw_canvas)) ||
+        bridge.draw_canvas == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+
+    const int drawn = bridge.draw_canvas(bridge.ctx, id, x, y, w, h, r, g, b, a);
+    lua_pushboolean(vm, drawn != 0 ? 1 : 0);
+    return 1;
+}
+
+int Script::ui_canvas_destroy(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double id_num = luaL_checknumber(vm, 1);
+    if (!std::isfinite(id_num) || std::trunc(id_num) != id_num || id_num < 1.0 ||
+        id_num > 4294967295.0) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto id = static_cast<uint32_t>(id_num);
+    const auto it = std::find(self.owned_canvases_.begin(), self.owned_canvases_.end(), id);
+    if (it == self.owned_canvases_.end()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    self.owned_canvases_.erase(it);
+
+    const vise_luau_ui_bridge_v1* bridge = self.bound_ui_bridge();
+    if (bridge != nullptr &&
+        ui_bridge_has(*bridge, offsetof(vise_luau_ui_bridge_v1, destroy_canvas),
+                      sizeof(bridge->destroy_canvas)) &&
+        bridge->destroy_canvas != nullptr) {
+        bridge->destroy_canvas(bridge->ctx, id);
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::ui_viewport_size(lua_State* vm)
+{
+    const auto& self = script(vm);
+    float width = 0.0f;
+    float height = 0.0f;
+    const vise_luau_ui_bridge_v1* bridge = self.bound_ui_bridge();
+    if (bridge != nullptr &&
+        ui_bridge_has(*bridge, offsetof(vise_luau_ui_bridge_v1, get_viewport_size),
+                      sizeof(bridge->get_viewport_size)) &&
+        bridge->get_viewport_size != nullptr) {
+        bridge->get_viewport_size(bridge->ctx, &width, &height);
+    }
+    lua_pushnumber(vm, static_cast<double>(width));
+    lua_pushnumber(vm, static_cast<double>(height));
+    return 2;
+}
+
+int Script::ui_push_clip_rect(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto& bridge = self.require_ui_bridge(vm, "push_clip_rect");
+    const float x = check_finite_float(vm, 1, "push_clip_rect x must be finite");
+    const float y = check_finite_float(vm, 2, "push_clip_rect y must be finite");
+    const float w = check_finite_float(vm, 3, "push_clip_rect w must be finite");
+    const float h = check_finite_float(vm, 4, "push_clip_rect h must be finite");
+    if (self.clip_stack_depth_ >= clip_stack_limit)
+        luaL_errorL(vm, "UI clip stack overflow");
+    if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, push_clip_rect),
+                      sizeof(bridge.push_clip_rect)) &&
+        bridge.push_clip_rect != nullptr) {
+        bridge.push_clip_rect(bridge.ctx, x, y, w, h);
+        ++self.clip_stack_depth_;
+    }
+    return 0;
+}
+
+int Script::ui_pop_clip_rect(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto& bridge = self.require_ui_bridge(vm, "pop_clip_rect");
+    if (self.clip_stack_depth_ <= self.clip_stack_floor_)
+        return 0;
+    if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, pop_clip_rect),
+                      sizeof(bridge.pop_clip_rect)) &&
+        bridge.pop_clip_rect != nullptr) {
+        bridge.pop_clip_rect(bridge.ctx);
+    }
+    --self.clip_stack_depth_;
+    return 0;
+}
+
+int Script::ui_draw_rect_outline(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_rect_outline");
+    const float x = check_finite_float(vm, 1, "draw_rect_outline x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_rect_outline y must be finite");
+    const float w = check_finite_float(vm, 3, "draw_rect_outline w must be finite");
+    const float h = check_finite_float(vm, 4, "draw_rect_outline h must be finite");
+    const float r = check_finite_float(vm, 5, "draw_rect_outline r must be finite");
+    const float g = check_finite_float(vm, 6, "draw_rect_outline g must be finite");
+    const float b = check_finite_float(vm, 7, "draw_rect_outline b must be finite");
+    const float a = check_finite_float(vm, 8, "draw_rect_outline a must be finite");
+    const float rounding =
+        opt_finite_float(vm, 9, 0.0f, "draw_rect_outline rounding must be finite");
+    const float thickness =
+        opt_finite_float(vm, 10, 1.0f, "draw_rect_outline thickness must be finite");
+    if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_rect_outline),
+                      sizeof(bridge.draw_rect_outline)) &&
+        bridge.draw_rect_outline != nullptr) {
+        bridge.draw_rect_outline(bridge.ctx, x, y, w, h, r, g, b, a, rounding, thickness);
+    }
+    return 0;
+}
+
 int Script::audio_play(lua_State* vm)
 {
     auto& self = script(vm);
@@ -3776,13 +4064,18 @@ int Script::stats(lua_State* vm)
 // name. Every surface exists; unimplemented ones answer "not_supported".
 // ---------------------------------------------------------------------------
 
+bool gameui_bridge_has(const vise_gameui_api_v1& bridge, std::size_t offset, std::size_t width)
+{
+    return static_cast<std::size_t>(bridge.size) >= offset + width;
+}
+
 const vise_gameui_api_v1* Script::gameui_bridge(lua_State* vm)
 {
     const auto& self = script(vm);
     const auto* runtime = self.owner_runtime();
     const auto* bridge =
         runtime ? runtime->gameui.load(std::memory_order_acquire) : nullptr;
-    if (!bridge || bridge->size < sizeof(vise_gameui_api_v1) ||
+    if (!bridge || bridge->size < offsetof(vise_gameui_api_v1, phone_is_open) ||
         bridge->version != VISE_GAMEUI_API_VERSION || !bridge->ctx)
         return nullptr;
     return bridge;
@@ -4276,6 +4569,64 @@ int Script::gameui_phone_picture_set(lua_State* vm)
         return 2;
     }
     return push_gameui_ok(vm, bridge->phone_picture_set(bridge->ctx, picture));
+}
+
+int Script::gameui_phone_is_open(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_is_open),
+                           sizeof(bridge->phone_is_open)) ||
+        !bridge->phone_is_open) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    int32_t open = 0;
+    const bool is_open =
+        bridge->phone_is_open(bridge->ctx, &open) == VISE_OK && open != 0;
+    lua_pushboolean(vm, is_open ? 1 : 0);
+    return 1;
+}
+
+int Script::gameui_phone_screen_rect(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_screen_rect),
+                           sizeof(bridge->phone_screen_rect)) ||
+        !bridge->phone_screen_rect) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    if (bridge->phone_screen_rect(bridge->ctx, &x, &y, &w, &h) != VISE_OK) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(x));
+    lua_pushnumber(vm, static_cast<double>(y));
+    lua_pushnumber(vm, static_cast<double>(w));
+    lua_pushnumber(vm, static_cast<double>(h));
+    return 4;
+}
+
+int Script::gameui_phone_set_screen_rect(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_set_screen_rect),
+                           sizeof(bridge->phone_set_screen_rect)) ||
+        !bridge->phone_set_screen_rect) {
+        return push_gameui_unavailable(vm);
+    }
+    const float x = check_finite_float(vm, 1, "phone.set_screen_rect x must be finite");
+    const float y = check_finite_float(vm, 2, "phone.set_screen_rect y must be finite");
+    const float w = check_finite_float(vm, 3, "phone.set_screen_rect w must be finite");
+    const float h = check_finite_float(vm, 4, "phone.set_screen_rect h must be finite");
+    return push_gameui_ok(vm, bridge->phone_set_screen_rect(bridge->ctx, x, y, w, h));
 }
 
 int Script::gameui_pause_row_add(lua_State* vm)

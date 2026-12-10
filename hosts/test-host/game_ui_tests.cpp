@@ -2333,6 +2333,61 @@ bool test_picture_empty_scripts_dir_rejected()
     return true;
 }
 
+bool test_phone_screen_rect_and_open_state()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api != nullptr);
+    CHECK(api->phone_is_open != nullptr);
+    CHECK(api->phone_screen_rect != nullptr);
+    CHECK(api->phone_set_screen_rect != nullptr);
+
+    // Closed by default.
+    int32_t open = -1;
+    CHECK(api->phone_is_open(api->ctx, &open) == VISE_OK && open == 0);
+    CHECK(api->phone_is_open(nullptr, &open) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_is_open(api->ctx, nullptr) == VISE_ERR_INVALID_ARG);
+
+    // Default normalized rect matches calibrated 16:9 values.
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    CHECK(api->phone_screen_rect(api->ctx, &x, &y, &w, &h) == VISE_OK);
+    CHECK(x > 0.7f && x < 0.85f);
+    CHECK(y > 0.35f && y < 0.55f);
+    CHECK(w > 0.1f && w < 0.3f);
+    CHECK(h > 0.3f && h < 0.6f);
+
+    // Null output pointers rejected cleanly.
+    CHECK(api->phone_screen_rect(api->ctx, nullptr, &y, &w, &h) == VISE_ERR_INVALID_ARG);
+
+    // Out-of-bounds / non-finite screen rects rejected without corrupting state.
+    CHECK(api->phone_set_screen_rect(api->ctx, -0.1f, 0.4f, 0.2f, 0.4f) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_set_screen_rect(api->ctx, 0.9f, 0.4f, 0.2f, 0.4f) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_set_screen_rect(api->ctx, 0.5f, 0.5f, 0.0f, 0.4f) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_set_screen_rect(api->ctx, std::numeric_limits<float>::quiet_NaN(),
+                                     0.4f, 0.2f, 0.4f) == VISE_ERR_INVALID_ARG);
+
+    // Valid custom ultrawide rect persists across reads (even when off script thread).
+    g_fake.thread_ok = false;
+    CHECK(api->phone_set_screen_rect(api->ctx, 0.80f, 0.42f, 0.14f, 0.50f) == VISE_OK);
+    CHECK(api->phone_screen_rect(api->ctx, &x, &y, &w, &h) == VISE_OK);
+    CHECK(std::fabs(x - 0.80f) < 1e-5f);
+    CHECK(std::fabs(y - 0.42f) < 1e-5f);
+    CHECK(std::fabs(w - 0.14f) < 1e-5f);
+    CHECK(std::fabs(h - 0.50f) < 1e-5f);
+
+    // Phone open state tracks runtime.phone_home atomically (safe off script thread).
+    runtime.phone_home.store(0x12345678ull, std::memory_order_release);
+    CHECK(api->phone_is_open(api->ctx, &open) == VISE_OK && open == 1);
+    runtime.phone_home.store(0u, std::memory_order_release);
+    CHECK(api->phone_is_open(api->ctx, &open) == VISE_OK && open == 0);
+    return true;
+}
+
 bool test_teardown_clears_active_runtime_and_null_image_base()
 {
     reset_fake();
@@ -2393,6 +2448,7 @@ int main()
         !test_page_body_control_chars_and_newlines() ||
         !test_radio_hardening_null_storage_rollback_and_disabled() ||
         !test_picture_empty_scripts_dir_rejected() ||
+        !test_phone_screen_rect_and_open_state() ||
         !test_teardown_clears_active_runtime_and_null_image_base()) {
         return 1;
     }

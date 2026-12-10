@@ -120,6 +120,8 @@ struct Host {
         module.symbol<vise_luau_watch_directory_fn>("vise_luau_watch_directory");
     vise_luau_set_ui_bridge_fn set_ui_bridge =
         module.symbol<vise_luau_set_ui_bridge_fn>("vise_luau_set_ui_bridge");
+    vise_luau_set_gameui_bridge_fn set_gameui_bridge =
+        module.symbol<vise_luau_set_gameui_bridge_fn>("vise_luau_set_gameui_bridge");
     vise_luau_dispatch_ui_fn dispatch_ui =
         module.symbol<vise_luau_dispatch_ui_fn>("vise_luau_dispatch_ui");
 
@@ -5844,6 +5846,304 @@ bool error_messages_tests()
     return true;
 }
 
+bool phone_canvas_tests()
+{
+    struct MockUi {
+        uint32_t next_id = 1u;
+        std::map<uint32_t, std::pair<uint32_t, uint32_t>> canvases;
+        unsigned update_calls = 0u;
+        std::size_t last_update_bytes = 0u;
+        uint32_t last_update_stride = 0u;
+        uint8_t last_first_byte = 0u;
+        unsigned draw_canvas_calls = 0u;
+        unsigned destroy_calls = 0u;
+        int clip_depth = 0;
+        int max_clip_depth = 0;
+        unsigned rect_outline_calls = 0u;
+        unsigned draw_rect_calls = 0u;
+        unsigned draw_text_calls = 0u;
+        float viewport_w = 1920.0f;
+        float viewport_h = 1080.0f;
+    };
+
+    struct MockGameUi {
+        int phone_open = 0;
+        float x = 0.775f;
+        float y = 0.445f;
+        float w = 0.175f;
+        float h = 0.485f;
+    };
+
+    MockUi ui{};
+    vise_luau_ui_bridge_v1 ui_bridge{};
+    ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
+    ui_bridge.ctx = &ui;
+    ui_bridge.draw_rect = [](void* ctx, float, float, float, float, float, float, float, float, float) noexcept {
+        ++static_cast<MockUi*>(ctx)->draw_rect_calls;
+    };
+    ui_bridge.draw_text = [](void* ctx, float, float, const char*, float, float, float, float) noexcept {
+        ++static_cast<MockUi*>(ctx)->draw_text_calls;
+    };
+    ui_bridge.measure_text = [](void*, const char* text, uint32_t, float* out_w, float* out_h) noexcept {
+        const std::size_t len = text ? std::strlen(text) : 0u;
+        if (out_w)
+            *out_w = static_cast<float>(len) * 8.0f;
+        if (out_h)
+            *out_h = 16.0f;
+    };
+    ui_bridge.create_canvas = [](void* ctx, uint32_t w, uint32_t h) noexcept -> uint32_t {
+        auto& m = *static_cast<MockUi*>(ctx);
+        if (w == 0u || h == 0u || w > 1024u || h > 1024u || m.canvases.size() >= 16u)
+            return 0u;
+        const uint32_t id = m.next_id++;
+        m.canvases.emplace(id, std::make_pair(w, h));
+        return id;
+    };
+    ui_bridge.update_canvas = [](void* ctx, uint32_t id, const uint8_t* rgba, std::size_t bytes, uint32_t stride) noexcept -> int {
+        auto& m = *static_cast<MockUi*>(ctx);
+        const auto it = m.canvases.find(id);
+        if (it == m.canvases.end() || rgba == nullptr)
+            return 0;
+        const uint32_t row_bytes = it->second.first * 4u;
+        const uint32_t eff_stride = stride == 0u ? row_bytes : stride;
+        if (eff_stride < row_bytes || bytes < static_cast<std::size_t>(eff_stride) * it->second.second)
+            return 0;
+        ++m.update_calls;
+        m.last_update_bytes = bytes;
+        m.last_update_stride = eff_stride;
+        m.last_first_byte = static_cast<const uint8_t*>(rgba)[0];
+        return 1;
+    };
+    ui_bridge.draw_canvas = [](void* ctx, uint32_t id, float, float, float, float, float, float, float, float) noexcept -> int {
+        auto& m = *static_cast<MockUi*>(ctx);
+        if (!m.canvases.contains(id))
+            return 0;
+        ++m.draw_canvas_calls;
+        return 1;
+    };
+    ui_bridge.destroy_canvas = [](void* ctx, uint32_t id) noexcept {
+        auto& m = *static_cast<MockUi*>(ctx);
+        const std::size_t erased = m.canvases.erase(id);
+        if (erased > 0u)
+            ++m.destroy_calls;
+    };
+    ui_bridge.get_viewport_size = [](void* ctx, float* out_w, float* out_h) noexcept {
+        const auto& m = *static_cast<MockUi*>(ctx);
+        if (out_w)
+            *out_w = m.viewport_w;
+        if (out_h)
+            *out_h = m.viewport_h;
+    };
+    ui_bridge.push_clip_rect = [](void* ctx, float, float, float, float) noexcept {
+        auto& m = *static_cast<MockUi*>(ctx);
+        ++m.clip_depth;
+        if (m.clip_depth > m.max_clip_depth)
+            m.max_clip_depth = m.clip_depth;
+    };
+    ui_bridge.pop_clip_rect = [](void* ctx) noexcept {
+        auto& m = *static_cast<MockUi*>(ctx);
+        if (m.clip_depth > 0)
+            --m.clip_depth;
+    };
+    ui_bridge.draw_rect_outline = [](void* ctx, float, float, float, float, float, float, float, float, float, float) noexcept {
+        ++static_cast<MockUi*>(ctx)->rect_outline_calls;
+    };
+
+    MockGameUi gameui{};
+    vise_gameui_api_v1 gameui_api{};
+    gameui_api.size = sizeof(vise_gameui_api_v1);
+    gameui_api.version = VISE_GAMEUI_API_VERSION;
+    gameui_api.available = 1u;
+    gameui_api.ctx = &gameui;
+    gameui_api.phone_is_open = [](void* ctx, int32_t* out_open) noexcept -> vise_status_t {
+        if (!ctx || !out_open)
+            return VISE_ERR_INVALID_ARG;
+        *out_open = static_cast<const MockGameUi*>(ctx)->phone_open;
+        return VISE_OK;
+    };
+    gameui_api.phone_screen_rect = [](void* ctx, float* x, float* y, float* w, float* h) noexcept -> vise_status_t {
+        const auto& g = *static_cast<const MockGameUi*>(ctx);
+        if (!x || !y || !w || !h)
+            return VISE_ERR_INVALID_ARG;
+        *x = g.x;
+        *y = g.y;
+        *w = g.w;
+        *h = g.h;
+        return VISE_OK;
+    };
+    gameui_api.phone_set_screen_rect = [](void* ctx, float x, float y, float w, float h) noexcept -> vise_status_t {
+        auto& g = *static_cast<MockGameUi*>(ctx);
+        if (x < 0.0f || y < 0.0f || w <= 0.0f || h <= 0.0f || x + w > 1.0f || y + h > 1.0f)
+            return VISE_ERR_INVALID_ARG;
+        g.x = x;
+        g.y = y;
+        g.w = w;
+        g.h = h;
+        return VISE_OK;
+    };
+
+    // Part 1: Direct Luau canvas + clip leak recovery + phone rect + auto-destroy on reload.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.set_ui_bridge != nullptr && host.set_gameui_bridge != nullptr &&
+              host.dispatch_ui != nullptr);
+        CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+        CHECK(host.set_gameui_bridge(&gameui_api) == VISE_OK);
+
+        CHECK(host.queue(R"lua(
+            local vw, vh = vise.ui.viewport_size()
+            assert(vw == 1920 and vh == 1080)
+            assert(vise.gameui.phone.is_open() == false)
+            local px, py, pw, ph = vise.gameui.phone.screen_rect()
+            assert(math.abs(px - 0.775) < 0.001 and math.abs(ph - 0.485) < 0.001)
+            local ok, err = vise.gameui.phone.set_screen_rect(0.8, 0.4, 0.15, 0.5)
+            assert(ok == true and err == nil)
+            local bad_ok = vise.gameui.phone.set_screen_rect(0.95, 0.4, 0.2, 0.5)
+            assert(bad_ok == false)
+
+            local cid = vise.ui.canvas_create(16, 16)
+            assert(type(cid) == "number" and cid >= 1)
+            local buf = buffer.create(16 * 16 * 4)
+            buffer.writeu8(buf, 0, 0xAB)
+            assert(vise.ui.canvas_update(cid, buf) == true)
+            assert(vise.ui.canvas_update(cid, buf, 16 * 4) == true)
+            -- Canvas owned by someone else (unknown id) must fail.
+            assert(vise.ui.canvas_update(cid + 99, buf) == false)
+
+            vise.ui.on_hud(function()
+                vise.ui.push_clip_rect(10, 20, 200, 300)
+                vise.ui.draw_rect_outline(10, 20, 200, 300, 1, 0.5, 0.2, 1, 8, 2)
+                assert(vise.ui.canvas_draw(cid, 12, 22, 196, 296) == true)
+                -- Intentionally leak one clip rect to verify auto-balancing!
+            end)
+            vise.log("canvas_part1_init")
+        )lua") == VISE_OK);
+
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+        CHECK(host.logs.last_info() == "canvas_part1_init");
+        CHECK(ui.canvases.size() == 1u);
+        CHECK(ui.update_calls == 2u);
+        CHECK(ui.last_first_byte == 0xABu);
+
+        CHECK(host.dispatch_ui(0) == VISE_OK);
+        CHECK(host.logs.ui_failures == 0u);
+        CHECK(ui.draw_canvas_calls == 1u);
+        CHECK(ui.rect_outline_calls == 1u);
+        CHECK(ui.max_clip_depth == 1);
+        CHECK(ui.clip_depth == 0); // Leaked clip rect auto-popped!
+
+        // Replacing the script must auto-destroy the old script's canvas.
+        CHECK(host.queue(R"lua(
+            vise.log("canvas_part1_replaced")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(ui.canvases.empty());
+        CHECK(ui.destroy_calls == 1u);
+
+        CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+        CHECK(host.set_ui_bridge(nullptr) == VISE_OK);
+        host.plugin.stop();
+    }
+
+    // Part 2: End-to-end `require("phone_app")` smoke test (launcher + live canvas + uninstall).
+    {
+        TempDir dir("phone-app-lib");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        std::filesystem::create_directories(dir.path / "lib", ec);
+        CHECK(!ec);
+        std::string phone_app_src;
+        CHECK(read_file_text(std::filesystem::path(luau_examples_dir).parent_path() / "lib" / "phone_app.luau",
+                             phone_app_src));
+        CHECK(dir.write("lib/phone_app.luau", phone_app_src));
+        CHECK(dir.write("demo.luau", R"lua(
+            local PhoneApp = require("phone_app")
+            local rect = PhoneApp.screen_pixels()
+            assert(rect.w >= 64 and rect.h >= 96 and rect.is_open == true)
+
+            local canvas = PhoneApp.create_canvas(32, 32)
+            assert(canvas ~= nil and canvas:is_valid())
+            canvas:clear(10, 20, 30, 255)
+            canvas:fill_rect(4, 4, 8, 8, 255, 80, 120, 255)
+            assert(canvas:present() == true)
+
+            local uninstalled_called = false
+            local app = PhoneApp.create_app({
+                id = "smoke",
+                title = "Smoke App",
+                subtitle = "Phone Toolkit",
+                uninstallable = true,
+                on_uninstall = function()
+                    uninstalled_called = true
+                end,
+                rows = {
+                    { kind = "header", label = "Main" },
+                    { kind = "toggle", label = "Flag", value = false },
+                },
+            })
+            app.visible = true
+
+            vise.ui.on_hud(function()
+                app:draw()
+                assert(canvas:draw_in_phone(4) == true)
+            end)
+
+            local tick_n = 0
+            vise.on_tick(function()
+                tick_n += 1
+                if tick_n == 1 then
+                    return
+                end
+                app:activate_selected() -- toggles Flag
+                assert(app.rows[2].value == true)
+                app:move_selection(1)   -- selects Uninstall App
+                app:activate_selected() -- triggers uninstall
+                assert(uninstalled_called == true and app.installed == false and app.visible == false)
+                assert(canvas:destroy() == true)
+                vise.log("phone_app_ok")
+            end)
+        )lua"));
+
+        gameui.phone_open = 1;
+        ui.draw_rect_calls = 0u;
+        ui.draw_text_calls = 0u;
+        ui.draw_canvas_calls = 0u;
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+        CHECK(host.set_gameui_bridge(&gameui_api) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+
+        // Poll directory (0.25s interval) so demo.luau loads and runs tick #1.
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+
+        // Render one HUD frame while visible to exercise app:draw() + canvas:draw_in_phone().
+        CHECK(host.dispatch_ui(0) == VISE_OK);
+        CHECK(host.logs.ui_failures == 0u);
+        CHECK(ui.draw_rect_calls > 0u);
+        CHECK(ui.draw_text_calls > 0u);
+        CHECK(ui.draw_canvas_calls == 1u);
+        CHECK(ui.clip_depth == 0);
+
+        // Tick #2 exercises input/toggle/uninstall/canvas destroy.
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.tick_failures == 0u);
+        CHECK(host.logs.last_info() == "phone_app_ok");
+        CHECK(ui.canvases.empty());
+
+        CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+        CHECK(host.set_ui_bridge(nullptr) == VISE_OK);
+        host.plugin.stop();
+    }
+
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -5879,8 +6179,10 @@ int main(int argc, char** argv)
         return game_ui_map_points_tests() ? 0 : 1;
     if (scenario == "error_messages")
         return error_messages_tests() ? 0 : 1;
+    if (scenario == "phone_canvas")
+        return phone_canvas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, or error_messages\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, or phone_canvas\n",
         stderr);
     return 2;
 }

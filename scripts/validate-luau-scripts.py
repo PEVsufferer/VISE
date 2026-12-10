@@ -2625,6 +2625,9 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "feed_post",
             "wallpaper_set",
             "picture_set",
+            "is_open",
+            "screen_rect",
+            "set_screen_rect",
         }
     ),
     "pause": frozenset({"row_add", "row_remove"}),
@@ -2898,7 +2901,7 @@ def check_gameui_calls(
     named_ui_funcs: dict[str, str] = {}
 
     def _is_mutating_gameui(path: str) -> bool:
-        return path not in ("available", "status")
+        return path not in ("available", "status", "phone.is_open", "phone.screen_rect")
 
     for m in UI_CALLBACK_RE.finditer(masked_code):
         cb_name = f"vise.ui.{m.group('fn')}"
