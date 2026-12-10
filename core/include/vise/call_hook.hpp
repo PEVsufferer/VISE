@@ -25,7 +25,9 @@ public:
 
     CallHook() noexcept = default;
     // Attempts uninstall() and ignores a refusal. Before releasing the detour
-    // or the output, call uninstall() and check that it returned true.
+    // or the output, call uninstall() and check that it returned true. A call
+    // already on its way into or inside the detour still uses the detour and
+    // the output after that.
     ~CallHook() noexcept;
 
     CallHook(const CallHook&) = delete;

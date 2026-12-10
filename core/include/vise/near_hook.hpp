@@ -52,6 +52,8 @@ public:
     NearHook() noexcept = default;
     // Attempts uninstall() and ignores a refusal. Before releasing the detour,
     // its context or the output, call uninstall() and check that it returned true.
+    // A call already on its way into or inside the detour still uses the
+    // detour, its context and the output after that.
     ~NearHook() noexcept;
 
     NearHook(const NearHook&) = delete;
