@@ -123,8 +123,9 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
             snapshot.oversized.insert(path.filename().u8string());
             continue;
         }
-        if (sources.size() == max_scripts_)
-            return std::nullopt;
+        // Keep counting past the limit so the log can say how many scripts the folder has.
+        if (++loadable > max_scripts_)
+            continue;
 
         sources.emplace(path.filename().u8string(), std::string(contents.data(), total_read));
 #else
