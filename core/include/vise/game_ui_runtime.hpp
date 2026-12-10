@@ -160,18 +160,18 @@ struct GameUiRuntime {
     void* log_user = nullptr;
     bool hud_ready = false;
     bool prompt_ready = false;
-    bool picture_ready = false; // false: no verified texture-from-pixels path
+    std::atomic<bool> picture_ready{false}; // false: no verified texture-from-pixels path
     bool picture_override_symbols_ok = false;
-    bool picture_override = false; // asset override + picture gate installed
+    std::atomic<bool> picture_override{false}; // asset override + picture gate installed
     bool page_symbols_ok = false;
-    bool page_ready = false; // symbols + text hook
+    std::atomic<bool> page_ready{false}; // symbols + text hook
     bool radio_symbols_ok = false;
-    bool radio_ready = false;
+    std::atomic<bool> radio_ready{false};
     std::atomic<bool> radio_disabled{false};
     bool pause_symbols_ok = false;
-    bool pause_ready = false;    // symbols + the four pause detours
+    std::atomic<bool> pause_ready{false};    // symbols + the four pause detours
     bool settings_symbols_ok = false;
-    bool settings_ready = false; // symbols + the two Settings detours
+    std::atomic<bool> settings_ready{false}; // symbols + the two Settings detours
     std::atomic<bool> hud_disabled{false};
     std::atomic<bool> prompt_disabled{false};
 
@@ -217,7 +217,7 @@ struct GameUiRuntime {
         bool added = false;
     };
     bool phone_symbols_ok = false;
-    bool phone_ready = false;
+    std::atomic<bool> phone_ready{false};
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
     std::atomic<uint64_t> phone_wallpaper{0u};

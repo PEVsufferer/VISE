@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -1917,6 +1918,458 @@ bool test_radio()
     return true;
 }
 
+bool g_clear_message_should_fail = false;
+
+vise_status_t fake_clear_message_toggle(void*, NativeCallContext&) noexcept
+{
+    return g_clear_message_should_fail ? VISE_ERR_INTERNAL : VISE_OK;
+}
+
+bool g_radio_null_storage = false;
+
+void fake_radio_parser_null_storage(void*, void* storage_field)
+{
+    auto* const object = static_cast<uint8_t*>(storage_field) - 8u;
+    const uint64_t vtable = 0x140000000ull + 0x61DA110ull;
+    std::memcpy(object, &vtable, sizeof(vtable));
+    *reinterpret_cast<void**>(object + 8u) = g_radio_null_storage ? nullptr : g_fake_radio.storage;
+    *reinterpret_cast<uint16_t*>(object + 0x10u) = 2u;
+    *reinterpret_cast<uint16_t*>(object + 0x12u) = 2u;
+}
+
+void* fake_allocate_fail(uint64_t)
+{
+    return nullptr;
+}
+
+bool test_null_ctx_and_out_param_zeroing()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+
+    const char* status = "stale";
+    CHECK(api->status(nullptr, &status) == VISE_ERR_INVALID_ARG);
+    CHECK(status == nullptr);
+
+    uint32_t id = 999u;
+    CHECK(api->notice_show(nullptr, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u, 0.0f, nullptr, 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->hud_show(nullptr, 4, "T", "B", 0u, 0.0f, nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    int32_t out_i = 99;
+    CHECK(api->hud_poll(nullptr, 1u, &out_i) == VISE_ERR_INVALID_ARG);
+    CHECK(api->notice_cancel(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show(nullptr, "x", &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_pressed(nullptr, 1u, &out_i) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_hide(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->group_show(nullptr, "h", nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->group_poll(nullptr, 1u, &out_i) == VISE_ERR_INVALID_ARG);
+    CHECK(api->group_close(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    uint64_t handle = 999u;
+    CHECK(api->page_show(nullptr, "h", "b", nullptr, 0u, 0u, 0u, &handle) == VISE_ERR_INVALID_ARG);
+    CHECK(api->page_close(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->page_update(nullptr, 1u, "h", "b") == VISE_ERR_INVALID_ARG);
+    CHECK(api->page_poll(nullptr, 1u, &out_i) == VISE_ERR_INVALID_ARG);
+    CHECK(api->pause_row_add(nullptr, "r", &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->pause_row_remove(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_section_add(nullptr, "s", &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_section_remove(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_row_add(nullptr, 1u, "r", &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_row_remove(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->radio_station_add(nullptr, "r", 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->radio_station_remove(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->radio_tile_set(nullptr, 1u, 0u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->picture_load(nullptr, "a.png", "a", &handle) == VISE_ERR_INVALID_ARG);
+    CHECK(api->picture_release(nullptr, 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->picture_bind(nullptr, 1u, 1u) == VISE_ERR_INVALID_ARG);
+
+    // Out-parameter zeroing on error paths.
+    int32_t slot = 42;
+    CHECK(api->page_poll(api->ctx, 0u, &slot) == VISE_ERR_INVALID_ARG);
+    CHECK(slot == 0);
+    int32_t val = 42;
+    int32_t changed = 42;
+    CHECK(api->settings_row_poll(api->ctx, 0u, &val, &changed) == VISE_ERR_INVALID_ARG);
+    CHECK(val == 0 && changed == 0);
+
+    // Phone stub control-character and length validation + out_id zeroing.
+    id = 123u;
+    CHECK(api->phone_app_add(api->ctx, "bad\nname", "label", 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(id == 0u);
+    id = 123u;
+    CHECK(api->phone_reminder_add(api->ctx, "ok", "bad\x7F", &id) == VISE_ERR_INVALID_ARG);
+    CHECK(id == 0u);
+    id = 123u;
+    const std::string too_long(256u, 'x');
+    CHECK(api->phone_message_send(api->ctx, too_long.c_str(), "body", &id) == VISE_ERR_INVALID_ARG);
+    CHECK(id == 0u);
+    return true;
+}
+
+bool test_notice_seconds_and_text_bounds()
+{
+    reset_fake();
+    NativeRegistry registry;
+    CHECK(register_fake_prompt_natives(registry));
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, &registry);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t id = 0u;
+
+    // NaN / +Inf / -Inf / > 60.0f rejected.
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u,
+                           std::numeric_limits<float>::quiet_NaN(), nullptr, 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u,
+                           std::numeric_limits<float>::infinity(), nullptr, 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u,
+                           -std::numeric_limits<float>::infinity(), nullptr, 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u, 60.01f, nullptr, 0u,
+                           &id) == VISE_ERR_INVALID_ARG);
+
+    // Negative finite falls back to default; exact 60.0f succeeds.
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u, -5.0f, nullptr, 0u,
+                           &id) == VISE_OK);
+    CHECK(std::fabs(record_value<float>(0x4Cu) - 7.5f) < 0.001f);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "T", "B", 0u, 60.0f, nullptr, 0u,
+                           &id) == VISE_OK);
+    CHECK(std::fabs(record_value<float>(0x4Cu) - 60.0f) < 0.001f);
+
+    // 255-byte UTF-8 boundary accepted; 256-byte and control bytes rejected.
+    const std::string max_text(255u, 'a');
+    const std::string over_text(256u, 'a');
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "", max_text.c_str(), 0u, 0.0f,
+                           nullptr, 0u, &id) == VISE_OK);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "", over_text.c_str(), 0u, 0.0f,
+                           nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "ctrl\x01" "byte", 0u, 0.0f,
+                           nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "del\x7F" "byte", 0u, 0.0f,
+                           nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+
+    // Choice answers must NOT create prompts if HUD is unavailable.
+    runtime.hud_disabled.store(true, std::memory_order_release);
+    const char* answers[] = {"Yes", "No"};
+    const int before_begin = g_prompts.begin;
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_CHOICE, "Q", "Body", 0u, 0.0f, answers, 2u,
+                           &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(g_prompts.begin == before_begin);
+    return true;
+}
+
+bool test_notice_cancel_preserves_prompts_on_failure()
+{
+    reset_fake();
+    g_clear_message_should_fail = true;
+    NativeRegistry registry;
+    CHECK(register_fake_prompt_natives(registry));
+    // Re-register clear_message_request with our controllable handler.
+    NativeRegistry custom_registry;
+    g_prompts = {};
+    CHECK(custom_registry.register_native(gameui_prompt_register_begin_hash, &fake_prompt_begin) ==
+          VISE_OK);
+    CHECK(custom_registry.register_native(gameui_prompt_set_type_hash, &fake_prompt_set_type) ==
+          VISE_OK);
+    CHECK(custom_registry.register_native(gameui_prompt_set_control_action_hash,
+                                          &fake_prompt_control) == VISE_OK);
+    CHECK(custom_registry.register_native(gameui_prompt_set_standard_mode_hash,
+                                          &fake_prompt_standard) == VISE_OK);
+    CHECK(custom_registry.register_native(gameui_prompt_end_registration_hash, &fake_prompt_end) ==
+          VISE_OK);
+    CHECK(custom_registry.register_native(gameui_prompt_is_just_pressed_hash,
+                                          &fake_prompt_pressed) == VISE_OK);
+    CHECK(custom_registry.register_native(gameui_prompt_delete_hash, &fake_prompt_delete) ==
+          VISE_OK);
+    CHECK(custom_registry.register_native(gameui_clear_message_request_hash,
+                                          &fake_clear_message_toggle) == VISE_OK);
+
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, &custom_registry);
+    const auto* api = make_game_ui_api(runtime);
+
+    const char* answers[] = {"Accept", "Decline"};
+    uint32_t id = 0u;
+    CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_CHOICE, "Offer", "Pick", 0u, 0.0f, answers,
+                           2u, &id) == VISE_OK);
+    CHECK(g_prompts.begin == 2);
+    CHECK(g_prompts.deletes == 0);
+
+    // Failed cancel must NOT delete prompts and must keep the notice tracked.
+    CHECK(api->notice_cancel(api->ctx, id) == VISE_ERR_INTERNAL);
+    CHECK(g_prompts.deletes == 0);
+
+    // Subsequent successful cancel deletes the 2 prompts cleanly.
+    g_clear_message_should_fail = false;
+    CHECK(api->notice_cancel(api->ctx, id) == VISE_OK);
+    CHECK(g_prompts.deletes == 2);
+    CHECK(api->notice_cancel(api->ctx, id) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
+bool test_thread_gate_all_surfaces()
+{
+    reset_fake();
+    NativeRegistry registry;
+    CHECK(register_fake_prompt_natives(registry));
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, &registry);
+    runtime.page_symbols_ok = true;
+    runtime.pause_symbols_ok = true;
+    runtime.settings_symbols_ok = true;
+    runtime.radio_symbols_ok = true;
+    game_ui_set_pages_ready(runtime, true);
+    game_ui_set_pause_ready(runtime, true);
+    game_ui_set_settings_ready(runtime, true);
+    game_ui_set_radio_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    g_fake.thread_ok = false;
+    int32_t out_i = 0;
+    int32_t out_c = 0;
+    uint32_t id = 0u;
+    uint64_t key = 0u;
+    CHECK(api->group_close(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->hud_poll(api->ctx, 1u, &out_i) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->page_poll(api->ctx, 1u, &out_i) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->pause_row_remove(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->settings_row_poll(api->ctx, 1u, &out_i, &out_c) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->radio_station_add(api->ctx, "R", 0u, &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->radio_station_remove(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->radio_tile_set(api->ctx, 1u, 0u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->picture_load(api->ctx, "x.png", "x", &key) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->picture_release(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->picture_bind(api->ctx, 1u, 1u) == VISE_ERR_UNAVAILABLE);
+    return true;
+}
+
+bool test_group_capacity_no_prompt_leak()
+{
+    reset_fake();
+    NativeRegistry registry;
+    CHECK(register_fake_prompt_natives(registry));
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, &registry);
+    const auto* api = make_game_ui_api(runtime);
+
+    const char* choices[] = {"One"};
+    std::array<uint32_t, 16> ids{};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        CHECK(api->group_show(api->ctx, "H", choices, 1u, &ids[i]) == VISE_OK);
+    }
+    const int begins_before = g_prompts.begin;
+    uint32_t overflow_id = 0u;
+    CHECK(api->group_show(api->ctx, "H", choices, 1u, &overflow_id) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(overflow_id == 0u);
+    CHECK(g_prompts.begin == begins_before);
+
+    for (uint32_t gid : ids)
+        CHECK(api->group_close(api->ctx, gid) == VISE_OK);
+    return true;
+}
+
+bool test_text_hook_fixed_double_buffer_and_no_slot_leaks()
+{
+    reset_fake();
+    game_ui_text_reset();
+    constexpr uint32_t kSettingsHash = 0x4D214AACu;
+
+    CHECK(game_ui_text_add_fixed(0x12345678u, "Rejected") == 0u);
+    CHECK(game_ui_text_add_fixed(kSettingsHash, "First") == kSettingsHash);
+    void* const entry = game_ui_text_lookup_entry(kSettingsHash);
+    CHECK(entry != nullptr);
+    auto* const* const vtable = *static_cast<void* const* const*>(entry);
+    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
+    char rec1[0x30]{};
+    CHECK(get_text(entry, 0, rec1));
+    const char* ptr1 = *reinterpret_cast<const char**>(rec1 + 0x18u);
+    CHECK(std::strcmp(ptr1, "First") == 0);
+
+    // Updating the fixed hash switches to the alternate buffer cleanly.
+    CHECK(game_ui_text_add_fixed(kSettingsHash, "Second") == kSettingsHash);
+    char rec2[0x30]{};
+    CHECK(get_text(entry, 0, rec2));
+    const char* ptr2 = *reinterpret_cast<const char**>(rec2 + 0x18u);
+    CHECK(std::strcmp(ptr2, "Second") == 0);
+    CHECK(ptr2 != ptr1);
+
+    // Repeated failed pause/settings row additions must not exhaust TextHook's 256 slots.
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.pause_symbols_ok = true;
+    runtime.settings_symbols_ok = true;
+    game_ui_set_pause_ready(runtime, true);
+    game_ui_set_settings_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t id = 0u;
+    for (int i = 0; i < 4; ++i) {
+        const std::string label = "Pause_" + std::to_string(i);
+        CHECK(api->pause_row_add(api->ctx, label.c_str(), &id) == VISE_OK);
+    }
+    for (int i = 0; i < 300; ++i) {
+        const std::string label = "OverflowPause_" + std::to_string(i);
+        CHECK(api->pause_row_add(api->ctx, label.c_str(), &id) == VISE_ERR_OUT_OF_MEMORY);
+    }
+    for (int i = 0; i < 300; ++i) {
+        const std::string label = "BadSecRow_" + std::to_string(i);
+        CHECK(api->settings_row_add(api->ctx, 0xDEADBEEFu, label.c_str(), &id) ==
+              VISE_ERR_NOT_FOUND);
+    }
+    CHECK(game_ui_text_add("StillHasRoom") != 0u);
+    game_ui_text_reset();
+    return true;
+}
+
+bool test_page_body_control_chars_and_newlines()
+{
+    reset_fake();
+    game_ui_text_reset();
+    game_ui_page_events_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.page_symbols_ok = true;
+    game_ui_set_pages_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK && status);
+    CHECK(std::strstr(status, "pages=ready") != nullptr);
+
+    const char* buttons[] = {"OK"};
+    uint64_t handle = 0u;
+    CHECK(api->page_show(api->ctx, "Multi", "Line 1\nLine 2\r\n\tIndented", buttons, 1u, 0u, 0u,
+                         &handle) == VISE_OK);
+    CHECK(api->page_update(api->ctx, handle, "Multi", "Bad\x01" "body") == VISE_ERR_INVALID_ARG);
+    CHECK(api->page_update(api->ctx, handle, "Multi", "Bad\x7F" "body") == VISE_ERR_INVALID_ARG);
+    CHECK(api->page_show(api->ctx, "Bad", "Ctrl\x1Bseq", buttons, 1u, 0u, 0u, &handle) ==
+          VISE_ERR_INVALID_ARG);
+    game_ui_text_reset();
+    game_ui_page_events_reset();
+    return true;
+}
+
+bool test_radio_hardening_null_storage_rollback_and_disabled()
+{
+    reset_fake();
+    reset_registry();
+    g_fake_radio = FakeRadio{};
+    game_ui_text_reset();
+
+    // Only radio ready -> api->available must be 1 and status must say radio=ready.
+    GameUiRuntime runtime{};
+    runtime.game = fake_game();
+    runtime.game.radio_manager_global = &g_registry.manager_ptr;
+    runtime.game.radio_station_alloc = &fake_radio_alloc;
+    runtime.game.radio_station_ctor = &fake_radio_ctor;
+    runtime.game.radio_station_init = &fake_radio_init;
+    runtime.thread_ready = &fake_thread_ready;
+    runtime.script_ready = &fake_script_ready;
+    runtime.log = &fake_log;
+    runtime.image_base = 0x140000000ull;
+    runtime.radio_symbols_ok = true;
+    runtime.radio_registry_ok = true;
+    runtime.page_ready = true;
+    game_ui_set_radio_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->available == 1u);
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK && status);
+    CHECK(std::strstr(status, "radio=ready") != nullptr);
+
+    // Null storage with count > 0 in radio parser must not crash/UB.
+    g_radio_null_storage = true;
+    game_ui_radio_hook_install(
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_radio_parser_null_storage)));
+    game_ui_radio_parser(nullptr, g_fake_radio.object + 8u);
+    CHECK(runtime.radio_title_count == 0u);
+
+    // Restore normal parser & add a station.
+    game_ui_radio_hook_install(
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_radio_parser)));
+    game_ui_radio_parser(nullptr, g_fake_radio.object + 8u);
+    uint32_t id = 0u;
+    CHECK(api->radio_station_add(api->ctx, "Hardened FM", 0u, &id) == VISE_OK);
+    CHECK(id != 0u);
+
+    // Allocation failure during remove must roll back the station instead of erasing it.
+    runtime.game.allocate = &fake_allocate_fail;
+    CHECK(api->radio_station_remove(api->ctx, id) == VISE_ERR_INTERNAL);
+    runtime.game.allocate = &fake_allocate;
+    CHECK(api->radio_station_remove(api->ctx, id) == VISE_OK);
+
+    // radio_disabled must block add, remove, and tile_set.
+    runtime.radio_disabled.store(true, std::memory_order_release);
+    CHECK(api->radio_station_add(api->ctx, "Off FM", 0u, &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->radio_station_remove(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->radio_tile_set(api->ctx, 1u, 0u) == VISE_ERR_UNAVAILABLE);
+    game_ui_set_radio_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
+bool test_picture_empty_scripts_dir_rejected()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.scripts_dir.clear();
+    const auto* api = make_game_ui_api(runtime);
+
+    const auto image = std::filesystem::current_path() / "vise_empty_dir_test.png";
+    {
+        std::ofstream out(image, std::ios::binary);
+        out << "dummy";
+    }
+    uint64_t key = 1u;
+    CHECK(api->picture_load(api->ctx, "vise_empty_dir_test.png", "test", &key) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(key == 0u);
+
+    std::error_code ec;
+    std::filesystem::remove(image, ec);
+    return true;
+}
+
+bool test_teardown_clears_active_runtime_and_null_image_base()
+{
+    reset_fake();
+    {
+        GameUiRuntime temp{};
+        configure_runtime(temp, nullptr);
+        temp.pause_symbols_ok = true;
+        temp.settings_symbols_ok = true;
+        game_ui_set_pause_ready(temp, true);
+        game_ui_set_settings_ready(temp, true);
+        (void)make_game_ui_api(temp);
+    }
+    // After temp is destroyed, detours must not touch freed memory.
+    game_ui_override_hook_install(nullptr, nullptr, nullptr);
+    uint64_t ref[2] = {0u, 0x1234ull};
+    CHECK(game_ui_picture_ready(ref) == 0);
+    uint16_t sz[2] = {0u, 0u};
+    CHECK(!game_ui_picture_size(sz, 0x1234ull));
+    game_ui_radio_hook_install(nullptr);
+    game_ui_radio_parser(nullptr, nullptr);
+    game_ui_settings_hook_install(nullptr, nullptr);
+    game_ui_settings_value_change(nullptr, nullptr);
+    game_ui_pause_hook_install(nullptr, nullptr, nullptr, nullptr);
+    game_ui_pause_send(nullptr, nullptr);
+    CHECK(game_ui_pause_route(nullptr, nullptr) == 0);
+
+    // init_game_ui with image_base == 0 must fail safely without probing low memory.
+    GameUiRuntime runtime{};
+    uint32_t verified = 99u;
+    uint32_t missing = 0u;
+    CHECK(!init_game_ui(runtime, 0u, 0x10000000u, "1.0.2.1", "", nullptr, &fake_thread_ready,
+                        &fake_script_ready, &fake_log, nullptr, verified, missing));
+    CHECK(verified == 0u);
+    CHECK(missing > 0u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1933,7 +2386,14 @@ int main()
         !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
-        !test_pause_parser_detour()) {
+        !test_pause_parser_detour() || !test_null_ctx_and_out_param_zeroing() ||
+        !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||
+        !test_thread_gate_all_surfaces() || !test_group_capacity_no_prompt_leak() ||
+        !test_text_hook_fixed_double_buffer_and_no_slot_leaks() ||
+        !test_page_body_control_chars_and_newlines() ||
+        !test_radio_hardening_null_storage_rollback_and_disabled() ||
+        !test_picture_empty_scripts_dir_rejected() ||
+        !test_teardown_clears_active_runtime_and_null_image_base()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");
