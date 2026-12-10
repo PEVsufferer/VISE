@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 namespace vise::core {
@@ -67,6 +68,15 @@ bool NearHook::install(void* target,
         return false;
     }
     const auto target_addr = reinterpret_cast<std::uintptr_t>(target);
+    const auto detour_addr = reinterpret_cast<std::uintptr_t>(detour);
+    if (target_addr > std::numeric_limits<std::uintptr_t>::max() - expected_prologue.size()) {
+        set_error(out_error, "near hook target range overflows address space");
+        return false;
+    }
+    if (detour_addr > target_addr && detour_addr < target_addr + patch_len) {
+        set_error(out_error, "near hook detour must not overlap target patch range");
+        return false;
+    }
     const std::uintptr_t word_addr = target_addr & ~static_cast<std::uintptr_t>(7u);
     const std::size_t word_offset = target_addr - word_addr;
     if (word_offset + patch_len > 8u) {
