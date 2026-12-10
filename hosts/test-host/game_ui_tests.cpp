@@ -60,6 +60,8 @@ struct Fake {
     bool own_prompt_handles = false;
     std::vector<int32_t> live_prompts;
     std::vector<int32_t> deleted_prompts;
+    // The handles the pressed query was asked about, in order (own handles only).
+    std::vector<int32_t> asked_prompts;
     uint64_t allocated_size = 0u;
     std::string prompt_text;
     int create_calls = 0;
@@ -615,6 +617,8 @@ vise_status_t fake_prompt_end(void*, NativeCallContext&) noexcept
 vise_status_t fake_prompt_pressed(void*, NativeCallContext& ctx) noexcept
 {
     ++g_prompts.pressed_asks;
+    if (g_fake.own_prompt_handles)
+        g_fake.asked_prompts.push_back(ctx.arg_i32(0));
     const bool pressed = !g_fake.own_prompt_handles || fake_prompt_live(ctx.arg_i32(0));
     ctx.set_return_i32(pressed ? 1 : 0);
     return VISE_OK;
@@ -994,10 +998,14 @@ bool test_notice_table_reuses_oldest()
     CHECK(g_fake.deleted_prompts == std::vector<int32_t>({1065, 1066}));
     CHECK(g_fake.live_prompts.size() == 64u);
     CHECK(choices_api->hud_poll(choices_api->ctx, 601u, &answer) == VISE_ERR_NOT_FOUND);
-    // The oldest choice still has its answer read, from its own first prompt;
+    // The oldest choice still has its answer read, from its own prompts only;
     // once answered it holds no prompts, so the next notice takes its place.
+    g_fake.asked_prompts.clear();
     CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_OK);
     CHECK(answer == 1);
+    CHECK(!g_fake.asked_prompts.empty());
+    for (const int32_t asked : g_fake.asked_prompts)
+        CHECK(asked == 1001 || asked == 1002);
     CHECK(g_prompts.deletes == 4);
     CHECK(g_fake.deleted_prompts == std::vector<int32_t>({1065, 1066, 1001, 1002}));
     g_fake.next_id = 602u;
@@ -1005,8 +1013,12 @@ bool test_notice_table_reuses_oldest()
                                    nullptr, 0u, &id) == VISE_OK);
     CHECK(g_prompts.deletes == 4);
     CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_ERR_NOT_FOUND);
+    g_fake.asked_prompts.clear();
     CHECK(choices_api->hud_poll(choices_api->ctx, 501u, &answer) == VISE_OK);
     CHECK(answer == 1);
+    CHECK(!g_fake.asked_prompts.empty());
+    for (const int32_t asked : g_fake.asked_prompts)
+        CHECK(asked == 1003 || asked == 1004);
     CHECK(g_fake.deleted_prompts == std::vector<int32_t>({1065, 1066, 1001, 1002, 1003, 1004}));
     g_clears = {};
     CHECK(choices_api->notice_cancel(choices_api->ctx, 602u) == VISE_OK);
