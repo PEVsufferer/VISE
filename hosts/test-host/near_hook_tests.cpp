@@ -403,7 +403,9 @@ Thread32NextFn g_real_thread32_next = nullptr;
 void* g_fail_word_addr = nullptr;
 DWORD g_fail_restore_prot = 0;
 DWORD g_helper_thread_id = 0;
+HANDLE g_helper_thread = nullptr;
 bool g_helper_thread_seen = false;
+DWORD g_helper_suspend_count = 0;
 
 BOOL WINAPI fake_near_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWORD old_prot)
 {
@@ -429,16 +431,18 @@ BOOL WINAPI fake_thread32_first_fail(HANDLE, LPTHREADENTRY32)
     return FALSE;
 }
 
+// Fails the call after the one that listed the helper, by which time the
+// patcher has suspended it; SuspendThread returns the count from before.
 BOOL WINAPI fake_thread32_next_fail(HANDLE snapshot, LPTHREADENTRY32 entry)
 {
     if (g_helper_thread_seen) {
+        g_helper_suspend_count = SuspendThread(g_helper_thread);
+        (void)ResumeThread(g_helper_thread);
         SetLastError(ERROR_GEN_FAILURE);
         return FALSE;
     }
-    if (!g_real_thread32_next(snapshot, entry)) {
-        SetLastError(ERROR_GEN_FAILURE);
+    if (!g_real_thread32_next(snapshot, entry))
         return FALSE;
-    }
     if (entry->th32ThreadID == g_helper_thread_id)
         g_helper_thread_seen = true;
     return TRUE;
@@ -575,7 +579,9 @@ bool test_win64_incomplete_thread_enumeration_refused()
             CreateThread(nullptr, 0, &wait_for_event_thread, stop_event, 0, &helper_id);
         CHECK(helper != nullptr);
         g_helper_thread_id = helper_id;
+        g_helper_thread = helper;
         g_helper_thread_seen = false;
+        g_helper_suspend_count = 0;
 
         NearHook hook;
         std::string error;
@@ -588,6 +594,7 @@ bool test_win64_incomplete_thread_enumeration_refused()
         CHECK(error.find("suspended") != std::string::npos);
         CHECK(!hook.installed());
         CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+        CHECK(g_helper_suspend_count == 1u);
 
         CHECK(SetEvent(stop_event) != 0);
         const DWORD wait_status = WaitForSingleObject(helper, 2000);
