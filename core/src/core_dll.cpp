@@ -20,6 +20,7 @@
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
+#include <vise/timecycle_vars.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
 
@@ -2355,6 +2356,105 @@ struct NativeWatchRemoval {
     ~NativeWatchRemoval() noexcept { remove_native_watches(watches); }
 };
 
+// ---------------------------------------------------------------------------
+// Timecycle variable overrides: a NearHook on the game's timecycle update
+// writes the overrides VISE::_SET_TIMECYCLE_VAR_OVERRIDE holds into the frame's
+// array once the game has applied its modifiers.
+// ---------------------------------------------------------------------------
+
+// Never freed: a game thread can be inside the detour at any time, even after
+// the hook is removed.
+struct TimecycleUpdateHook {
+    vise::core::TimecycleVarsNative native;
+    vise::core::NearHook hook;
+    std::atomic<void*> original{nullptr};
+};
+
+// Entered from the NearHook stub as detour(rcx, state). Runs the game's update
+// exactly once, then writes the overrides.
+uint64_t timecycle_update_detour(void* rcx, TimecycleUpdateHook* state)
+{
+    using Update = uint64_t (*)(void*);
+    const auto original = reinterpret_cast<Update>(state->original.load(std::memory_order_acquire));
+    const uint64_t rax = original != nullptr ? original(rcx) : 0u;
+    vise::core::apply_timecycle_overrides(state->native);
+    return rax;
+}
+
+// The timecycle natives turn themselves off after a fault; this says so.
+void log_timecycle_vars_fault(const void* target, const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string(vise::core::timecycle_var_set_native_name) +
+                              ": reading the game's timecycle name table faulted; the timecycle "
+                              "natives are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
+// Resolves the addresses `hook` holds (found by its code patterns) into
+// `state`, hooks the game's timecycle update and registers the three timecycle
+// natives. Returns why they are not offered, or "" when they are.
+std::string offer_timecycle_vars(const vise::core::TimecycleVarsHook& hook,
+                                 uint64_t image_base,
+                                 uint32_t image_size,
+                                 TimecycleUpdateHook& state,
+                                 vise::core::NativeRegistry& registry)
+{
+    if (!vise::core::resolve_timecycle_vars(hook, image_base, image_size, state.native.game))
+        return "an address lies outside the game";
+    void* const update = reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + hook.update));
+    if (hook.update == 0u || hook.update >= image_size ||
+        !is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(update), image_base, image_size)) {
+        state.native.game = {};
+        return "its update address is not executable game code";
+    }
+    if (registry.contains(vise::core::timecycle_var_set_native_hash) ||
+        registry.contains(vise::core::timecycle_var_clear_native_hash) ||
+        registry.contains(vise::core::timecycle_var_get_native_hash)) {
+        state.native.game = {};
+        return "they are already registered";
+    }
+    if (!pin_vise_core()) {
+        state.native.game = {};
+        return "vise_core could not keep itself loaded until the game exits, which a live hook "
+               "needs";
+    }
+    state.native.thread_ready = &has_valid_title_thread_tls;
+    state.native.on_fault = &log_timecycle_vars_fault;
+    std::string hook_error;
+    if (!state.hook.install(update, reinterpret_cast<void*>(&timecycle_update_detour), &state,
+                            hook.update_prologue, hook.update_move_len, &hook_error,
+                            &state.original)) {
+        state.native.game = {};
+        return "the timecycle update hook could not be installed: " + hook_error;
+    }
+    const struct {
+        uint64_t hash;
+        vise::core::NativeHandler fn;
+        const char* name;
+    } natives[] = {
+        {vise::core::timecycle_var_set_native_hash, &vise::core::timecycle_var_set_native,
+         vise::core::timecycle_var_set_native_name},
+        {vise::core::timecycle_var_clear_native_hash, &vise::core::timecycle_var_clear_native,
+         vise::core::timecycle_var_clear_native_name},
+        {vise::core::timecycle_var_get_native_hash, &vise::core::timecycle_var_get_native,
+         vise::core::timecycle_var_get_native_name},
+    };
+    for (std::size_t i = 0u; i < std::size(natives); ++i) {
+        if (registry.register_native(natives[i].hash, natives[i].fn, &state.native,
+                                     natives[i].name) != VISE_OK) {
+            // All three or none: an override no script can clear must not be
+            // possible. The hook stays; with no override it writes nothing.
+            for (std::size_t j = 0u; j < i; ++j)
+                (void)registry.unregister_native(natives[j].hash);
+            return "they could not be registered";
+        }
+    }
+    return {};
+}
+
 std::string_view log_level_label(vise_log_level_t level) noexcept
 {
     switch (level) {
@@ -2793,6 +2893,7 @@ private:
             vise::core::TextMessagesNative text_messages_state{};
             vise::core::OutfitCollectionsNative outfit_collections_state{};
             vise::core::VehicleCreateNative vehicle_create_state{};
+            TimecycleUpdateHook* timecycle_hook_state = nullptr;
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             bool text_labels_offered = false;
@@ -2899,6 +3000,8 @@ private:
                 matched_profile->outfit_collections;
             std::optional<vise::core::VehicleCreateHook> vehicle_create_cfg =
                 matched_profile->vehicle_create;
+            std::optional<vise::core::TimecycleVarsHook> timecycle_vars_cfg =
+                matched_profile->timecycle_vars;
             std::optional<vise::core::ObjectiveTextHook> objective_text_cfg =
                 matched_profile->objective_text;
             const bool locate_context = matched_profile->script_tick.has_value() &&
@@ -2910,6 +3013,7 @@ private:
             const bool locate_messages = text_messages_cfg.has_value();
             const bool locate_outfits = outfit_collections_cfg.has_value();
             const bool locate_vehicles = vehicle_create_cfg.has_value();
+            const bool locate_timecycle = timecycle_vars_cfg.has_value();
             const bool locate_objective = objective_text_cfg.has_value();
             // Looked for only when vise.ini asks for it.
             const bool locate_watchdog =
@@ -2920,7 +3024,8 @@ private:
                                        "' has no hooks.game_watchdog; the game's watchdog keeps running");
             }
             if (locate_context || locate_hint || locate_text || locate_labels || locate_messages ||
-                locate_outfits || locate_vehicles || locate_watchdog || locate_objective) {
+                locate_outfits || locate_vehicles || locate_timecycle || locate_watchdog ||
+                locate_objective) {
                 const auto search_start = std::chrono::steady_clock::now();
                 std::string code_problem;
                 const auto code_ranges =
@@ -2932,6 +3037,7 @@ private:
                 vise::core::LocatorResult messages_located{};
                 vise::core::LocatorResult outfits_located{};
                 vise::core::LocatorResult vehicles_located{};
+                vise::core::LocatorResult timecycle_located{};
                 vise::core::LocatorResult watchdog_located{};
                 vise::core::LocatorResult objective_located{};
                 if (code_ranges.empty()) {
@@ -2942,6 +3048,7 @@ private:
                     messages_located.error = code_problem;
                     outfits_located.error = code_problem;
                     vehicles_located.error = code_problem;
+                    timecycle_located.error = code_problem;
                     watchdog_located.error = code_problem;
                     objective_located.error = code_problem;
                 } else {
@@ -2973,6 +3080,10 @@ private:
                     if (locate_vehicles) {
                         vehicles_located = locate_in_game(vehicle_create_cfg->locate, matched_base,
                                                           match->identity.image_size, code_ranges);
+                    }
+                    if (locate_timecycle) {
+                        timecycle_located = locate_in_game(timecycle_vars_cfg->locate, matched_base,
+                                                           match->identity.image_size, code_ranges);
                     }
                     if (locate_watchdog) {
                         watchdog_located =
@@ -3106,6 +3217,25 @@ private:
                                                     : vehicles_located.error) +
                                                ")");
                         vehicle_create_cfg.reset();
+                    }
+                }
+                if (locate_timecycle) {
+                    vise::core::TimecycleVarsHook located_timecycle{};
+                    if (timecycle_located.ok &&
+                        vise::core::timecycle_vars_from_located(
+                            timecycle_located, *timecycle_vars_cfg, located_timecycle)) {
+                        timecycle_vars_cfg = std::move(located_timecycle);
+                    } else {
+                        log(VISE_LOG_WARN,
+                            std::string(vise::core::timecycle_var_set_native_name) +
+                                " not offered: its game code was not found (" +
+                                (timecycle_located.ok
+                                     ? std::string("an address has no step, or the update "
+                                                   "pattern does not start with update_move_len "
+                                                   "literal bytes")
+                                     : timecycle_located.error) +
+                                ")");
+                        timecycle_vars_cfg.reset();
                     }
                 }
                 if (locate_objective) {
@@ -3246,6 +3376,29 @@ private:
                 } else {
                     log(VISE_LOG_WARN, std::string(vise::core::vehicle_create_native_name) +
                                            " not offered: " + refused);
+                }
+            }
+
+            // VISE::_SET_TIMECYCLE_VAR_OVERRIDE, VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE
+            // and VISE::_GET_TIMECYCLE_VAR: offered only when the profile's
+            // hooks.timecycle_vars code patterns found the game's timecycle
+            // update and its tables. The state is never freed (see
+            // TimecycleUpdateHook); the hook comes out at shutdown.
+            if (timecycle_vars_cfg.has_value()) {
+                timecycle_hook_state = new TimecycleUpdateHook();
+                const std::string refused =
+                    offer_timecycle_vars(*timecycle_vars_cfg, matched_base,
+                                         match->identity.image_size, *timecycle_hook_state,
+                                         native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO, std::string(vise::core::timecycle_var_set_native_name) +
+                                           ", " + vise::core::timecycle_var_clear_native_name +
+                                           " and " + vise::core::timecycle_var_get_native_name +
+                                           " ready (found by the profile's code patterns)");
+                } else {
+                    log(VISE_LOG_WARN, std::string(vise::core::timecycle_var_set_native_name) +
+                                           " and the other timecycle natives not offered: " +
+                                           refused);
                 }
             }
 
@@ -4001,6 +4154,15 @@ private:
             }
 
             remove_native_watches(native_watches);
+            if (timecycle_hook_state != nullptr && timecycle_hook_state->hook.installed()) {
+                const bool removed = timecycle_hook_state->hook.uninstall();
+                log(removed ? VISE_LOG_INFO : VISE_LOG_WARN,
+                    std::string("timecycle update hook ") +
+                        (removed ? "removed" : "could not be removed") + "; overrides were written in " +
+                        std::to_string(timecycle_hook_state->native.frames.load(
+                            std::memory_order_relaxed)) +
+                        " frames");
+            }
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             if (overlay_installed) {

@@ -113,6 +113,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.outfit_collections COMMAND vise_outfit_collections_tests)
     set_tests_properties(vise.offline.core.outfit_collections PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_timecycle_vars_tests timecycle_vars_tests.cpp)
+    target_link_libraries(vise_timecycle_vars_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_timecycle_vars_tests)
+    add_test(NAME vise.offline.core.timecycle_vars COMMAND vise_timecycle_vars_tests)
+    set_tests_properties(vise.offline.core.timecycle_vars PROPERTIES TIMEOUT 15)
+
     add_executable(vise_vehicle_create_tests vehicle_create_tests.cpp)
     target_link_libraries(vise_vehicle_create_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_vehicle_create_tests)

@@ -309,13 +309,16 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_ADD_TEXT_MESSAGE": "u32->b",
     "VISE::_LOAD_OUTFIT_COLLECTION": "i32->b",
     "VISE::_CREATE_VEHICLE": "u64,v3,f32->i32",
+    "VISE::_SET_TIMECYCLE_VAR_OVERRIDE": "u32,f32->b",
+    "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE": "u32->b",
+    "VISE::_GET_TIMECYCLE_VAR": "u32->f32",
     "VISE::_CREATE_PED": "u64,v3,f32->i32",
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
 }
 
 # Exact 64-bit hashes for VISE's built-in natives (hud_hint.hpp, interaction_text.hpp, text_labels.hpp,
-# text_messages.hpp, outfit_collections.hpp, vehicle_create.hpp).
+# text_messages.hpp, outfit_collections.hpp, vehicle_create.hpp, timecycle_vars.hpp).
 VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X56495345484E5431": "VISE::_SHOW_HINT",
     "0X5649534549505431": "VISE::_SET_INTERACTION_PROMPT_TEXT",
@@ -324,6 +327,9 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534554584D31": "VISE::_ADD_TEXT_MESSAGE",
     "0X564953454F434C31": "VISE::_LOAD_OUTFIT_COLLECTION",
     "0X5649534543525631": "VISE::_CREATE_VEHICLE",
+    "0X5649534554435631": "VISE::_SET_TIMECYCLE_VAR_OVERRIDE",
+    "0X5649534554435630": "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE",
+    "0X5649534554435647": "VISE::_GET_TIMECYCLE_VAR",
     "0X5649534550454431": "VISE::_CREATE_PED",
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
