@@ -122,6 +122,8 @@ struct Host {
         module.symbol<vise_luau_set_ui_bridge_fn>("vise_luau_set_ui_bridge");
     vise_luau_dispatch_ui_fn dispatch_ui =
         module.symbol<vise_luau_dispatch_ui_fn>("vise_luau_dispatch_ui");
+    vise_luau_set_gameui_bridge_fn set_gameui_bridge =
+        module.symbol<vise_luau_set_gameui_bridge_fn>("vise_luau_set_gameui_bridge");
 
     bool start()
     {
@@ -5680,6 +5682,1079 @@ bool game_ui_map_points_tests()
     return true;
 }
 
+// scripts/lib/ui_kit*.luau (the game-drawn UI kit) with its record backend:
+// menus, rows, saving, submenus, dialogs, notices, styles and the sprite budget,
+// driven by scripted input. The ui_kit examples must load and tick cleanly too.
+bool ui_kit_tests()
+{
+    const auto examples_dir = std::filesystem::path(luau_examples_dir);
+    const auto lib_src_dir = examples_dir.parent_path() / "lib";
+
+    TempDir dir("ui-kit");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+
+    std::size_t libs = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(lib_src_dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind("ui_kit", 0) != 0 || entry.path().extension() != ".luau")
+            continue;
+        std::string src;
+        CHECK(read_file_text(entry.path(), src));
+        std::ofstream out(dir.path / "lib" / name, std::ios::binary | std::ios::trunc);
+        out.write(src.data(), static_cast<std::streamsize>(src.size()));
+        CHECK(!!out);
+        ++libs;
+    }
+    CHECK(libs >= 8u);
+
+    std::size_t examples = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(examples_dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind("ui_kit_", 0) != 0 || entry.path().extension() != ".luau")
+            continue;
+        std::string src;
+        CHECK(read_file_text(entry.path(), src));
+        CHECK(src.size() < 64u * 1024u);
+        CHECK(dir.write(name.c_str(), src));
+        ++examples;
+    }
+    CHECK(examples >= 7u);
+    // the examples, the check script: more than the default 8 scripts a folder
+    CHECK(dir.write("vise.ini", "[vise]\nmax_scripts = 16\n"));
+
+    // One step a tick: a tick has an execution budget, and drawing a menu is
+    // most of one.
+    CHECK(dir.write("check_ui_kit.luau", R"(
+        local UI = require("ui_kit")
+        local Draw, Input = UI.draw, UI.input
+        Draw.use("record")
+        Draw.set_screen(1920, 1080)
+
+        local plan = {}
+        local function run(fn) table.insert(plan, { run = fn }) end
+        local function idle() table.insert(plan, { held = {} }) end
+        local function press(action)
+            table.insert(plan, { held = { [action] = true } })
+            idle()
+        end
+
+        local picked, toggled, level, mode = 0, nil, nil, nil
+        local m, sub, again = nil, nil, nil
+        local answer, index, name = nil, nil, nil
+        local heard = {}
+
+        run(function()
+            -- Text measures grow with the text.
+            local short, long = Draw.measure("Hello", 24), Draw.measure("Hello Hello", 24)
+            assert(short > 0 and long > short)
+            -- The game's faces: plain rows, condensed titles, heavy hints.
+            local plain = Draw.measure("SETTINGS", 24, "plain")
+            local cond = Draw.measure("SETTINGS", 24, "condensed")
+            local heavy = Draw.measure("SETTINGS", 24, "heavy")
+            assert(cond < plain * 0.95, "condensed " .. cond .. " vs plain " .. plain)
+            assert(heavy < plain * 0.95, "heavy " .. heavy .. " vs plain " .. plain)
+            assert(Draw.measure("SETTINGS", 24, true) == Draw.measure("SETTINGS", 24, "bold"))
+            assert(Draw.measure("SETTINGS", 24) == plain)
+            Draw.begin_frame()
+            local before = #Draw.state.record
+            Draw.text("AB", 0, 0, { size = 24, face = "condensed" })
+            local a = Draw.state.record[before + 1]
+            Draw.text("AB", 0, 0, { size = 24 })
+            local b = Draw.state.record[before + 3]
+            assert(a and b and (a[12] ~= b[12] or a[13] ~= b[13]), "condensed glyphs come from their own atlas rects")
+            Draw.end_frame()
+            -- Named images: atlas icons (stand-ins in the kit's own atlas), drawn buttons.
+            local KitFont = require("ui_kit_font")
+            assert(Draw.has_icon("lock") and Draw.has_icon("arrow_right") and Draw.has_icon("btn_a"))
+            assert(not Draw.has_icon("no_such_icon"))
+            Draw.begin_frame()
+            before = #Draw.state.record
+            assert(Draw.icon("lock", 10, 20, 32, 32))
+            local p = Draw.state.record[before + 1]
+            local r = KitFont.icons.lock
+            assert(p and p[1] == "icon" and math.abs(p[12] - r[1] / KitFont.width) < 1e-6
+                and math.abs(p[13] - r[2] / KitFont.height) < 1e-6, "lock comes from its atlas rect")
+            before = #Draw.state.record
+            assert(Draw.icon("btn_a", 0, 0, 26, 26))
+            assert(#Draw.state.record - before >= 2, "a button is a disc and its letter")
+            assert(not Draw.icon("no_such_icon", 0, 0, 10, 10))
+            -- The game's button names (d-pad and stick directions) all draw; LB keeps
+            -- its own shape: as wide as A, 0.6 as tall.
+            assert(Draw.has_icon("btn_dpad_down") and Draw.has_icon("btn_rs_up") and Draw.has_icon("btn_l3"))
+            assert(Draw.icon("btn_dpad_down", 0, 0, 30, 30), "a d-pad direction draws")
+            local bw, bh = Draw.button_size("btn_lb", 30)
+            assert(bw == 30 and bh > 17 and bh < 19.5, "LB is as wide as A and about 0.6 as tall")
+            bw, bh = Draw.button_size("btn_a", 30)
+            assert(bw == 30 and bh == 30, "A is round")
+            Draw.end_frame()
+        end)
+        run(function()
+            sub = UI.menu("Sub", { { "Inner", function() picked += 10 end } })
+            m = UI.menu("Test", {
+                { "Pick", function() picked += 1 end },
+                UI.toggle("Flag", false, function(on) toggled = on end, { id = "flag" }),
+                UI.slider("Level", { min = 0, max = 10, step = 2, value = 4, id = "level" }, function(v) level = v end),
+                UI.choice("Mode", { "A", "B", "C" }, 1, function(text) mode = text end, { id = "mode" }),
+                UI.submenu("More", sub),
+                { "Off", function() picked += 100 end, disabled = true },
+            }, { save = "kit_test" })
+            assert(not UI.busy())
+            m:open()
+        end)
+        idle()
+        run(function()
+            assert(UI.is_open(m) and UI.busy())
+            local drawn = Draw.count()
+            assert(drawn > 20 and drawn < 360, "menu pieces: " .. drawn)
+        end)
+        press("accept")
+        run(function() assert(picked == 1) end)
+        press("down")
+        press("accept")
+        run(function()
+            assert(toggled == true and m:value("flag") == true)
+            assert(vise.storage.get("ui_kit:kit_test:flag") == true)
+        end)
+        press("down")
+        press("right")
+        run(function() assert(level == 6 and m:value("level") == 6) end)
+        press("down")
+        press("left")
+        run(function() assert(mode == "C", "choices wrap") end)
+        press("down")
+        press("accept")
+        run(function() assert(UI.is_open(sub) and UI.is_open(m), "a menu counts as open while its submenu is") end)
+        press("accept")
+        run(function() assert(picked == 11) end)
+        press("back")
+        run(function() assert(UI.is_open(m) and not UI.is_open(sub)) end)
+        press("down")
+        press("accept")
+        run(function() assert(picked == 11, "a disabled row does nothing") end)
+        press("back")
+        run(function()
+            assert(not UI.is_open(m) and not UI.busy())
+            -- Saved values come back in a new menu with the same save name.
+            again = UI.menu("Again", {
+                UI.toggle("Flag", false, nil, { id = "flag" }),
+                UI.slider("Level", { min = 0, max = 10, step = 2, value = 0, id = "level" }),
+                UI.choice("Mode", { "A", "B", "C" }, 1, nil, { id = "mode" }),
+            }, { save = "kit_test" })
+            assert(again:value("flag") == true and again:value("level") == 6 and again:value("mode") == "C")
+        end)
+        -- A row on_open hides gives up the highlight, and A does not run it.
+        local hid, ran_hidden, ran_shown = nil, false, false
+        run(function()
+            hid = UI.menu("Hide", {
+                UI.action("Gone", function() ran_hidden = true end, { id = "gone" }),
+                UI.action("Here", function() ran_shown = true end),
+            }, { on_open = function(menu) menu:get("gone").hidden = true end })
+            hid:open()
+        end)
+        idle()
+        press("accept")
+        run(function()
+            assert(not ran_hidden and ran_shown, "A runs the first row that is shown")
+            UI.close_all()
+        end)
+        -- The game's full-screen alert, confirm and choose as alerts, and the
+        -- in-world pieces, which are the game's own (the kit draws none).
+        local alert, closed_with = nil, nil
+        run(function()
+            UI.close_all()
+            alert = UI.alert({ title = "No network connection", body = "We couldn't connect.",
+                on_close = function(a) closed_with = a end })
+        end)
+        idle()
+        run(function()
+            assert(UI.busy() and UI.is_open(alert), "an alert takes the controls")
+            assert(alert.drawn.title == "NO NETWORK CONNECTION" and alert.drawn.lines == 1,
+                tostring(alert.drawn.title) .. " " .. tostring(alert.drawn.lines))
+            assert(alert.drawn.hints == 1, "one hint: GOT IT")
+        end)
+        press("back")
+        run(function() assert(UI.is_open(alert) and closed_with == nil, "B does nothing without a B hint") end)
+        press("accept")
+        run(function()
+            assert(not UI.busy() and closed_with == "accept", "A closes it: " .. tostring(closed_with))
+            UI.confirm("Sell?", "The car goes for good.", function(yes) answer = yes end)
+        end)
+        idle()
+        press("accept")
+        run(function()
+            assert(answer == true and not UI.busy(), "A says yes")
+            UI.confirm("Sell?", "The car goes for good.", function(yes) answer = yes end)
+        end)
+        idle()
+        press("back")
+        run(function()
+            assert(answer == false and not UI.busy(), "B says no")
+            UI.choose("Where?", "Pick one.", { "X", "Y", "Z" }, function(i, n) index, name = i, n end)
+        end)
+        idle()
+        press("alt")
+        run(function()
+            assert(index == 2 and name == "Y", "X picks the second: " .. tostring(index))
+            assert(not pcall(UI.choose, "Where?", "Pick one.", { "1", "2", "3", "4" }, function() end),
+                "four options are more than the game's buttons")
+            UI.choose("Where?", "Pick one.", { "X", "Y" }, function(i, n) index, name = i, n end)
+        end)
+        idle()
+        press("back")
+        run(function()
+            assert(index == nil and name == nil and not UI.busy(), "B picks nothing")
+            local asked = {}
+            UI.hooks.notice = function(kind, title, body, picture, seconds, answers)
+                table.insert(asked, { kind, title, body, seconds })
+                return 7
+            end
+            Draw.begin_frame()
+            local before = Draw.count()
+            local id = UI.notify("Saved.", { seconds = 3 })
+            assert(id == 7 and Draw.count() == before, "a notice is the game's: nothing drawn")
+            assert(#asked == 1 and asked[1][1] == "tip" and asked[1][3] == "Saved." and asked[1][4] == 3)
+            UI.notify("Body", { title = "Title" })
+            assert(asked[2][1] == "card" and asked[2][2] == "Title" and asked[2][3] == "Body")
+            UI.band({ title = "Warning", body = "Leaving the area." })
+            assert(asked[3][1] == "choice" and asked[3][2] == "Warning" and asked[3][3] == "Leaving the area.")
+            assert(Draw.count() == before)
+            Draw.end_frame()
+            UI.hooks.notice = function() return false, "game ui bridge unavailable" end
+            local ok, why = UI.notify("No bridge")
+            assert(ok == false and why == "game ui bridge unavailable")
+            UI.hooks.notice = nil
+            -- The game's list menu needs the game: without its natives it says so.
+            local l, why2 = UI.list({ rows = { "A", "B" }, on_select = function() end })
+            assert(l == false and type(why2) == "string", tostring(why2))
+        end)
+        idle()
+        -- The game's pause look: a pause screen asks for the world's blur while
+        -- it is open; moves, picks and going back ask for the menu sounds.
+        local blurs, sounds, bp = {}, {}, nil
+        run(function()
+            UI.close_all()
+            UI.hooks.blur = function(on)
+                table.insert(blurs, on)
+                return true
+            end
+            UI.hooks.sound = function(name) table.insert(sounds, name) end
+            bp = UI.menu("Blur", { UI.action("One"), UI.action("Two") })
+            bp:open()
+        end)
+        idle()
+        run(function()
+            assert(#blurs == 1 and blurs[1] == true, "a pause screen asks for the blur: " .. #blurs)
+        end)
+        press("down")
+        run(function() assert(sounds[#sounds] == "nav", "a move plays nav: " .. tostring(sounds[#sounds])) end)
+        press("back")
+        run(function()
+            assert(not UI.is_open(bp), "B closes it")
+            assert(#blurs == 2 and blurs[2] == false, "closing lets the blur go: " .. #blurs)
+            assert(sounds[#sounds] == "back", "going back plays back: " .. tostring(sounds[#sounds]))
+            -- an alert covers the world: no blur asked for
+            UI.alert({ title = "T", body = "B" })
+        end)
+        idle()
+        run(function()
+            assert(blurs[#blurs] == false and #blurs <= 3, "an alert keeps the blur off")
+            UI.close_all()
+            UI.hooks.blur, UI.hooks.sound = nil, nil
+        end)
+        idle()
+        -- A key can run a function too (the game's own list has no screen to open)
+        local fired = 0
+        run(function()
+            UI.close_all()
+            UI.open_with(function() fired += 1 end, { key = "F1" })
+        end)
+        press("combo:bind1")
+        run(function()
+            assert(fired == 1, "the bound function ran: " .. fired)
+            assert(not UI.busy(), "a bound function takes no controls")
+        end)
+        idle()
+        -- The game's pause screens.
+        local Look = require("ui_kit_look")
+        local home, game_page = nil, nil
+        run(function()
+            -- Text is placed by its cap height, as measured on the game's screens.
+            local s = Draw.cap_size(17.6, "plain")
+            assert(math.abs(Draw.cap_height(s, "plain") - 17.6) < 0.5, "cap size")
+            local rows = {}
+            for i = 1, 6 do
+                table.insert(rows, UI.action("Row " .. i, nil, { icon = "menu_map" }))
+            end
+            home = UI.pause({ rows = rows })
+            UI.close_all()
+            home:open()
+        end)
+        idle()
+        run(function()
+            assert(home.drawn.logo and not home.drawn.title, "the home shows the logo, no title")
+            assert(math.abs(home.drawn.bar_y - Look.pause.bar_y(1, true)) < 0.01, "highlight on row 1")
+        end)
+        press("down")
+        run(function()
+            assert(home.selected == 2 and math.abs(home.drawn.bar_y - Look.pause.bar_y(2, true)) < 0.01)
+        end)
+        for _ = 1, 5 do
+            press("down")
+        end
+        run(function() assert(home.selected == 1, "the game's pause list wraps") end)
+        press("back")
+        run(function()
+            assert(not UI.is_open(home), "B closes the home")
+            game_page = UI.menu("Game", { UI.action("Save Game", function() error("boom") end), UI.action("Load Game") })
+            game_page:open()
+        end)
+        idle()
+        run(function() assert(game_page.drawn.title and not game_page.drawn.logo, "a sub-page has its title, no logo") end)
+        press("accept")
+        run(function()
+            assert(UI.is_open(game_page), "a row that errors leaves the screen open")
+            -- Two scripts open in one tick: the other one's announcement, then ours.
+            UI.close_all()
+            vise.events.emit("vise.ui_kit.focus", { owner = "a script that ticked first" })
+            home:open()
+        end)
+        idle()
+        run(function()
+            assert(UI.is_open(home), "the newest of two opened in one tick stays")
+            UI.close_all()
+        end)
+        local page, thumb = nil, 0
+        run(function()
+            -- The purple page: tabs (LB/RB), headings, value rows, a 40-row tab.
+            local long = {}
+            for i = 1, 40 do
+                table.insert(long, UI.action("Item " .. i))
+            end
+            page = UI.page({
+                title = "Settings",
+                tabs = {
+                    { name = "Gameplay", rows = {
+                        UI.header("Combat"),
+                        UI.choice("A row label far too long to fit beside its value in the list at all",
+                            { "Camera & Movement", "Camera" }),
+                        UI.slider("Aim Assist Strength", { min = 0, max = 4, step = 1, value = 2, key = "ui_kit_test:aim" }),
+                        UI.toggle("Shooting Assist", true),
+                    } },
+                    { name = "Long", rows = long },
+                    { name = "Audio", rows = { UI.header("Setup"), UI.toggle("Mono Audio", false) } },
+                },
+            })
+            UI.close_all()
+            page:open()
+        end)
+        idle()
+        run(function()
+            assert(UI.is_open(page) and page.tab == 1 and page.drawn.tab == 1, "the page opens on its first tab")
+            assert(page:list().selected == 2, "the highlight starts on the first row, under the heading")
+            local d = page.drawn
+            assert(d.label_end ~= nil and d.value_left ~= nil, "the long row was drawn")
+            assert(d.label_end <= d.value_left, "a long label is cut before its value: " .. d.label_end .. " > " .. d.value_left)
+        end)
+        press("down")
+        press("right")
+        run(function()
+            local r = page:list():current()
+            assert(r.kind == "slider" and r.value == 3, "Right moves a slider")
+            assert(vise.storage.get("ui_kit_test:aim") == 3, "a slider saves under its key")
+        end)
+        press("left")
+        run(function()
+            assert(page:list():current().value == 2 and vise.storage.get("ui_kit_test:aim") == 2, "Left moves it back")
+        end)
+        press("tab_right")
+        run(function()
+            assert(page.tab == 2 and page:list().selected == 1, "RB: the next tab, highlight on its first row")
+            assert(page.drawn.counter == "1 / 40", tostring(page.drawn.counter))
+            thumb = page.drawn.thumb_y
+            assert(thumb ~= nil, "a 40-row tab has a scroll bar")
+        end)
+        for _ = 1, 20 do
+            press("down")
+        end
+        run(function()
+            assert(page.drawn.counter == "21 / 40", tostring(page.drawn.counter))
+            assert(page.drawn.thumb_y > thumb, "the scroll bar's thumb moves down")
+        end)
+        press("tab_left")
+        press("tab_left")
+        run(function()
+            assert(page.tab == 3 and page:list().selected == 2, "LB wraps to the last tab, highlight on its first row")
+        end)
+        press("back")
+        run(function()
+            assert(not UI.is_open(page), "B closes the page")
+            page:open()
+        end)
+        idle()
+        run(function()
+            assert(page.drawn.tab == 3, "it opens again where it was")
+            UI.close_all()
+        end)
+        local map, picked = nil, nil
+        run(function()
+            -- The map-section look: tab names in a top bar; a tab of picture
+            -- cards, a sheet of stats and a filtered log.
+            local cards = {}
+            for i = 1, 12 do
+                table.insert(cards, { label = "Card " .. i, image = "lock",
+                    on_select = function(c) picked = c.label end })
+            end
+            local stats = {}
+            for i = 1, 16 do
+                table.insert(stats, { label = "Stat " .. i, value = tostring(i) })
+            end
+            map = UI.page({
+                bar = "top",
+                tabs = {
+                    { name = "Jason", sheet = { title = "Jason Duval", rows = stats } },
+                    { name = "Brief", filters = { "All", "Dialogue", "Help Text" }, rows = {
+                        { text = "One", filter = "Dialogue" },
+                        { text = "Two", filter = "Help Text" },
+                        { text = "Three", filter = "Dialogue" },
+                    } },
+                    { name = "Progress", cards = cards },
+                },
+            })
+            UI.close_all()
+            map:open()
+            map:set_tab(3)
+        end)
+        idle()
+        run(function()
+            assert(map.drawn.tab == 3 and map.drawn.counter == "1 / 12", tostring(map.drawn.counter))
+        end)
+        press("right")
+        run(function()
+            assert(map.drawn.counter == "2 / 12", "Right picks the next card: " .. tostring(map.drawn.counter))
+        end)
+        press("left")
+        run(function()
+            assert(map.drawn.counter == "1 / 12", "Left goes back: " .. tostring(map.drawn.counter))
+        end)
+        for _ = 1, 6 do
+            press("right")
+        end
+        run(function()
+            local d = map.drawn
+            assert(d.counter == "7 / 12", tostring(d.counter))
+            assert(d.card_x >= 0 and d.card_x + d.card_w <= Draw.width(), "the picked card scrolls into view: " .. d.card_x)
+        end)
+        press("accept")
+        run(function()
+            assert(picked == "Card 7", "A calls the card's on_select: " .. tostring(picked))
+        end)
+        press("tab_right")
+        run(function()
+            assert(map.tab == 1 and map.drawn.sheet_first == 1, "RB wraps to the sheet, at its top")
+        end)
+        press("down")
+        run(function()
+            assert(map.drawn.sheet_first == 2, "Down scrolls the sheet: " .. tostring(map.drawn.sheet_first))
+        end)
+        press("tab_right")
+        run(function()
+            assert(map.tab == 2 and map.drawn.entries == 3, "the log shows every entry under All: " .. tostring(map.drawn.entries))
+        end)
+        press("down")
+        run(function()
+            assert(map.drawn.entries == 2, "Dialogue shows its own two: " .. tostring(map.drawn.entries))
+        end)
+        press("back")
+        run(function()
+            assert(not UI.is_open(map), "B closes the page")
+            map:open()
+        end)
+        idle()
+        run(function()
+            UI.close_all()
+        end)
+        run(function()
+            assert(not UI.busy() and Draw.count() > 0)
+            -- Opening a menu tells the kit in every other script...
+            vise.events.on("vise.ui_kit.focus", function(p) table.insert(heard, p) end)
+            again:open()
+            assert(#heard == 1 and type(heard[1]) == "table" and type(heard[1].owner) == "string")
+            -- ...and another script's menu opening closes ours on our next tick.
+            vise.events.emit("vise.ui_kit.focus", { owner = "another script" })
+            assert(UI.busy(), "closes on the next tick, not inside the event")
+        end)
+        idle()
+        run(function()
+            assert(not UI.busy() and not UI.is_open(again), "another script's menu took over")
+            -- Our own announcement never closes our own menu.
+            again:open()
+            vise.events.emit("vise.ui_kit.focus", heard[1])
+        end)
+        idle()
+        run(function()
+            assert(UI.is_open(again), "our own menu stays")
+            UI.close_all()
+            vise.log("UI_KIT_OK")
+        end)
+        -- Ready-made HUD pieces in the game's look: drawn every tick without
+        -- taking the controls, hidden under a screen (a hold prompt reads its button).
+        run(function()
+            UI.close_all()
+            Input.set_test({})
+            local function rect_w(w)
+                for _, p in ipairs(Draw.state.record) do
+                    if p[1] == "rect" and math.abs(p[4] - w) < 0.01 then
+                        return true
+                    end
+                end
+                return false
+            end
+            -- a bar: the fill is that part of the track, never more than all of it
+            Draw.begin_frame()
+            local bh = UI.bar(100, 100, 300, 0.5, { label = "Fuel", value = "50%" })
+            assert(bh > 0 and rect_w(150), "half a bar")
+            UI.bar(100, 200, 300, 1.7)
+            assert(rect_w(300) and not rect_w(510), "a bar stops at full")
+            Draw.end_frame()
+            -- a panel: drawn every tick, as tall as its lines, hidden on request
+            local p = UI.panel({ title = "Delivery", value = "2 / 5", lines = { "Pick up at the docks", "Cash on drop" } })
+            UI.tick(1 / 60)
+            assert(#Draw.state.record > 0, "the panel draws")
+            local below_cash = false
+            for _, r in ipairs(Draw.state.record) do
+                below_cash = below_cash or (r[1] == "rect" and r[3] == 56 + 64 and r[4] == 520)
+            end
+            assert(below_cash, "top right: under the game's money")
+            local _, h2 = p:size()
+            p:set({ lines = { "Pick up at the docks" } })
+            local _, h1 = p:size()
+            assert(h1 < h2, "fewer lines, a shorter panel")
+            p:set({ meter = { 0.5, "Cargo", "50%" } })
+            local _, hm = p:size()
+            UI.tick(1 / 60)
+            assert(hm > h1 and rect_w(230), "a meter under the lines: half of the inner width")
+            p:hide()
+            UI.tick(1 / 60)
+            assert(#Draw.state.record == 0, "a hidden panel draws nothing")
+            p:remove()
+            -- a checklist's items can start failed
+            local failed = UI.checklist({ items = { { "Gone", false }, { "Done", true }, "To do" } })
+            assert(failed.items[1].state == false and failed.items[2].state == true and failed.items[3].state == nil,
+                "false in the list is failed: " .. tostring(failed.items[1].state))
+            failed:remove()
+            -- a page with one tab shows no LB / RB: they have nothing to switch to
+            local function bumpers(tabs)
+                local G = UI.look.page
+                local one = UI.page({ title = "One", tabs = tabs })
+                one:open()
+                Draw.begin_frame()
+                one:draw(true)
+                local n = 0
+                for _, q in ipairs(Draw.state.record) do
+                    if math.abs(q[2] - G.lb_x) < 0.5 and math.abs(q[3] - G.pill_y) < 0.5 then
+                        n += 1
+                    end
+                end
+                UI.close_all()
+                return n
+            end
+            assert(bumpers({ { name = "Only", rows = { UI.action("Row") } } }) == 0, "one tab: no LB")
+            assert(bumpers({ { name = "A", rows = { UI.action("Row") } }, { name = "B", rows = {} } }) > 0, "two tabs: LB")
+            -- a meter with its fields named works too
+            local named = UI.panel({ title = "Named", meter = { fraction = 0.25, label = "Cargo" } })
+            UI.tick(1 / 60)
+            assert(rect_w(115), "named: a quarter of the inner width")
+            named:remove()
+            -- a timer counts down, says once that it ran out, and pauses
+            local done = 0
+            local t = UI.timer(1, { label = "Time Left", on_done = function() done += 1 end })
+            for _ = 1, 3 do UI.tick(0.25) end
+            assert(t:text() == "0:01", "a part second left shows as one: " .. t:text())
+            for _ = 1, 3 do UI.tick(0.25) end
+            assert(t.left == 0 and done == 1 and t:text() == "0:00", "ran out once")
+            t:set(75)
+            assert(t:text() == "1:15", t:text())
+            t:pause()
+            UI.tick(0.25)
+            assert(t.left == 75, "a paused timer keeps its time")
+            t:remove()
+            -- an objective shows for its time, then fades out
+            local o = UI.objective("Take the car to the **garage**.", { time = 1 })
+            UI.tick(0.25)
+            assert(#Draw.state.record > 0 and o:showing(), "the objective shows")
+            for _ = 1, 6 do UI.tick(0.25) end
+            assert(not o:showing() and #Draw.state.record == 0, "and goes after its time")
+            o:remove()
+        end)
+        run(function()
+            -- a hold prompt fires once its button is held long enough, once a hold
+            local fired = 0
+            local hp = UI.hold("extra", "Hold to Sell", { time = 0.5, on_done = function() fired += 1 end })
+            Input.set_test({ extra = true })
+            UI.tick(0.25)
+            assert(fired == 0 and hp.progress > 0 and hp.progress < 1, "filling")
+            UI.tick(0.25)
+            UI.tick(0.25)
+            assert(fired == 1, "fired once while held: " .. fired)
+            Input.set_test({})
+            UI.tick(0.25)
+            assert(hp.progress == 0, "let go: empty again")
+            -- a screen on top has the controls: the prompt waits
+            local mm = UI.menu("Hold Test", { UI.action("Row") })
+            mm:open()
+            Input.set_test({ extra = true })
+            UI.tick(0.25)
+            UI.tick(0.25)
+            UI.tick(0.25)
+            assert(fired == 1 and hp.progress == 0, "no progress under a screen")
+            UI.close_all()
+            hp:remove()
+            Input.set_test({})
+            vise.log("UI_KIT_PIECES_OK")
+        end)
+        run(function()
+            -- a label over a person or a place, with its distance; nothing off screen or too far
+            UI.hooks.world_to_screen = function(x, _y, _z)
+                if x > 100 then
+                    return nil, nil
+                end
+                return 0.5, 0.25
+            end
+            UI.hooks.entity_pos = function(_h) return 1, 2, 3 end
+            UI.hooks.player_pos = function() return 1, 2, -7 end
+            local lb = UI.label(7, "Target", { distance = true })
+            UI.tick(1 / 60)
+            local mid = false
+            for _, r in ipairs(Draw.state.record) do
+                mid = mid or (r[1] == "rect" and math.abs(r[2] + r[4] / 2 - Draw.width() / 2) < 0.01 and r[3] < 270)
+            end
+            assert(mid and lb.detail == "10 m", "centred over the point, its distance under it: " .. tostring(lb.detail))
+            lb:set({ max_distance = 5 })
+            UI.tick(1 / 60)
+            assert(#Draw.state.record == 0, "too far: not drawn")
+            lb:remove()
+            local off = UI.label({ 200, 0, 0 }, "Behind You")
+            UI.tick(1 / 60)
+            assert(#Draw.state.record == 0, "off screen: not drawn")
+            off:remove()
+            UI.hooks.world_to_screen, UI.hooks.entity_pos, UI.hooks.player_pos = nil, nil, nil
+            -- a busy spinner with its words
+            local sp = UI.spinner("Saving")
+            UI.tick(0.25)
+            assert(#Draw.state.record >= 9, "dots and words")
+            sp:set("Loading")
+            sp:hide()
+            UI.tick(0.25)
+            assert(#Draw.state.record == 0, "hidden")
+            sp:remove()
+            -- a checklist: ticked, failed, added
+            local cl = UI.checklist({ title = "Jobs", items = { "Find the van", "Drive to the docks", "Drop the cargo" } })
+            UI.tick(1 / 60)
+            assert(#Draw.state.record > 0, "the checklist draws")
+            local _, h3 = cl:size()
+            cl:check(1)
+            cl:check(3, false)
+            assert(cl.items[1].state == true and cl.items[2].state == nil and cl.items[3].state == false)
+            cl:add("Get paid")
+            local _, h4 = cl:size()
+            assert(h4 > h3, "one more row")
+            UI.tick(1 / 60)
+            cl:remove()
+            -- subtitles: in turn, each for its time; long words wrap
+            local sub = UI.subtitles()
+            sub:say("Lucia", "Get in the car.", 1)
+            sub:say(nil, "Second line.", 1)
+            UI.tick(0.25)
+            assert(sub:current() == "Get in the car." and #Draw.state.record > 0, "the first line")
+            for _ = 1, 4 do UI.tick(0.25) end
+            assert(sub:current() == "Second line.", "then the next: " .. tostring(sub:current()))
+            for _ = 1, 4 do UI.tick(0.25) end
+            assert(sub:current() == nil and #Draw.state.record == 0, "then nothing")
+            sub:say("A", string.rep("words ", 60), 1)
+            UI.tick(1 / 60)
+            assert(sub:lines() >= 2, "a long line wraps")
+            sub:remove()
+            vise.log("UI_KIT_PIECES2_OK")
+        end)
+        -- One Mods menu for every script that uses the kit: each registers its
+        -- screens, one script hosts the list, and picking another script's row
+        -- asks that script to open it.
+        local mine, hub, asked, listed = nil, nil, nil, 0
+        run(function()
+            vise.events.on("vise.ui_kit.mods", function(p)
+                if type(p) == "table" and p.kind == "open" then
+                    asked = p
+                end
+            end)
+            mine = UI.menu("Mine", { UI.action("Row") })
+            -- "!" sorts first: the example scripts beside this one list theirs too
+            UI.register("!Test Mod", mine, { desc = "A test mod." })
+            vise.events.emit("vise.ui_kit.mods", { kind = "add", owner = "~another script", name = "!Other Mod", desc = "Someone else's." })
+        end)
+        idle()
+        run(function()
+            local names = UI.mods()
+            listed = #names
+            assert(names[1] == "!Other Mod" and names[2] == "!Test Mod", "both listed, by name")
+            hub = UI.open_mods()
+            assert(hub ~= nil and UI.is_open(hub), "this script hosts the list")
+        end)
+        press("accept")
+        idle()
+        run(function()
+            assert(asked ~= nil and asked.owner == "~another script" and asked.name == "!Other Mod", "the other script is asked")
+        end)
+        press("down")
+        press("accept")
+        run(function()
+            assert(UI.is_open(mine), "our own opens over the list")
+        end)
+        press("back")
+        run(function()
+            assert(UI.is_open(hub) and not UI.is_open(mine), "back: the list again")
+            UI.close_all()
+            vise.events.emit("vise.ui_kit.mods", { kind = "bye", owner = "~another script" })
+        end)
+        idle()
+        run(function()
+            assert(#UI.mods() == listed - 1, "a script that unloads leaves the list")
+        end)
+        -- a quick-pick wheel: the D-pad or stick points, A picks, B closes
+        local wheel, wheel_pick = nil, nil
+        run(function()
+            wheel = UI.wheel({ "Map", "Phone", "Camera", "Radio", "Car", "Wave", "Whistle", "Call" },
+                function(i) wheel_pick = i end)
+            UI.focus(wheel)
+        end)
+        table.insert(plan, { held = { up = true, right = true } })
+        run(function()
+            assert(wheel.selected == 2, "up and right: the second, at 45 degrees: " .. tostring(wheel.selected))
+        end)
+        table.insert(plan, { held = { left = true } })
+        run(function()
+            assert(wheel.selected == 7, "left: the seventh")
+        end)
+        table.insert(plan, { held = { left = true, accept = true } })
+        idle()
+        run(function()
+            assert(wheel_pick == 7 and not UI.is_open(wheel), "A picks it and closes")
+        end)
+        -- an on-screen keyboard: D-pad and A type, X deletes, Y is done
+        local kb, typed = nil, nil
+        run(function()
+            kb = UI.keyboard({ title = "Name Your Car", on_done = function(t) typed = t end })
+            UI.focus(kb)
+        end)
+        press("accept")
+        press("right")
+        press("accept")
+        run(function()
+            assert(kb.value == "Qw", "the first letter a capital: " .. kb.value)
+        end)
+        press("alt")
+        run(function()
+            assert(kb.value == "Q")
+            kb:type("uick")
+        end)
+        press("extra")
+        run(function()
+            assert(typed == "Quick" and not UI.is_open(kb), "done: " .. tostring(typed))
+            local n = UI.keyboard({ numeric = true, max = 3 })
+            n:type("12a345")
+            assert(n.value == "123", "numbers only, three at most: " .. n.value)
+            assert(UI.keyboard({ value = "Coupe" }).value == "Coupe", "a starting value")
+        end)
+        -- a direction still held from the screen before (the stick pointing at
+        -- the wheel's choice) must not repeat into the screen that opens
+        -- (opened over another screen, as from the wheel over the Mods page)
+        local kb2 = nil
+        run(function()
+            UI.focus(UI.menu("Under", { UI.action("Row") }))
+            kb2 = UI.keyboard({})
+        end)
+        table.insert(plan, { held = { right = true } })
+        run(function()
+            UI.focus(kb2)
+        end)
+        for _ = 1, 50 do
+            table.insert(plan, { held = { right = true } })
+        end
+        run(function()
+            assert(kb2.col == 1, "a held key did not move it: " .. tostring(kb2.col))
+        end)
+        idle()
+        press("right")
+        run(function()
+            assert(kb2.col == 2, "let go and pressed again, it moves")
+            UI.close_all()
+            vise.log("UI_KIT_MODS_OK")
+        end)
+        -- The game's look comes from the game while it runs: text and buttons
+        -- from the atlas VISE builds from the game's files, pictures from the
+        -- game's own texture sets, given back when the kit stops drawing them.
+        run(function()
+            UI.close_all()
+            local GAME = "0x00000000000000AB"
+            local TABS, CONTROLS = "0xF12C8D5E71C5119B", "0x75C5206AEF67001B"
+            local atlas_asks, set_asks, released = 0, {}, {}
+            Draw.hooks.game_atlas = function()
+                atlas_asks += 1
+                if atlas_asks == 1 then
+                    return nil, "building"
+                end
+                return { key = GAME, name = "vise_ui_kit_game_atlas", hash = 4321, width = 2048, height = 256,
+                    fonts = { { face = "plain", size = 30, line = 40, ascent = 31, descent = 9, pad = 2,
+                        cap_top = 12, cap = 21, glyphs = { 65, 100, 0, 20, 44, -1, 20, 63, 130, 0, 18, 44, -1, 16 } } },
+                    shapes = {}, icons = { btn_a = { 554, 1, 13, 13 }, lock = { 504, 0, 32, 32 } } }
+            end
+            Draw.hooks.texture_set = function(set)
+                set_asks[set] = (set_asks[set] or 0) + 1
+                return set_asks[set] >= 2
+            end
+            Draw.hooks.texture_set_release = function(set)
+                released[set] = (released[set] or 0) + 1
+                return true
+            end
+
+            -- While VISE builds the atlas: the kit's own glyphs; a picture whose
+            -- set is loading: its stand-in, or false when the kit has none.
+            Draw.begin_frame(1)
+            assert(atlas_asks == 1 and Draw.font_source() == "kit", "asked once: " .. atlas_asks)
+            Draw.text("A", 0, 0, { size = 30 })
+            assert(Draw.state.record[1][10] ~= GAME, "kit glyphs while building")
+            assert(Draw.icon("lock", 0, 0, 32, 32))
+            assert(Draw.state.record[2][10] ~= CONTROLS, "the lock's stand-in first")
+            assert(not Draw.icon("menu_map", 0, 0, 64, 64), "no stand-in for a tab picture")
+            assert(#Draw.state.record == 2)
+            Draw.begin_frame(0.5)
+            assert(atlas_asks == 1, "at most once a second")
+            Draw.begin_frame(0.5)
+            assert(atlas_asks == 2 and Draw.font_source() == "game", "ready: " .. atlas_asks)
+            Draw.text("A", 0, 0, { size = 30 })
+            local g = Draw.state.record[1]
+            assert(g[10] == GAME and g[11] == 4321 and math.abs(g[12] - 100 / 2048) < 1e-6, "the game's glyph")
+            assert(Draw.icon("btn_a", 0, 0, 26, 26) and #Draw.state.record == 2 and Draw.state.record[2][10] == GAME,
+                "a button is the game's own icon")
+            assert(Draw.icon("menu_map", 0, 0, 64, 64))
+            local p = Draw.state.record[3]
+            assert(p[10] == TABS and p[11] == vise.joaat("index_map") and p[12] == 0 and p[15] == 1,
+                "the tab picture from its set")
+            assert(Draw.icon("lock", 0, 0, 32, 32) and Draw.state.record[4][10] == CONTROLS)
+            assert(set_asks[TABS] == 2 and set_asks[CONTROLS] == 2)
+            assert(Draw.icon_size("vi_logo") == 260, "a game picture's own size")
+
+            -- A set not drawn for 10 s is given back, once; one still drawn is kept.
+            Draw.begin_frame(5.5)
+            Draw.icon("lock", 0, 0, 32, 32)
+            Draw.begin_frame(5.5)
+            Draw.icon("lock", 0, 0, 32, 32)
+            assert(released[TABS] == 1 and released[CONTROLS] == nil, "tabs given back after 11 s unused")
+            Draw.begin_frame(5.5)
+            assert(released[TABS] == 1, "given back once")
+            Draw.hooks.game_atlas, Draw.hooks.texture_set, Draw.hooks.texture_set_release = nil, nil, nil
+            vise.log("UI_KIT_LOOK_OK")
+        end)
+
+        vise.on_tick(function()
+            local item = table.remove(plan, 1)
+            if item == nil then
+                return
+            end
+            if item.run ~= nil then
+                item.run()
+            else
+                Input.set_test(item.held)
+                UI.tick(1 / 60)
+            end
+        end)
+    )"));
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    for (int i = 0; i < 640; ++i)
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u);
+    CHECK(host.logs.tick_failures == 0u);
+    CHECK(has_info(host.logs, "UI_KIT_OK"));
+    CHECK(has_info(host.logs, "UI_KIT_LOOK_OK"));
+    CHECK(has_info(host.logs, "UI_KIT_PIECES_OK"));
+    CHECK(has_info(host.logs, "UI_KIT_PIECES2_OK"));
+    CHECK(has_info(host.logs, "UI_KIT_MODS_OK"));
+    // Without the game the kit still draws in its own look, and each script
+    // drawing with it says why once (the examples run beside the check).
+    const auto told = std::count(host.logs.infos.begin(), host.logs.infos.end(),
+                                 std::string("ui_kit: the game's look is not ready (game ui bridge "
+                                             "unavailable): the kit's own font and buttons for now"));
+    CHECK(told >= 1 && told <= 16);
+    host.plugin.stop();
+    return true;
+}
+
+// A game UI table with only the kit atlas in it: the first call is still
+// building, the second hands out a two-glyph atlas, later ones fail.
+struct FakeAtlasBridge {
+    vise_gameui_api_v1 api{};
+    vise_gameui_glyph glyphs[2] = {{72u, 1u, 2u, 3u, 4u, -1, 5}, {73u, 6u, 7u, 8u, 9u, 0, 10}};
+    vise_gameui_atlas_font font{};
+    vise_gameui_atlas_rect shape{"white", 0u, 0u, 8u, 8u};
+    vise_gameui_atlas_rect icon{"btn_a", 10u, 11u, 12u, 13u};
+    vise_gameui_atlas atlas{};
+    int calls = 0;
+};
+
+vise_status_t VISE_CALL fake_game_atlas(void* ctx, const vise_gameui_atlas** out, const char** reason)
+{
+    auto& fake = *static_cast<FakeAtlasBridge*>(ctx);
+    ++fake.calls;
+    *out = nullptr;
+    *reason = nullptr;
+    if (fake.calls == 1) {
+        *reason = "building";
+        return VISE_OK;
+    }
+    if (fake.calls == 2) {
+        *out = &fake.atlas;
+        return VISE_OK;
+    }
+    *reason = "the game has no archive scaleform_fontlib.rpf open (looked at 12)";
+    return VISE_ERR_NOT_FOUND;
+}
+
+// Texture sets: 0x1111 loads on the second ask, 0x2222 is unknown, 0x3333
+// finds every hold taken; 0x1111 can be given back once.
+struct FakeSetBridge {
+    int asks = 0;
+    int releases = 0;
+};
+FakeSetBridge g_fake_sets;
+
+vise_status_t VISE_CALL fake_texture_set_request(void*, uint64_t key, int32_t* out_loaded)
+{
+    *out_loaded = 0;
+    if (key == 0x1111u) {
+        *out_loaded = ++g_fake_sets.asks >= 2 ? 1 : 0;
+        return VISE_OK;
+    }
+    return key == 0x3333u ? VISE_ERR_OUT_OF_MEMORY : VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t VISE_CALL fake_texture_set_release(void*, uint64_t key)
+{
+    if (key != 0x1111u || g_fake_sets.releases > 0)
+        return VISE_ERR_NOT_FOUND;
+    ++g_fake_sets.releases;
+    return VISE_OK;
+}
+
+bool gameui_atlas_tests()
+{
+    FakeAtlasBridge fake;
+    fake.font.face = "plain";
+    fake.font.size = 30u;
+    fake.font.line = 40;
+    fake.font.ascent = 31;
+    fake.font.descent = 9;
+    fake.font.pad = 2;
+    fake.font.cap_top = 12;
+    fake.font.cap = 21;
+    fake.font.glyph_count = 2u;
+    fake.font.glyphs = fake.glyphs;
+    fake.atlas.key = 0xDEADBEEFull;
+    fake.atlas.texture_hash = 0x1234ABCDu;
+    fake.atlas.width = 2048u;
+    fake.atlas.height = 256u;
+    fake.atlas.font_count = 1u;
+    fake.atlas.fonts = &fake.font;
+    fake.atlas.shape_count = 1u;
+    fake.atlas.shapes = &fake.shape;
+    fake.atlas.icon_count = 1u;
+    fake.atlas.icons = &fake.icon;
+    fake.api.size = sizeof(vise_gameui_api_v1);
+    fake.api.version = VISE_GAMEUI_API_VERSION;
+    fake.api.ctx = &fake;
+    fake.api.game_atlas = &fake_game_atlas;
+    fake.api.texture_set_request = &fake_texture_set_request;
+    fake.api.texture_set_release = &fake_texture_set_release;
+    g_fake_sets = {};
+
+    TempDir dir("gameui-atlas");
+    CHECK(!dir.path.empty());
+    CHECK(dir.write("check_atlas.luau", R"(
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            local a, why = vise.gameui.game_atlas()
+            if step == 1 then
+                assert(a == nil and why == "building", "first call: " .. tostring(why))
+            elseif step == 2 then
+                assert(a ~= nil and why == nil, tostring(why))
+                assert(a.key == "0x00000000DEADBEEF", a.key)
+                assert(a.name == "vise_ui_kit_game_atlas")
+                assert(a.hash == 0x1234ABCD and a.width == 2048 and a.height == 256)
+                local f = a.fonts[1]
+                assert(#a.fonts == 1 and f.face == "plain" and f.size == 30 and f.line == 40)
+                assert(f.ascent == 31 and f.descent == 9 and f.pad == 2 and f.cap_top == 12 and f.cap == 21)
+                assert(#f.glyphs == 14, "glyphs are flat, 7 numbers each")
+                assert(f.glyphs[1] == 72 and f.glyphs[6] == -1 and f.glyphs[7] == 5)
+                assert(f.glyphs[8] == 73 and f.glyphs[14] == 10)
+                local b = a.icons.btn_a
+                assert(#b == 4 and b[1] == 10 and b[2] == 11 and b[3] == 12 and b[4] == 13)
+                assert(a.shapes.white[3] == 8 and a.shapes.white[4] == 8)
+                vise.log("ATLAS_OK")
+            elseif step == 3 then
+                assert(a == nil and why ~= nil and string.find(why, "scaleform_fontlib.rpf", 1, true), tostring(why))
+                vise.log("ATLAS_FAILURE_OK")
+            end
+        end)
+    )"));
+
+    CHECK(dir.write("check_sets.luau", R"(
+        local done = false
+        vise.on_tick(function()
+            if done then return end
+            done = true
+            local a, why = vise.gameui.texture_set("0x1111")
+            assert(a == false and why == nil, "loading: " .. tostring(a) .. " " .. tostring(why))
+            a, why = vise.gameui.texture_set(0x1111)
+            assert(a == true and why == nil, "loaded: " .. tostring(a))
+            a, why = vise.gameui.texture_set("0x2222")
+            assert(a == nil and why == "not_found", tostring(why))
+            a, why = vise.gameui.texture_set("0x3333")
+            assert(a == nil and why == "out_of_memory", tostring(why))
+            a, why = vise.gameui.texture_set("nope")
+            assert(a == nil and why ~= nil, "a bad key is refused")
+            assert(vise.gameui.texture_set_release("0x1111") == true)
+            local ok, err = vise.gameui.texture_set_release("0x1111")
+            assert(ok == false and err == "not_found", tostring(err))
+            vise.log("SETS_OK")
+        end)
+    )"));
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.set_gameui_bridge != nullptr);
+    CHECK(host.set_gameui_bridge(&fake.api) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    for (int i = 0; i < 6; ++i)
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u);
+    CHECK(host.logs.tick_failures == 0u);
+    CHECK(has_info(host.logs, "ATLAS_OK"));
+    CHECK(has_info(host.logs, "ATLAS_FAILURE_OK"));
+    CHECK(has_info(host.logs, "SETS_OK"));
+    CHECK(g_fake_sets.asks == 2 && g_fake_sets.releases == 1);
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    host.plugin.stop();
+    return true;
+}
+
 } // namespace
 
 bool contains_line(const std::vector<std::string>& lines, std::string_view text)
@@ -5879,8 +6954,12 @@ int main(int argc, char** argv)
         return game_ui_map_points_tests() ? 0 : 1;
     if (scenario == "error_messages")
         return error_messages_tests() ? 0 : 1;
+    if (scenario == "ui_kit")
+        return ui_kit_tests() ? 0 : 1;
+    if (scenario == "gameui_atlas")
+        return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, or error_messages\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

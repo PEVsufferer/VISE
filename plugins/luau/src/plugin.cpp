@@ -1011,6 +1011,9 @@ private:
     static int gameui_picture_load(lua_State*);
     static int gameui_picture_release(lua_State*);
     static int gameui_picture_bind(lua_State*);
+    static int gameui_game_atlas(lua_State*);
+    static int gameui_texture_set(lua_State*);
+    static int gameui_texture_set_release(lua_State*);
     static int audio_play(lua_State*);
     static int prepare_thread(lua_State*);
     static int call_event_trampoline(lua_State*);
@@ -1478,6 +1481,12 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "picture_release");
     lua_pushcfunction(vm, gameui_picture_bind, "vise.gameui.picture_bind");
     lua_setfield(vm, -2, "picture_bind");
+    lua_pushcfunction(vm, gameui_game_atlas, "vise.gameui.game_atlas");
+    lua_setfield(vm, -2, "game_atlas");
+    lua_pushcfunction(vm, gameui_texture_set, "vise.gameui.texture_set");
+    lua_setfield(vm, -2, "texture_set");
+    lua_pushcfunction(vm, gameui_texture_set_release, "vise.gameui.texture_set_release");
+    lua_setfield(vm, -2, "texture_set_release");
 
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "gameui");
@@ -4507,6 +4516,141 @@ int Script::gameui_picture_bind(lua_State* vm)
     }
     return push_gameui_ok(
         vm, bridge->picture_bind(bridge->ctx, asset_key, picture_key));
+}
+
+// vise.gameui.texture_set(key) -> true (loaded), false (loading), or nil and
+// why. Asks the game to load one of its texture sets and holds it until
+// texture_set_release(key); a set the game has loaded already is not held.
+int Script::gameui_texture_set(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge || !bridge->texture_set_request) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "game ui bridge unavailable");
+        return 2;
+    }
+    uint64_t key = 0u;
+    if (!read_gameui_u64(vm, 1, key) || key == 0u) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "key must be a non-zero 64-bit key (number or 0x string)");
+        return 2;
+    }
+    int32_t loaded = 0;
+    const vise_status_t status = bridge->texture_set_request(bridge->ctx, key, &loaded);
+    if (status != VISE_OK) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, loaded != 0 ? 1 : 0);
+    return 1;
+}
+
+int Script::gameui_texture_set_release(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge || !bridge->texture_set_release)
+        return push_gameui_unavailable(vm);
+    uint64_t key = 0u;
+    if (!read_gameui_u64(vm, 1, key) || key == 0u) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "key must be a non-zero 64-bit key (number or 0x string)");
+        return 2;
+    }
+    return push_gameui_ok(vm, bridge->texture_set_release(bridge->ctx, key));
+}
+
+// vise.gameui.game_atlas() -> atlas table, or nil and why ("building" while
+// VISE draws it). The table: key, name, hash, width, height; fonts = { {face,
+// size, line, ascent, descent, pad, cap_top, cap, glyphs = { code, x, y, w,
+// h, xoff, advance, ... } } }; shapes and icons = { [name] = { x, y, w, h } }.
+int Script::gameui_game_atlas(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge || !bridge->game_atlas) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "game ui bridge unavailable");
+        return 2;
+    }
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* reason = nullptr;
+    const vise_status_t status = bridge->game_atlas(bridge->ctx, &atlas, &reason);
+    if (status != VISE_OK || !atlas) {
+        lua_pushnil(vm);
+        if (reason && reason[0])
+            lua_pushstring(vm, reason);
+        else
+            lua_pushstring(vm, status == VISE_OK ? "building" : vise_status_name(status));
+        return 2;
+    }
+    lua_createtable(vm, 0, 8);
+    std::array<char, 19> key{};
+    std::snprintf(key.data(), key.size(), "0x%016llX", static_cast<unsigned long long>(atlas->key));
+    lua_pushstring(vm, key.data());
+    lua_setfield(vm, -2, "key");
+    lua_pushliteral(vm, "vise_ui_kit_game_atlas");
+    lua_setfield(vm, -2, "name");
+    lua_pushnumber(vm, static_cast<double>(atlas->texture_hash));
+    lua_setfield(vm, -2, "hash");
+    lua_pushnumber(vm, static_cast<double>(atlas->width));
+    lua_setfield(vm, -2, "width");
+    lua_pushnumber(vm, static_cast<double>(atlas->height));
+    lua_setfield(vm, -2, "height");
+
+    const uint32_t fonts = atlas->fonts ? atlas->font_count : 0u;
+    lua_createtable(vm, static_cast<int>(fonts), 0);
+    for (uint32_t i = 0; i < fonts; ++i) {
+        const auto& font = atlas->fonts[i];
+        lua_createtable(vm, 0, 9);
+        lua_pushstring(vm, font.face ? font.face : "");
+        lua_setfield(vm, -2, "face");
+        const std::pair<const char*, double> metrics[] = {
+            {"size", static_cast<double>(font.size)}, {"line", static_cast<double>(font.line)},
+            {"ascent", static_cast<double>(font.ascent)}, {"descent", static_cast<double>(font.descent)},
+            {"pad", static_cast<double>(font.pad)}, {"cap_top", static_cast<double>(font.cap_top)},
+            {"cap", static_cast<double>(font.cap)}};
+        for (const auto& [name, value] : metrics) {
+            lua_pushnumber(vm, value);
+            lua_setfield(vm, -2, name);
+        }
+        const uint32_t glyphs = font.glyphs ? font.glyph_count : 0u;
+        lua_createtable(vm, static_cast<int>(glyphs * 7u), 0);
+        int at = 0;
+        for (uint32_t g = 0; g < glyphs; ++g) {
+            const auto& glyph = font.glyphs[g];
+            const double values[] = {static_cast<double>(glyph.code), static_cast<double>(glyph.x),
+                                     static_cast<double>(glyph.y), static_cast<double>(glyph.w),
+                                     static_cast<double>(glyph.h), static_cast<double>(glyph.xoff),
+                                     static_cast<double>(glyph.advance)};
+            for (const double value : values) {
+                lua_pushnumber(vm, value);
+                lua_rawseti(vm, -2, ++at);
+            }
+        }
+        lua_setfield(vm, -2, "glyphs");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    lua_setfield(vm, -2, "fonts");
+
+    const auto rects = [vm](const vise_gameui_atlas_rect* list, uint32_t count, const char* field) {
+        lua_createtable(vm, 0, static_cast<int>(list ? count : 0u));
+        for (uint32_t i = 0; list && i < count; ++i) {
+            if (!list[i].name)
+                continue;
+            lua_createtable(vm, 4, 0);
+            const double values[] = {static_cast<double>(list[i].x), static_cast<double>(list[i].y),
+                                     static_cast<double>(list[i].w), static_cast<double>(list[i].h)};
+            for (int v = 0; v < 4; ++v) {
+                lua_pushnumber(vm, values[v]);
+                lua_rawseti(vm, -2, v + 1);
+            }
+            lua_setfield(vm, -2, list[i].name);
+        }
+        lua_setfield(vm, -2, field);
+    };
+    rects(atlas->shapes, atlas->shape_count, "shapes");
+    rects(atlas->icons, atlas->icon_count, "icons");
+    return 1;
 }
 
 LightweightMutex runtime_mutex;

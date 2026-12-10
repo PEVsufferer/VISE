@@ -288,7 +288,9 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
         return false;
 
     // Locate `cmp dword ptr [rcx+10h], 0` (83 79 10 00) within the handler prologue.
-    const std::size_t cmp_limit = std::min<std::size_t>(avail, 32u);
+    // 64 bytes: handlers that save XMM registers first (the sprite draws) put
+    // the check at byte 36.
+    const std::size_t cmp_limit = std::min<std::size_t>(avail, 64u);
     std::size_t cmp_pos = 0u;
     bool found_cmp = false;
     for (std::size_t i = 0u; i + 4u <= cmp_limit; ++i) {
@@ -303,7 +305,7 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
         return false;
 
     // Follow `js short` (78 rel8) or `js near` (0F 88 rel32) to the embedded hash block.
-    const std::size_t jmp_limit = std::min<std::size_t>(avail, 48u);
+    const std::size_t jmp_limit = std::min<std::size_t>(avail, 80u);
     const auto entry_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entry));
     uint64_t target_addr = 0u;
     bool found_jmp = false;
@@ -2925,6 +2927,46 @@ private:
                     " image_size=" + std::to_string(match->identity.image_size) +
                     " coff_timestamp=" + format_hex_u32(match->identity.coff_timestamp));
 
+            // The game opens some archives (its font archive among them) only
+            // while it starts, and closes them again: its two archive
+            // factories are watched from now on, before anything else here.
+            vise::core::InlineHook archive_create_hook{};
+            vise::core::InlineHook archive_create_plain_hook{};
+            if (vise::core::game_ui_archive_watch_start(g_game_ui, matched_base,
+                                                        match->identity.image_size)) {
+                constexpr std::array<uint8_t, 16> create_prologue = {
+                    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                    0xEC, 0x30, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCB,
+                };
+                constexpr std::array<uint8_t, 15> create_plain_prologue = {
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                    0x28, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCF,
+                };
+                std::string create_error;
+                std::string create_plain_error;
+                // install() fills the original's slot before it patches, so a
+                // game thread never enters a detour without the original
+                const bool create_ok = archive_create_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x00FC2490u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_archive_create), create_prologue,
+                    create_prologue.size(), &create_error,
+                    vise::core::game_ui_archive_original(false));
+                const bool create_plain_ok = archive_create_plain_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x011A8970u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_archive_create_plain),
+                    create_plain_prologue, create_plain_prologue.size(), &create_plain_error,
+                    vise::core::game_ui_archive_original(true));
+                if (create_ok && create_plain_ok) {
+                    log(VISE_LOG_INFO, "game ui: archive factory hooks installed");
+                } else {
+                    log(VISE_LOG_WARN, "game ui: archive factory hooks: " +
+                                           (create_ok ? std::string("open ok") : create_error) +
+                                           "; " +
+                                           (create_plain_ok ? std::string("plain ok")
+                                                            : create_plain_error));
+                }
+            }
+
             // Declared before the registry so they outlive it: VISE::_SHOW_HINT's,
             // VISE::_SET_INTERACTION_PROMPT_TEXT's, VISE::_SET_TEXT_LABEL's and
             // VISE::_ADD_TEXT_MESSAGE's, VISE::_LOAD_OUTFIT_COLLECTION's, and
@@ -4207,7 +4249,10 @@ private:
                 (void)luau_set_gameui_bridge(nullptr);
                 luau_gameui_bound = false;
             }
+            vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
+            (void)archive_create_hook.uninstall();
+            (void)archive_create_plain_hook.uninstall();
             (void)settings_change_hook.uninstall();
             (void)settings_count_hook.uninstall();
             (void)pause_route_hook.uninstall();

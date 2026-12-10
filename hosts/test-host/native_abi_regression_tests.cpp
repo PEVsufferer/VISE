@@ -627,26 +627,26 @@ bool test_pdata_hash_extraction_edge_cases()
     CHECK(!extract_gta6_native_hash_from_stub(std::span<const uint8_t>{}, 0u, 0u, out));
     CHECK(!extract_gta6_native_hash_from_stub(small_buf, 64u, 0u, out));
 
-    // Exact cmp window boundary: offset 28 (28+4=32) succeeds, offset 29 (29+4=33) fails.
+    // Exact cmp window boundary: offset 60 (60+4=64) succeeds, offset 61 (61+4=65) fails.
     {
         std::vector<uint8_t> img(256u, 0x90u);
         constexpr uint64_t kHash = 0x1111AAAA2222BBBBULL;
-        // Place cmp at offset 28, js short +10 at offset 32 (next IP = 34, target = 44).
-        img[28] = 0x83u;
-        img[29] = 0x79u;
-        img[30] = 0x10u;
-        img[31] = 0x00u;
-        img[32] = 0x78u;
-        img[33] = 0x0Au;
-        img[44] = 0x48u;
-        img[45] = 0xB8u;
-        write_le_bytes<uint64_t>(img, 46u, kHash);
+        // Place cmp at offset 60, js short +10 at offset 64 (next IP = 66, target = 76).
+        img[60] = 0x83u;
+        img[61] = 0x79u;
+        img[62] = 0x10u;
+        img[63] = 0x00u;
+        img[64] = 0x78u;
+        img[65] = 0x0Au;
+        img[76] = 0x48u;
+        img[77] = 0xB8u;
+        write_le_bytes<uint64_t>(img, 78u, kHash);
 
         out = 0u;
         CHECK(extract_gta6_native_hash_from_stub(img, 0u, 0u, out));
         CHECK(out == kHash);
 
-        // Shift by +1 byte so cmp starts at offset 29 -> exceeds 32-byte prologue scan limit.
+        // Shift by +1 byte so cmp starts at offset 61 -> exceeds 64-byte prologue scan limit.
         std::vector<uint8_t> shifted(256u, 0x90u);
         std::memcpy(shifted.data() + 1u, img.data(), 100u);
         out = 0u;
@@ -680,6 +680,33 @@ bool test_pdata_hash_extraction_edge_cases()
         write_le_bytes<uint64_t>(img, 36u, kHash);
         out = 0u;
         CHECK(!extract_gta6_native_hash_from_stub(img, 0u, 0u, out));
+    }
+
+    // A handler that saves XMM registers before the check (the sprite draw natives,
+    // GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV among them): push rsi; push rdi;
+    // sub rsp, 0xB8; three vmovaps saves; then cmp at offset 36, mov rdi, rcx and a
+    // js near at offset 43 whose 6 bytes end at 49, past the old 48-byte limit.
+    {
+        std::vector<uint8_t> img(512u, 0x90u);
+        constexpr uint64_t kHash = 0x9F47B86CD5A28148ULL;
+        const std::array<uint8_t, 49> prologue{
+            0x56u, 0x57u, 0x48u, 0x81u, 0xECu, 0xB8u, 0x00u, 0x00u, 0x00u,
+            0xC5u, 0x78u, 0x29u, 0x84u, 0x24u, 0xA0u, 0x00u, 0x00u, 0x00u,
+            0xC5u, 0xF8u, 0x29u, 0xBCu, 0x24u, 0x90u, 0x00u, 0x00u, 0x00u,
+            0xC5u, 0xF8u, 0x29u, 0xB4u, 0x24u, 0x80u, 0x00u, 0x00u, 0x00u,
+            0x83u, 0x79u, 0x10u, 0x00u,                   // cmp dword ptr [rcx+10h], 0
+            0x48u, 0x89u, 0xCFu,                          // mov rdi, rcx
+            0x0Fu, 0x88u, 0xC4u, 0x00u, 0x00u, 0x00u,     // js +0xC4 -> 49 + 196 = 245
+        };
+        std::memcpy(img.data(), prologue.data(), prologue.size());
+        img[245] = 0x48u;
+        img[246] = 0xB9u;
+        write_le_bytes<uint64_t>(img, 247u, kHash);
+        out = 0u;
+        CHECK(extract_gta6_native_hash_from_stub(img, 0u, kHash, out));
+        CHECK(out == kHash);
+        // Still exact: another expected hash is not matched.
+        CHECK(!extract_gta6_native_hash_from_stub(img, 0u, kHash + 1u, out));
     }
 
     // Truncated `js near` (0F 88) at end of buffer must not OOB-read.

@@ -103,6 +103,22 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.game_ui COMMAND vise_game_ui_tests)
     set_tests_properties(vise.offline.core.game_ui PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_swf_raster_tests swf_raster_tests.cpp)
+    target_link_libraries(vise_swf_raster_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_swf_raster_tests)
+    add_test(NAME vise.offline.core.swf_raster COMMAND vise_swf_raster_tests)
+    set_tests_properties(vise.offline.core.swf_raster PROPERTIES TIMEOUT 60)
+
+    add_executable(vise_swf_dump swf_dump.cpp)
+    target_link_libraries(vise_swf_dump PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_swf_dump)
+
+    add_executable(vise_game_files_tests game_files_tests.cpp)
+    target_link_libraries(vise_game_files_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_game_files_tests)
+    add_test(NAME vise.offline.core.game_files COMMAND vise_game_files_tests)
+    set_tests_properties(vise.offline.core.game_files PROPERTIES TIMEOUT 15)
+
     add_executable(vise_hud_hint_tests hud_hint_tests.cpp)
     target_link_libraries(vise_hud_hint_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_hud_hint_tests)

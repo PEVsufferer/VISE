@@ -102,7 +102,9 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
         return false;
 
     // Locate `cmp dword ptr [rcx+10h], 0` (83 79 10 00) within the handler prologue.
-    const std::size_t cmp_limit = std::min<std::size_t>(avail, 32u);
+    // 64 bytes: handlers that save XMM registers first (the sprite draws) put
+    // the check at byte 36.
+    const std::size_t cmp_limit = std::min<std::size_t>(avail, 64u);
     std::size_t cmp_pos = 0u;
     bool found_cmp = false;
     for (std::size_t i = 0u; i + 4u <= cmp_limit; ++i) {
@@ -117,7 +119,7 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
         return false;
 
     // Follow `js short` (78 rel8) or `js near` (0F 88 rel32) to the embedded hash block.
-    const std::size_t jmp_limit = std::min<std::size_t>(avail, 48u);
+    const std::size_t jmp_limit = std::min<std::size_t>(avail, 80u);
     const auto entry_offset = static_cast<int64_t>(entry - image_begin);
     const auto image_len = static_cast<int64_t>(image_end - image_begin);
     int64_t target_offset = -1;

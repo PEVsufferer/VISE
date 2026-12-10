@@ -75,3 +75,66 @@ and radio tiles use.
 Known keys for the 2x2 test picture (`scripts/examples/game_ui_quadrants.png`, red/green top,
 blue/white bottom) are reported by the example; the test host checks four known title keys against the
 MM3 implementation.
+
+## The UI kit's game atlas
+
+`vise.gameui.game_atlas()` gives the UI kit the game's own font glyphs and button icons without any
+file on disk. VISE reads `gfxfontlib_efigs.gfx` (in `scaleform_fontlib.rpf`) and `input_icons.gfx`
+(in `scaleform_platform_xbsx.rpf`) through the game's own archive objects, draws them on a worker
+thread (`core/src/kit_atlas.cpp`, `core/src/swf_raster.cpp`) and adds the result as the picture
+`vise_ui_kit_game_atlas` (2048x1024). It happens once a session, on the first call.
+
+How the two files are reached (GTA VI 1.0.2.1):
+
+- The game opens those archives only for a moment while it starts, so VISE watches the game open
+  archives (a hook on the two functions that make an archive object, byte-checked like VISE's other
+  hooks) and reads each file while its archive is open. The copy stays in memory until the atlas is
+  built.
+- The game's own look-up finds no file in these archives by name, so VISE opens their files by
+  place (the call the game's open makes once it has found a file) and takes the smallest Scaleform
+  movie (a file starting `GFX`, `CFX`, `FWS` or `CWS`): the Latin font library in the font archive,
+  the button movie in the other. The log lists what each place held:
+  `game ui atlas: read gfxfontlib_efigs.gfx by its place in scaleform_fontlib.rpf (0: 5377451 GFX, ...)`.
+- If a file could not be read, `game_atlas` answers `nil, reason` and the log has one
+  `game ui atlas: not built: ...` line and one `game ui atlas: archives: ...` line with what the
+  game had open. When the game refuses the finished picture, a `game ui picture: the game ... for
+  'vise_ui_kit_game_atlas' (WxH)` line says which step it refused.
+
+```lua
+vise.gameui.game_atlas() -> atlas | nil, reason
+```
+
+- `nil, "building"` while it runs; call again on a later tick.
+- `atlas = { key, name, hash, width, height, fonts, shapes, icons }`: `fonts` is a list of
+  `{ face, size, line, ascent, descent, pad, cap_top, cap, glyphs }` with `glyphs` flat, seven numbers
+  a glyph (`code, x, y, w, h, xoff, advance`); `shapes` and `icons` map names to `{ x, y, w, h }`.
+  This is the same layout as `lib/ui_kit_font.luau`.
+- `nil, reason` when it cannot be built this session; the same answer comes back on every call. A
+  missing archive is asked for again every so often for a while, since the game opens some archives
+  only when it needs them.
+- The atlas picture belongs to VISE: `picture_release` refuses it.
+- The pixels and tables are the same as `scripts/make-ui-kit-atlas.py --swf --icons` makes from the
+  same files; `py -I scripts/test-swf-raster.py --atlas <fontlib> <icons>` checks that.
+
+## The game's own texture sets
+
+`vise.gameui.texture_set(key)` asks the game to load one of its own texture dictionaries (a set of
+pictures, named by its 64-bit hash) so a script can draw from it with `_DRAW_SCRIPT_SPRITE_WITH_UV`
+(the set's key, `vise.joaat(<texture name>)`, UV 0-1). The UI kit uses it for the game's menu
+pictures.
+
+```lua
+vise.gameui.texture_set(key) -> true | false | nil, reason
+vise.gameui.texture_set_release(key) -> true | false, reason
+```
+
+- `key` is a `"0x..."` string (or a number, exact only up to 2^53). `true` once its pictures can be drawn, `false` while the
+  game loads it: call again on a later tick (each call is cheap).
+- VISE holds a set it asked for until `texture_set_release`, and gives back every hold when it
+  unloads. A set the game had loaded already is not held: release then answers `false, "not_found"`.
+- At most 32 sets are held at once (`nil, "out_of_memory"` past that).
+- `texture_set` answers `nil, reason` and `texture_set_release` `false, reason`, with these
+  reasons: `"not_found"`: no set by that key. `"invalid_arg"`: a zero key, or a picture VISE added
+  (`picture_load`, the kit atlas). `"unavailable"`: called off the game thread.
+  `"not_supported"`: this game build's loader did not match what VISE checks for.
+  `"internal"`: a call into the game faulted; texture sets stay off until the game restarts.
