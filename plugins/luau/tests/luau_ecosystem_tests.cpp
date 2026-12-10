@@ -6037,7 +6037,7 @@ bool ui_kit_tests()
                 tabs = {
                     { name = "Gameplay", rows = {
                         UI.header("Combat"),
-                        UI.choice("A row label far too long to fit beside its value in the list at all",
+)" R"(                        UI.choice("A row label far too long to fit beside its value in the list at all",
                             { "Camera & Movement", "Camera" }),
                         UI.slider("Aim Assist Strength", { min = 0, max = 4, step = 1, value = 2, key = "ui_kit_test:aim" }),
                         UI.toggle("Shooting Assist", true),
@@ -6360,7 +6360,7 @@ bool ui_kit_tests()
             cl:add("Get paid")
             local _, h4 = cl:size()
             assert(h4 > h3, "one more row")
-            UI.tick(1 / 60)
+)" R"(            UI.tick(1 / 60)
             cl:remove()
             -- subtitles: in turn, each for its time; long words wrap
             local sub = UI.subtitles()

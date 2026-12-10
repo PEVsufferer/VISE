@@ -7460,6 +7460,33 @@ type ViseGameUiNoticeKind =
 -- Picture key or page handle returned by vise.gameui (64-bit decimal/hex string or number).
 type ViseGameUiKey = string | number
 
+-- vise.gameui.game_atlas(): rectangles are x, y, w, h in atlas pixels.
+type ViseGameUiAtlasRect = { x: number, y: number, w: number, h: number }
+
+type ViseGameUiAtlasFont = {
+    face: string,
+    size: number,
+    line: number,
+    ascent: number,
+    descent: number,
+    pad: number,
+    cap_top: number,
+    cap: number,
+    -- seven numbers a glyph: code, x, y, w, h, xoff, advance
+    glyphs: { number },
+}
+
+type ViseGameUiAtlas = {
+    key: string,
+    name: string,
+    hash: number,
+    width: number,
+    height: number,
+    fonts: { ViseGameUiAtlasFont },
+    shapes: { [string]: ViseGameUiAtlasRect },
+    icons: { [string]: ViseGameUiAtlasRect },
+}
+
 type ViseGameUiPhoneApi = {
     app_add: (id: string, label: string?, icon_key: ViseGameUiKey?) -> (number | boolean, string?),
     app_remove: (id: number) -> (boolean, string?),
@@ -7509,6 +7536,12 @@ type ViseGameUiApi = {
     picture_load: (path: string, name: string?) -> (string | boolean, string?),
     picture_release: (key: ViseGameUiKey) -> (boolean, string?),
     picture_bind: (key: ViseGameUiKey, dict: string?, tex: string?) -> (boolean, string?),
+    -- The UI kit's atlas of the game's own font and button icons, built once a session from the
+    -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
+    game_atlas: () -> (ViseGameUiAtlas?, string?),
+    -- Ask the game to load one of its own texture sets: true once loaded, false while loading.
+    texture_set: (key: ViseGameUiKey) -> (boolean?, string?),
+    texture_set_release: (key: ViseGameUiKey) -> (boolean, string?),
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,
