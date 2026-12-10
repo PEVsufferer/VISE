@@ -50,7 +50,11 @@ type ViseNativeSignature =
     | "h,buf,i32->b"
     | "str->"
     | "->str"
+    | "i32->b"
+    | "u32->b"
     | "u32,str->b"
+    | "u64,v3,f32->i32"
+    | "buf,i32->u32"
     | string
 
 -- Verified AICOVERPOINT natives (1 entries)
@@ -7117,9 +7121,23 @@ type ViseKnownNativeName =
     | ViseNative_WATER
     | ViseNative_WEAPON
 
--- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json or
--- 64-bit hex hash literal ('0x...').
-type ViseNativeTarget = ViseKnownNativeName | string
+-- VISE host-provided built-in natives (hud_hint, interaction_text, text_labels,
+-- text_messages, outfit_collections, vehicle_create, ped_create, objective_text).
+type ViseBuiltinNativeName =
+    | "VISE::_SHOW_HINT"
+    | "VISE::_SET_INTERACTION_PROMPT_TEXT"
+    | "VISE::_SET_TEXT_LABEL"
+    | "VISE::_CLEAR_TEXT_LABEL"
+    | "VISE::_ADD_TEXT_MESSAGE"
+    | "VISE::_LOAD_OUTFIT_COLLECTION"
+    | "VISE::_CREATE_VEHICLE"
+    | "VISE::_CREATE_PED"
+    | "VISE::_SHOW_OBJECTIVE"
+    | "VISE::_CLEAR_OBJECTIVE"
+
+-- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
+-- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').
+type ViseNativeTarget = ViseKnownNativeName | ViseBuiltinNativeName | string
 
 -- RGBA color table accepted by vise.ui.window({ bg = ... }).
 -- Accepts either array form { r, g, b, a? } or keyed form { r = ..., g = ..., b = ..., a = ... }.
@@ -7429,6 +7447,74 @@ type ViseRuntimeStats = {
     max_tick_us: number,
 }
 
+-- Named or numeric (0..5) notice kind for vise.gameui.notice.
+type ViseGameUiNoticeKind =
+    | "tip"
+    | "toast"
+    | "banner"
+    | "big"
+    | "card"
+    | "choice"
+    | number
+
+-- Picture key or page handle returned by vise.gameui (64-bit decimal/hex string or number).
+type ViseGameUiKey = string | number
+
+type ViseGameUiPhoneApi = {
+    app_add: (id: string, label: string?, icon_key: ViseGameUiKey?) -> (number | boolean, string?),
+    app_remove: (id: number) -> (boolean, string?),
+    reminder_add: (title: string, body: string?) -> (number | boolean, string?),
+    message_send: (thread: string, body: string) -> (number | boolean, string?),
+    feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
+    wallpaper_set: (picture_key: ViseGameUiKey) -> (boolean, string?),
+    picture_set: (picture_key: ViseGameUiKey) -> (boolean, string?),
+}
+
+type ViseGameUiPauseApi = {
+    row_add: (label: string) -> (number | boolean, string?),
+    row_remove: (id: number) -> (boolean, string?),
+}
+
+type ViseGameUiSettingsApi = {
+    section_add: (title: string) -> (number | boolean, string?),
+    section_remove: (id: number) -> (boolean, string?),
+    row_add: (section_id: number, label: string, kind: ("bool" | number)?, value: (boolean | number)?, on_change: ((value: boolean) -> ())?) -> (number | boolean, string?),
+    row_remove: (id: number) -> (boolean, string?),
+}
+
+type ViseGameUiRadioApi = {
+    station_add: (name: string, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
+    station_remove: (id: number) -> (boolean, string?),
+    tile_set: (station_id: number, picture_key: ViseGameUiKey) -> (boolean, string?),
+}
+
+-- Native Game UI bridge (present when host integrates vise::gameui).
+type ViseGameUiApi = {
+    available: () -> boolean,
+    status: () -> string,
+    notice: (kind: ViseGameUiNoticeKind, title: string?, body: string?, picture_key: ViseGameUiKey?, seconds: number?, answers: { string }?) -> (number | boolean, string?),
+    cancel: (id: number) -> (boolean, string?),
+    hud: (native_type: number, title: string?, body: string?, picture_key: ViseGameUiKey?, seconds: number?, answers: { string }?) -> (number | boolean, string?),
+    hud_poll: (id: number) -> (number | boolean, string?),
+    prompt: (text: string) -> (number | boolean, string?),
+    prompt_pressed: (id: number) -> (boolean, string?),
+    prompt_hide: (id: number) -> (boolean, string?),
+    group: (heading: string?, choices: { string }) -> (number | boolean, string?),
+    group_poll: (id: number) -> (number | boolean, string?),
+    group_close: (id: number) -> (boolean, string?),
+    page: (title: string?, body: string?, buttons: { string }?, priority: number?, background: number?) -> (string | boolean, string?),
+    page_update: (handle: ViseGameUiKey, title: string?, body: string?, buttons: { string }?) -> (boolean, string?),
+    page_poll: (handle: ViseGameUiKey) -> (number | boolean, string?),
+    page_close: (handle: ViseGameUiKey) -> (boolean, string?),
+    picture_load: (path: string, name: string?) -> (string | boolean, string?),
+    picture_release: (key: ViseGameUiKey) -> (boolean, string?),
+    picture_bind: (key: ViseGameUiKey, dict: string?, tex: string?) -> (boolean, string?),
+    phone: ViseGameUiPhoneApi,
+    pause: ViseGameUiPauseApi,
+    settings: ViseGameUiSettingsApi,
+    radio: ViseGameUiRadioApi,
+}
+
 type ViseApi = {
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
@@ -7462,6 +7548,7 @@ type ViseApi = {
     audio: ViseAudioApi,
     menu: ViseMenuApi,
     ui: ViseUiApi,
+    gameui: ViseGameUiApi,
 }
 
 -- Yields the current tick handler for 0..60000 ms of positive host tick time.
