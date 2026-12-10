@@ -436,6 +436,15 @@ BOOL WINAPI fake_thread32_first_fail(HANDLE, LPTHREADENTRY32)
     return FALSE;
 }
 
+BOOL WINAPI fake_thread32_first_note(HANDLE snapshot, LPTHREADENTRY32 entry)
+{
+    if (!g_real_thread32_first(snapshot, entry))
+        return FALSE;
+    if (entry->th32ThreadID == g_helper_thread_id)
+        g_helper_thread_seen = true;
+    return TRUE;
+}
+
 // Fails the call after the one that listed the helper, by which time the
 // patcher has suspended it; SuspendThread returns the count from before.
 BOOL WINAPI fake_thread32_next_fail(HANDLE snapshot, LPTHREADENTRY32 entry)
@@ -455,7 +464,7 @@ BOOL WINAPI fake_thread32_next_fail(HANDLE snapshot, LPTHREADENTRY32 entry)
 
 DWORD WINAPI wait_for_event_thread(void* event_handle)
 {
-    (void)WaitForSingleObject(static_cast<HANDLE>(event_handle), 5000);
+    (void)WaitForSingleObject(static_cast<HANDLE>(event_handle), INFINITE);
     return 0;
 }
 
@@ -619,6 +628,8 @@ bool test_win64_incomplete_thread_enumeration_refused()
         NearHook hook;
         std::string error;
         {
+            hook_test::IatOverride first;
+            CHECK(first.install("Thread32First", &fake_thread32_first_note, g_real_thread32_first));
             hook_test::IatOverride next;
             CHECK(next.install("Thread32Next", &fake_thread32_next_fail, g_real_thread32_next));
             CHECK(!hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
