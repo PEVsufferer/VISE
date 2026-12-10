@@ -7,8 +7,8 @@
 #   - plugins/hello.so (if built and unless --no-hello)
 #   - profiles/1.0.2.1.json
 #   - profiles/natives.1.0.2.1.json
-#   - scripts/lib/*.luau (vise_helpers.luau, math_helpers.luau)
-#   - scripts/examples/*.luau
+#   - scripts/lib/*.luau (vise_helpers.luau, math_helpers.luau) and scripts/lib/*.png (the UI kit's atlas)
+#   - scripts/examples/*.luau and scripts/examples/ui_kit_examples/*.png (the UI kit examples' pictures)
 #   - sdk/vscode/* (tasks.json, vise.ini.schema.json, settings, snippets)
 #   - sdk/luau/vise.d.luau
 #   - vise.ini
@@ -281,7 +281,7 @@ LIB_FILES=()
 if [ -d "$LIB_DIR" ]; then
     while IFS= read -r lib_file; do
         [ -n "$lib_file" ] && LIB_FILES+=("$lib_file")
-    done < <(find "$LIB_DIR" -maxdepth 1 -type f -name '*.luau' | LC_ALL=C sort)
+    done < <(find "$LIB_DIR" -maxdepth 1 -type f \( -name '*.luau' -o -name '*.png' \) | LC_ALL=C sort)
 fi
 
 EXAMPLE_FILES=()
@@ -289,6 +289,14 @@ if [ -d "$EXAMPLES_DIR" ]; then
     while IFS= read -r example_file; do
         [ -n "$example_file" ] && EXAMPLE_FILES+=("$example_file")
     done < <(find "$EXAMPLES_DIR" -maxdepth 1 -type f -name '*.luau' | LC_ALL=C sort)
+fi
+
+# Pictures the UI kit examples show; they sit beside the examples, as the examples expect.
+EXAMPLE_PICTURE_FILES=()
+if [ -d "$EXAMPLES_DIR/ui_kit_examples" ]; then
+    while IFS= read -r picture_file; do
+        [ -n "$picture_file" ] && EXAMPLE_PICTURE_FILES+=("$picture_file")
+    done < <(find "$EXAMPLES_DIR/ui_kit_examples" -maxdepth 1 -type f -name '*.png' | LC_ALL=C sort)
 fi
 
 VSCODE_FILES=()
@@ -394,6 +402,13 @@ for example_file in "${EXAMPLE_FILES[@]}"; do
     base_name="$(basename "$example_file")"
     copy_data "$example_file" "scripts/examples/${base_name}"
 done
+
+if [ "${#EXAMPLE_PICTURE_FILES[@]}" -gt 0 ]; then
+    for picture_file in "${EXAMPLE_PICTURE_FILES[@]}"; do
+        base_name="$(basename "$picture_file")"
+        copy_data "$picture_file" "scripts/examples/ui_kit_examples/${base_name}"
+    done
+fi
 
 for vscode_file in "${VSCODE_FILES[@]}"; do
     base_name="$(basename "$vscode_file")"
