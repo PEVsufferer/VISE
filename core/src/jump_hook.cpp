@@ -48,6 +48,13 @@ bool JumpHook::install(void* target, void* detour, std::span<const uint8_t> expe
         const auto modrm = expected_prologue[offset + length - 5u];
         if ((modrm & 0xC7u) != 0x05u)
             return fail(out_error, "jump hook RIP-relative instruction must end in ModRM and disp32");
+        // The relocated operand still refers to the target, whose first five
+        // bytes become the jump.
+        int32_t disp32 = 0;
+        std::memcpy(&disp32, expected_prologue.data() + offset + length - sizeof(disp32),
+                    sizeof(disp32));
+        if (offset + length + static_cast<std::size_t>(disp32) < patch_len)
+            return fail(out_error, "jump hook RIP-relative operand must not refer to the patched bytes");
     }
 
 #if VISE_NEAR_HOOK_WIN64

@@ -40,7 +40,9 @@ public:
     // position-independent, except for one optional RIP-relative operand.
     // rip_relative names that instruction within the moved bytes. Its ModRM
     // byte and disp32 must be the last five bytes of the instruction. Install
-    // fails if the trampoline cannot reach the original referenced address.
+    // fails if the referenced address is one of the five patched bytes, and
+    // the caller keeps the operand's whole memory range clear of them. Install
+    // also fails if the trampoline cannot reach the original referenced address.
     // The trampoline has no unwind metadata.
     //
     // Publishes the trampoline (or nullptr for a replacement) before the

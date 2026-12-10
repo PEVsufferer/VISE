@@ -36,6 +36,16 @@ bool test_checks_relocation_bounds()
     CHECK(error.find("fit in the moved bytes") != std::string::npos);
     CHECK(!hook.install(code, &detour, code, 8u, JumpHook::RipRelative{0u, 7u}, &error));
     CHECK(error.find("ModRM and disp32") != std::string::npos);
+
+    // movzx eax, byte ptr [rip + disp32]; ret, reading the first and the fifth
+    // patched byte. The trampoline would read the jump there.
+    alignas(8) uint8_t self_read[] = {0x0F, 0xB6, 0x05, 0, 0, 0, 0, 0xC3};
+    for (const int32_t displacement : {-7, -3}) {
+        std::memcpy(self_read + 3u, &displacement, sizeof(displacement));
+        CHECK(!hook.install(self_read, &detour, self_read, 7u, JumpHook::RipRelative{0u, 7u},
+                            &error, &published));
+        CHECK(error.find("patched bytes") != std::string::npos);
+    }
     CHECK(published.load() == &detour);
     CHECK(!hook.installed());
     return true;
@@ -187,6 +197,26 @@ bool test_relocates_rip_relative_load()
         CHECK(fn(0, 3, 0) == 142);
     }
     CHECK(fn(0, 3, 0) == 42);
+    return true;
+}
+
+bool test_relocated_operand_may_follow_patch()
+{
+    CodePage page;
+    CHECK(page.allocate());
+    auto* entry = page.bytes;
+    constexpr uint8_t code[] = {0x0F, 0xB6, 0x05, 0xFE, 0xFF, 0xFF, 0xFF, // movzx eax, byte ptr [rip - 2]
+                                0xC3};
+    std::memcpy(entry, code, sizeof(code));
+    CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+    const auto fn = reinterpret_cast<TargetFn>(entry);
+    CHECK(fn(0, 0, 0) == 0xFF);
+
+    g_trampoline = nullptr;
+    JumpHook hook;
+    CHECK(hook.install(entry, reinterpret_cast<void*>(&detour_forward), code, 7u,
+                       JumpHook::RipRelative{0u, 7u}, nullptr, &g_trampoline));
+    CHECK(fn(0, 0, 0) == 0xFF + 100);
     return true;
 }
 
@@ -385,7 +415,8 @@ int main()
         return 1;
 #if VISE_TEST_WIN64
     if (!test_three_argument_replacement() || !test_plain_trampoline_and_restore() ||
-        !test_relocates_rip_relative_load() || !test_jump_refuses_thread_inside_patch() ||
+        !test_relocates_rip_relative_load() || !test_relocated_operand_may_follow_patch() ||
+        !test_jump_refuses_thread_inside_patch() ||
         !test_jump_reports_restore_and_flush_failures())
         return 1;
 #else
