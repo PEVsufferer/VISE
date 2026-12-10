@@ -402,14 +402,18 @@ Thread32FirstFn g_real_thread32_first = nullptr;
 Thread32NextFn g_real_thread32_next = nullptr;
 void* g_fail_word_addr = nullptr;
 DWORD g_fail_restore_prot = 0;
+bool g_injected = true;
 DWORD g_helper_thread_id = 0;
 HANDLE g_helper_thread = nullptr;
 bool g_helper_thread_seen = false;
 DWORD g_helper_suspend_count = 0;
 
+// Each shim fails the first matching call after g_injected is cleared, and sets it.
 BOOL WINAPI fake_near_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWORD old_prot)
 {
-    if (addr == g_fail_word_addr && size == sizeof(uint64_t) && new_prot == g_fail_restore_prot) {
+    if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t) &&
+        new_prot == g_fail_restore_prot) {
+        g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -418,7 +422,8 @@ BOOL WINAPI fake_near_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, 
 
 BOOL WINAPI fake_near_flush_icache(HANDLE process, LPCVOID addr, SIZE_T size)
 {
-    if (addr == g_fail_word_addr && size == sizeof(uint64_t)) {
+    if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t)) {
+        g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -468,6 +473,7 @@ bool test_win64_restore_and_flush_failures()
 
         std::atomic<void*> published{nullptr};
         g_fail_word_addr = target;
+        g_injected = false;
         g_fail_restore_prot = PAGE_EXECUTE_READ;
         NearHook hook;
         std::string error;
@@ -500,6 +506,7 @@ bool test_win64_restore_and_flush_failures()
 
         std::atomic<void*> published{nullptr};
         g_fail_word_addr = target;
+        g_injected = false;
         NearHook hook;
         std::string error;
         {
@@ -531,11 +538,13 @@ bool test_win64_restore_and_flush_failures()
         CHECK(hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
                            prologue, 5u));
         g_fail_word_addr = target;
+        g_injected = false;
         {
             hook_test::IatOverride flush;
             CHECK(flush.install("FlushInstructionCache", &fake_near_flush_icache, g_real_flush_icache));
             CHECK(hook.uninstall());
         }
+        CHECK(g_injected);
         CHECK(!hook.installed());
         CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
         CHECK(target_fn(10) == 17);

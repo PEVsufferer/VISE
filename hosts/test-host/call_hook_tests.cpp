@@ -268,10 +268,14 @@ VirtualProtectFn g_real_virtual_protect = nullptr;
 FlushInstructionCacheFn g_real_flush_icache = nullptr;
 void* g_fail_word_addr = nullptr;
 DWORD g_fail_restore_prot = 0;
+bool g_injected = true;
 
+// Each shim fails the first matching call after g_injected is cleared, and sets it.
 BOOL WINAPI fake_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWORD old_prot)
 {
-    if (addr == g_fail_word_addr && size == sizeof(uint64_t) && new_prot == g_fail_restore_prot) {
+    if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t) &&
+        new_prot == g_fail_restore_prot) {
+        g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -280,7 +284,8 @@ BOOL WINAPI fake_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWOR
 
 BOOL WINAPI fake_flush_icache(HANDLE process, LPCVOID addr, SIZE_T size)
 {
-    if (addr == g_fail_word_addr && size == sizeof(uint64_t)) {
+    if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t)) {
+        g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -304,6 +309,7 @@ bool test_call_reports_restore_and_flush_failures()
 
         g_original = nullptr;
         g_fail_word_addr = site;
+        g_injected = false;
         g_fail_restore_prot = PAGE_EXECUTE_READ;
         CallHook hook;
         std::string error;
@@ -336,6 +342,7 @@ bool test_call_reports_restore_and_flush_failures()
 
         g_original = nullptr;
         g_fail_word_addr = site;
+        g_injected = false;
         CallHook hook;
         std::string error;
         {
@@ -368,11 +375,13 @@ bool test_call_reports_restore_and_flush_failures()
         CallHook hook;
         CHECK(hook.install(site, reinterpret_cast<void*>(detour), expected, g_original));
         g_fail_word_addr = site;
+        g_injected = false;
         {
             IatOverride flush;
             CHECK(flush.install("FlushInstructionCache", &fake_flush_icache, g_real_flush_icache));
             CHECK(hook.uninstall());
         }
+        CHECK(g_injected);
         CHECK(!hook.installed());
         CHECK(std::memcmp(site, expected.data(), expected.size()) == 0);
         const auto caller = reinterpret_cast<TargetFn>(site - 4u);

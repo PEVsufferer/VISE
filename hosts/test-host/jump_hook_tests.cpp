@@ -214,10 +214,14 @@ VirtualProtectFn g_real_virtual_protect = nullptr;
 FlushInstructionCacheFn g_real_flush_icache = nullptr;
 void* g_fail_word_addr = nullptr;
 DWORD g_fail_restore_prot = 0;
+bool g_injected = true;
 
+// Each shim fails the first matching call after g_injected is cleared, and sets it.
 BOOL WINAPI fake_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWORD old_prot)
 {
-    if (addr == g_fail_word_addr && size == sizeof(uint64_t) && new_prot == g_fail_restore_prot) {
+    if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t) &&
+        new_prot == g_fail_restore_prot) {
+        g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -226,7 +230,8 @@ BOOL WINAPI fake_virtual_protect(LPVOID addr, SIZE_T size, DWORD new_prot, PDWOR
 
 BOOL WINAPI fake_flush_icache(HANDLE process, LPCVOID addr, SIZE_T size)
 {
-    if (addr == g_fail_word_addr && size == sizeof(uint64_t)) {
+    if (!g_injected && addr == g_fail_word_addr && size == sizeof(uint64_t)) {
+        g_injected = true;
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -246,6 +251,7 @@ bool test_jump_reports_restore_and_flush_failures()
 
         g_trampoline = nullptr;
         g_fail_word_addr = entry;
+        g_injected = false;
         g_fail_restore_prot = PAGE_EXECUTE_READ;
         JumpHook hook;
         std::string error;
@@ -277,6 +283,7 @@ bool test_jump_reports_restore_and_flush_failures()
 
         g_trampoline = nullptr;
         g_fail_word_addr = entry;
+        g_injected = false;
         JumpHook hook;
         std::string error;
         {
@@ -309,12 +316,14 @@ bool test_jump_reports_restore_and_flush_failures()
         CHECK(hook.install(entry, reinterpret_cast<void*>(&detour_forward), sum_args, 6u,
                            {}, nullptr, &g_trampoline));
         g_fail_word_addr = entry;
+        g_injected = false;
         g_fail_restore_prot = PAGE_EXECUTE_READ;
         {
             IatOverride vp;
             CHECK(vp.install("VirtualProtect", &fake_virtual_protect, g_real_virtual_protect));
             CHECK(hook.uninstall());
         }
+        CHECK(g_injected);
         CHECK(!hook.installed());
         CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);
         const auto fn = reinterpret_cast<TargetFn>(entry);
