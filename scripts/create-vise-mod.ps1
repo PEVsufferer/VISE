@@ -413,11 +413,11 @@ ABI: **VISE C ABI 1.1** (``<vise_game.hpp>`` + ``<vise.hpp>`` + ``<vise_natives.
 
 ## What It Includes
 
-- Clean ABI 1.1 plugin entry (`VISE_PLUGIN_ENTRY`) and teardown (`VISE_PLUGIN_SHUTDOWN`).
-- Flagship C++20 high-level GTA VI 1.0.2.1 SDK (`<vise_game.hpp>`): `vise::game::NativeInvoker`, `vise::game::Player`, `vise::game::World`, plus Wave 2 helpers (`Protagonist`, `Fire`, `Audio`, `Object`, `Vehicle` Mod Shop, `Graphics`, `Entity`, `Camera`, and `Weapon`).
-- Safe offline mode (`inv.ready()` guard) so it runs cleanly in `vise-sdk-host.exe`.
-- Live hotkey (`F4`) using dynamic `user32.dll` resolution (no static `user32.dll` import).
-- Terminal asset & hash lookup via `vise-manage lookup <query>` (`--kind native|vehicle|weapon|explosion|radio|mod`).
+- Clean ABI 1.1 plugin entry (``VISE_PLUGIN_ENTRY``) and teardown (``VISE_PLUGIN_SHUTDOWN``).
+- Flagship C++20 high-level GTA VI 1.0.2.1 SDK (``<vise_game.hpp>``): ``vise::game::NativeInvoker``, ``vise::game::Player``, ``vise::game::World``, plus Wave 2 helpers (``Protagonist``, ``Fire``, ``Audio``, ``Object``, ``Vehicle`` Mod Shop, ``Graphics``, ``Entity``, ``Camera``, and ``Weapon``).
+- Safe offline mode (``inv.ready()`` guard) so it runs cleanly in ``vise-sdk-host.exe``.
+- Live hotkey (``F4``) using dynamic ``user32.dll`` resolution (no static ``user32.dll`` import).
+- Terminal asset & hash lookup via ``vise-manage lookup <query>`` (``--kind native|vehicle|weapon|explosion|radio|mod``).
 
 ## Build
 
@@ -428,9 +428,9 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_COMPILE_WARNING_AS
 cmake --build build --config Release
 ``````
 
-To build against an installed VISE SDK prefix instead of `VISE_ROOT`, pass `-DCMAKE_PREFIX_PATH=<sdk-prefix>`.
+To build against an installed VISE SDK prefix instead of ``VISE_ROOT``, pass ``-DCMAKE_PREFIX_PATH=<sdk-prefix>``.
 
-### Linux x86_64 (`.so` for `libvise_core.so`)
+### Linux x86_64 (``.so`` for ``libvise_core.so``)
 
 ``````bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
@@ -444,7 +444,7 @@ cmake --build build
 & 'path\to\vise-sdk-host.exe' `$mod
 ``````
 
-Confirm exported ABI symbols with `dumpbin /exports .\build\modules\Release\$slug.asi` (`vise_plugin_init` and `vise_plugin_shutdown`).
+Confirm exported ABI symbols with ``dumpbin /exports .\build\modules\Release\$slug.asi`` (``vise_plugin_init`` and ``vise_plugin_shutdown``).
 "@
 
     $p1 = Join-Path $targetDir 'CMakeLists.txt'
@@ -690,9 +690,9 @@ ABI: **VISE C ABI 1.1** (``<vise.h>``)
 
 ## What It Includes
 
-- Strict C11 ABI 1.1 plugin using `VISE_PLUGIN_ENTRY` and `VISE_PLUGIN_SHUTDOWN`.
-- Host compatibility handshake (`vise_host_compatible`), capability queries, `register_tick`, `log`, and `resolve_native_name`.
-- Safe offline behavior when `"natives"` is unavailable.
+- Strict C11 ABI 1.1 plugin using ``VISE_PLUGIN_ENTRY`` and ``VISE_PLUGIN_SHUTDOWN``.
+- Host compatibility handshake (``vise_host_compatible``), capability queries, ``register_tick``, ``log``, and ``resolve_native_name``.
+- Safe offline behavior when ``"natives"`` is unavailable.
 
 ## Build
 
@@ -703,9 +703,9 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_COMPILE_WARNING_AS
 cmake --build build --config Release
 ``````
 
-To build against an installed VISE SDK prefix instead of `VISE_ROOT`, pass `-DCMAKE_PREFIX_PATH=<sdk-prefix>`.
+To build against an installed VISE SDK prefix instead of ``VISE_ROOT``, pass ``-DCMAKE_PREFIX_PATH=<sdk-prefix>``.
 
-### Linux x86_64 (`.so` for `libvise_core.so`)
+### Linux x86_64 (``.so`` for ``libvise_core.so``)
 
 ``````bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
@@ -719,7 +719,7 @@ cmake --build build
 & 'path\to\vise-sdk-host.exe' `$mod
 ``````
 
-Confirm exported ABI symbols with `dumpbin /exports .\build\modules\Release\$slug.asi` (`vise_plugin_init` and `vise_plugin_shutdown`).
+Confirm exported ABI symbols with ``dumpbin /exports .\build\modules\Release\$slug.asi`` (``vise_plugin_init`` and ``vise_plugin_shutdown``).
 "@
 
     $p1 = Join-Path $targetDir 'CMakeLists.txt'
@@ -973,11 +973,11 @@ Entry script: ``$slug.luau``
 
 ## Features
 
-- Offline-safe execution (`vise.native.available()` guard) so it hot-reloads cleanly in `vise-offline-demo.exe --watch`.
-- Persistent per-script JSON settings (`vise.storage.get` / `vise.storage.set`) and cross-script pub/sub (`vise.events.on` / `vise.events.emit`).
-- Rising-edge hotkey toggle (`F4`) via `vise.input.just_pressed("F4")`.
-- Floating overlay menu (`vise.ui.on_menu`) and screen-space HUD (`vise.ui.on_hud`).
-- Pre-configured VS Code IntelliSense for [`luau-lsp`](https://marketplace.visualstudio.com/items?itemName=JohnnyMorganz.luau-lsp) in `.vscode/settings.json` and `.luaurc`.
+- Offline-safe execution (``vise.native.available()`` guard) so it hot-reloads cleanly in ``vise-offline-demo.exe --watch``.
+- Persistent per-script JSON settings (``vise.storage.get`` / ``vise.storage.set``) and cross-script pub/sub (``vise.events.on`` / ``vise.events.emit``).
+- Rising-edge hotkey toggle (``F4``) via ``vise.input.just_pressed("F4")``.
+- Floating overlay menu (``vise.ui.on_menu``) and screen-space HUD (``vise.ui.on_hud``).
+- Pre-configured VS Code IntelliSense for [``luau-lsp``](https://marketplace.visualstudio.com/items?itemName=JohnnyMorganz.luau-lsp) in ``.vscode/settings.json`` and ``.luaurc``.
 
 ## Live Watch Loop (Offline Verification)
 
@@ -985,7 +985,7 @@ Entry script: ``$slug.luau``
 & 'path\to\vise-offline-demo.exe' --watch '.'
 ``````
 
-Press **Enter** at the `watch>` prompt to advance host ticks (`500 ms` per press), edit ``$slug.luau`` to test live hot reload, and type `quit` to exit cleanly.
+Press **Enter** at the ``watch>`` prompt to advance host ticks (``500 ms`` per press), edit ``$slug.luau`` to test live hot reload, and type ``quit`` to exit cleanly.
 
 ## Static Validation & Offline Lookup
 
