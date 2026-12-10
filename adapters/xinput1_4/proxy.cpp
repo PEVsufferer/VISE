@@ -225,10 +225,23 @@ bool is_env_flag_enabled(const wchar_t* name) noexcept
     if (len >= kBufChars) {
         return true;
     }
-    if (equals_ascii_icase(buf, len, L"0") ||
-        equals_ascii_icase(buf, len, L"false") ||
-        equals_ascii_icase(buf, len, L"off") ||
-        equals_ascii_icase(buf, len, L"no")) {
+    std::size_t start = 0u;
+    std::size_t end = static_cast<std::size_t>(len);
+    while (start < end && is_cmd_whitespace(buf[start])) {
+        ++start;
+    }
+    while (end > start && is_cmd_whitespace(buf[end - 1u])) {
+        --end;
+    }
+    const std::size_t trimmed_len = end - start;
+    if (trimmed_len == 0u) {
+        return false;
+    }
+    const wchar_t* trimmed = buf + start;
+    if (equals_ascii_icase(trimmed, trimmed_len, L"0") ||
+        equals_ascii_icase(trimmed, trimmed_len, L"false") ||
+        equals_ascii_icase(trimmed, trimmed_len, L"off") ||
+        equals_ascii_icase(trimmed, trimmed_len, L"no")) {
         return false;
     }
     return true;
@@ -589,6 +602,9 @@ DWORD WINAPI vise_proxy_XInputGetState(DWORD dwUserIndex, void* pState)
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     ensure_real_xinput_loaded();
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     return query_xinput_state_impl(g_real_xinput.get_state, dwUserIndex, pState, false);
 }
 
@@ -598,6 +614,9 @@ DWORD WINAPI vise_proxy_XInputGetStateEx(DWORD dwUserIndex, void* pState)
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     ensure_real_xinput_loaded();
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     XInputGetStateFn fn = (g_real_xinput.get_state_ex != nullptr)
         ? g_real_xinput.get_state_ex
         : g_real_xinput.get_state;
@@ -639,6 +658,9 @@ DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
 
 void __cdecl vise_proxy_set_virtual_pad(const XInputGamepadRaw* pad, std::int32_t enabled)
 {
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return;
+    }
     const bool enable_flag = (enabled != 0);
     XInputGamepadRaw next{};
     if (enable_flag && pad != nullptr) {
@@ -646,6 +668,11 @@ void __cdecl vise_proxy_set_virtual_pad(const XInputGamepadRaw* pad, std::int32_
     }
 
     AcquireSRWLockExclusive(&g_virtual_pad_lock);
+    if (g_detaching.load(std::memory_order_acquire)) {
+        g_virtual_pad_enabled.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_virtual_pad_lock);
+        return;
+    }
     const bool prev_enabled = g_virtual_pad_enabled.load(std::memory_order_relaxed);
     const bool changed = (prev_enabled != enable_flag) ||
                          (std::memcmp(&g_virtual_pad_state, &next, sizeof(next)) != 0);
