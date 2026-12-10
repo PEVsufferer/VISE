@@ -883,7 +883,8 @@ bool test_choice_answers()
 
 // The title ends most notices by itself and never says so, so a script that
 // posts many of them fills the tracking table. Later notices must still be
-// cancellable and a later choice must still have its answers read.
+// cancellable and a later choice must still have its answers read; a choice
+// that still waits for its answer must never be the one that gives way.
 bool test_notice_table_reuses_oldest()
 {
     reset_fake();
@@ -923,7 +924,7 @@ bool test_notice_table_reuses_oldest()
     CHECK(id == 200u);
     CHECK(g_prompts.deletes == 0);
 
-    // Forty more tips: plain notices give way before the choice does.
+    // Forty more tips: plain notices give way, the choice never does.
     for (uint32_t i = 0u; i < 40u; ++i) {
         g_fake.next_id = 300u + i;
         CHECK(api->notice_show(api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "A tip", 0u, 0.0f, nullptr,
@@ -935,22 +936,47 @@ bool test_notice_table_reuses_oldest()
     CHECK(answer == 1);
     CHECK(g_prompts.deletes == 2);
 
-    // A table of nothing but unanswered choices: the oldest gives way, and its
-    // prompts are deleted with it.
+    // A table of nothing but choices that still wait for an answer: none of
+    // them gives way, so none loses its answer prompts to a later notice.
     reset_fake();
     NativeRegistry choices_registry;
     CHECK(register_fake_prompt_natives(choices_registry));
     GameUiRuntime choices{}; configure_runtime(choices, &choices_registry);
     const auto* choices_api = make_game_ui_api(choices);
-    for (uint32_t i = 0u; i < 33u; ++i) {
+    for (uint32_t i = 0u; i < 32u; ++i) {
         g_fake.next_id = 500u + i;
         CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_CHOICE, "Continue?",
                                        "Pick one", 0u, 0.0f, answers, 2u, &id) == VISE_OK);
     }
+    CHECK(g_prompts.deletes == 0);
+    // A tip posted now is shown but not remembered, and no prompt is deleted for it.
+    g_fake.next_id = 600u;
+    CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "A tip", 0u, 0.0f,
+                                   nullptr, 0u, &id) == VISE_OK);
+    CHECK(id == 600u);
+    CHECK(g_prompts.deletes == 0);
+    CHECK(choices_api->notice_cancel(choices_api->ctx, 600u) == VISE_ERR_NOT_FOUND);
+    // A 33rd choice is shown without answers: its own two prompts are deleted.
+    g_fake.next_id = 601u;
+    CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_CHOICE, "Continue?",
+                                   "Pick one", 0u, 0.0f, answers, 2u, &id) == VISE_OK);
     CHECK(g_prompts.deletes == 2);
-    CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_ERR_NOT_FOUND);
-    CHECK(choices_api->hud_poll(choices_api->ctx, 532u, &answer) == VISE_OK);
+    CHECK(choices_api->hud_poll(choices_api->ctx, 601u, &answer) == VISE_ERR_NOT_FOUND);
+    // The oldest choice still has its answer read; once answered it holds no
+    // prompts, so the next notice takes its place.
+    CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_OK);
     CHECK(answer == 1);
+    CHECK(g_prompts.deletes == 4);
+    g_fake.next_id = 602u;
+    CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "A tip", 0u, 0.0f,
+                                   nullptr, 0u, &id) == VISE_OK);
+    CHECK(g_prompts.deletes == 4);
+    CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_ERR_NOT_FOUND);
+    CHECK(choices_api->hud_poll(choices_api->ctx, 501u, &answer) == VISE_OK);
+    CHECK(answer == 1);
+    g_clears = {};
+    CHECK(choices_api->notice_cancel(choices_api->ctx, 602u) == VISE_OK);
+    CHECK(g_clears.count == 1 && g_clears.type == 4 && g_clears.id == 602);
     return true;
 }
 

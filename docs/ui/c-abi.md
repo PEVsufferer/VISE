@@ -68,8 +68,13 @@ when posted; a refused record is freed by the queue's own filter path, so the ca
 pressed answer as 1..4, or 0 while none is pressed; a type 7 notice with answers that runs out of
 prompt support answers `NOT_SUPPORTED` before posting.
 
-`notice_cancel` and `hud_poll` know the 32 notices posted last. The title ends a notice by itself
-without reporting it, so a notice stays known until it is cancelled or 32 newer ones have been
-posted. Then the oldest one gives way, one without answers first, and its id answers `NOT_FOUND`;
-a choice that gives way has its answer prompts deleted. Cancelling a notice the title has already
-ended is harmless: the title ignores a clear request for an id it no longer has.
+`notice_cancel` and `hud_poll` work on a table of up to 32 posted notices. The title ends a notice
+by itself without reporting it, so a notice stays in the table until it is cancelled. When the
+table is full, a new notice takes the place of the oldest one that holds no answer prompts, and
+that one's id answers `NOT_FOUND` from then on. A choice that still waits for its answer holds
+its prompts and never gives way, so later notices cannot take the answers off a choice that is
+still up. It leaves the table when it is cancelled, or once its answer has been read and a newer
+notice needs the place. If all 32 entries are choices waiting for an answer, a new notice is shown
+but not put in the table: cancelling or polling it answers `NOT_FOUND`, and a new choice is shown
+without answers. Cancel a choice that is no longer wanted. Cancelling a notice the title has
+already ended is harmless: the title ignores a clear request for an id it no longer has.

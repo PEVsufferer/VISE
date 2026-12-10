@@ -1473,36 +1473,26 @@ vise_status_t prompt_pressed_raw(
 
 // Remembers a posted notice so it can be cancelled and its answers read. The
 // title ends most notices by itself and never says so, so an entry is only
-// freed by a cancel. A full table therefore gives up its oldest entry rather
-// than leave the new notice untracked: one without answer prompts first, as it
-// has nothing left to read or delete. The prompts of a dropped entry come back
-// in `dropped`, for the caller to delete once the lock is released.
-// The caller holds runtime.track_mutex.
-void track_notice(
-    GameUiRuntime& runtime,
-    const GameUiRuntime::NoticeEntry& posted,
-    CreatedPrompts& dropped) noexcept
+// freed by a cancel. A full table therefore gives up its oldest entry that
+// holds no answer prompts rather than leave the new notice out. An entry that
+// still holds prompts is a choice waiting for its answer and never gives way:
+// when every entry is one, the new notice is not remembered and this answers
+// false. The caller holds runtime.track_mutex.
+bool track_notice(GameUiRuntime& runtime, const GameUiRuntime::NoticeEntry& posted) noexcept
 {
     GameUiRuntime::NoticeEntry* slot = nullptr;
-    GameUiRuntime::NoticeEntry* oldest = nullptr;
-    GameUiRuntime::NoticeEntry* oldest_plain = nullptr;
     for (auto& entry : runtime.notices) {
         if (entry.id == 0u) {
             slot = &entry;
             break;
         }
-        if (!oldest || entry.order < oldest->order)
-            oldest = &entry;
-        if (entry.prompt_count == 0u && (!oldest_plain || entry.order < oldest_plain->order))
-            oldest_plain = &entry;
+        if (entry.prompt_count == 0u && (!slot || entry.order < slot->order))
+            slot = &entry;
     }
     if (!slot)
-        slot = oldest_plain ? oldest_plain : oldest;
-    if (!slot)
-        return;
-    dropped.count = slot->prompt_count;
-    dropped.ids = slot->prompts;
+        return false;
     *slot = posted;
+    return true;
 }
 
 vise_status_t post_notice_impl(
@@ -1591,15 +1581,14 @@ vise_status_t post_notice_impl(
         return VISE_ERR_INTERNAL; // post() owns and frees the record on refusal
     }
 
-    CreatedPrompts dropped{};
+    bool tracked = false;
     {
         std::lock_guard<std::mutex> guard(runtime.track_mutex);
-        track_notice(runtime,
-                     {build.id, spec.type, prompts.count, prompts.ids,
-                      runtime.next_notice_order++},
-                     dropped);
+        tracked = track_notice(runtime, {build.id, spec.type, prompts.count, prompts.ids,
+                                         runtime.next_notice_order++});
     }
-    delete_created_prompts(runtime, dropped);
+    if (!tracked)
+        delete_created_prompts(runtime, prompts); // shown, but without its answers
     *out_id = build.id;
     return VISE_OK;
 }
@@ -1675,13 +1664,9 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         const vise_status_t status =
             invoke_native(runtime, gameui_clear_message_request_hash, ctx);
         if (status != VISE_OK) {
-            // Not taken down: track it again, in its old place in the order.
-            CreatedPrompts dropped{};
-            {
-                std::lock_guard<std::mutex> guard(runtime.track_mutex);
-                track_notice(runtime, {id, type, prompts.count, prompts.ids, order}, dropped);
-            }
-            delete_created_prompts(runtime, dropped);
+            // Not taken down: remember it again, in its old place in the order.
+            std::lock_guard<std::mutex> guard(runtime.track_mutex);
+            (void)track_notice(runtime, {id, type, prompts.count, prompts.ids, order});
         }
         return status;
     }
