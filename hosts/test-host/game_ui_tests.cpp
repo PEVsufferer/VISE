@@ -4,6 +4,7 @@
 
 #include <vise/game_ui_runtime.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -54,6 +55,11 @@ struct Fake {
     uint8_t lock_object{};
     uint8_t prompt_object{};
     int32_t prompt_handle = 0;
+    // With own_prompt_handles every prompt gets its own handle, a deleted one
+    // is gone and only a live one reports a press; otherwise every prompt is 42.
+    bool own_prompt_handles = false;
+    std::vector<int32_t> live_prompts;
+    std::vector<int32_t> deleted_prompts;
     uint64_t allocated_size = 0u;
     std::string prompt_text;
     int create_calls = 0;
@@ -161,10 +167,18 @@ void* fake_ctor(void* record)
     return record;
 }
 
+bool fake_prompt_live(int32_t handle)
+{
+    if (!g_fake.own_prompt_handles)
+        return handle == 42;
+    return std::find(g_fake.live_prompts.begin(), g_fake.live_prompts.end(), handle) !=
+           g_fake.live_prompts.end();
+}
+
 void* fake_prompt_lookup(int32_t handle)
 {
     g_fake.prompt_handle = handle;
-    return handle == 42 ? &g_fake.prompt_object : nullptr;
+    return fake_prompt_live(handle) ? &g_fake.prompt_object : nullptr;
 }
 
 void fake_prompt_set_text(void* prompt, uint32_t, const char* text)
@@ -563,7 +577,12 @@ uint32_t g_last_action = 0u;
 vise_status_t fake_prompt_begin(void*, NativeCallContext& ctx) noexcept
 {
     ++g_prompts.begin;
-    ctx.set_return_i32(42);
+    int32_t handle = 42;
+    if (g_fake.own_prompt_handles) {
+        handle = 1000 + g_prompts.begin;
+        g_fake.live_prompts.push_back(handle);
+    }
+    ctx.set_return_i32(handle);
     return VISE_OK;
 }
 
@@ -596,13 +615,20 @@ vise_status_t fake_prompt_end(void*, NativeCallContext&) noexcept
 vise_status_t fake_prompt_pressed(void*, NativeCallContext& ctx) noexcept
 {
     ++g_prompts.pressed_asks;
-    ctx.set_return_i32(1);
+    const bool pressed = !g_fake.own_prompt_handles || fake_prompt_live(ctx.arg_i32(0));
+    ctx.set_return_i32(pressed ? 1 : 0);
     return VISE_OK;
 }
 
-vise_status_t fake_prompt_delete(void*, NativeCallContext&) noexcept
+vise_status_t fake_prompt_delete(void*, NativeCallContext& ctx) noexcept
 {
     ++g_prompts.deletes;
+    if (g_fake.own_prompt_handles) {
+        const int32_t handle = ctx.arg_i32(0);
+        auto& live = g_fake.live_prompts;
+        live.erase(std::remove(live.begin(), live.end(), handle), live.end());
+        g_fake.deleted_prompts.push_back(handle);
+    }
     return VISE_OK;
 }
 
@@ -941,6 +967,9 @@ bool test_notice_table_reuses_oldest()
     reset_fake();
     NativeRegistry choices_registry;
     CHECK(register_fake_prompt_natives(choices_registry));
+    // Every prompt has its own handle here (1001, 1002, ... in the order made),
+    // so the checks see whose prompts are deleted and whose still answer.
+    g_fake.own_prompt_handles = true;
     GameUiRuntime choices{}; configure_runtime(choices, &choices_registry);
     const auto* choices_api = make_game_ui_api(choices);
     for (uint32_t i = 0u; i < 32u; ++i) {
@@ -949,6 +978,7 @@ bool test_notice_table_reuses_oldest()
                                        "Pick one", 0u, 0.0f, answers, 2u, &id) == VISE_OK);
     }
     CHECK(g_prompts.deletes == 0);
+    CHECK(g_fake.live_prompts.size() == 64u);
     // A tip posted now is shown but not remembered, and no prompt is deleted for it.
     g_fake.next_id = 600u;
     CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "A tip", 0u, 0.0f,
@@ -961,12 +991,15 @@ bool test_notice_table_reuses_oldest()
     CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_CHOICE, "Continue?",
                                    "Pick one", 0u, 0.0f, answers, 2u, &id) == VISE_OK);
     CHECK(g_prompts.deletes == 2);
+    CHECK(g_fake.deleted_prompts == std::vector<int32_t>({1065, 1066}));
+    CHECK(g_fake.live_prompts.size() == 64u);
     CHECK(choices_api->hud_poll(choices_api->ctx, 601u, &answer) == VISE_ERR_NOT_FOUND);
-    // The oldest choice still has its answer read; once answered it holds no
-    // prompts, so the next notice takes its place.
+    // The oldest choice still has its answer read, from its own first prompt;
+    // once answered it holds no prompts, so the next notice takes its place.
     CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_OK);
     CHECK(answer == 1);
     CHECK(g_prompts.deletes == 4);
+    CHECK(g_fake.deleted_prompts == std::vector<int32_t>({1065, 1066, 1001, 1002}));
     g_fake.next_id = 602u;
     CHECK(choices_api->notice_show(choices_api->ctx, VISE_GAMEUI_NOTICE_TIP, "", "A tip", 0u, 0.0f,
                                    nullptr, 0u, &id) == VISE_OK);
@@ -974,6 +1007,7 @@ bool test_notice_table_reuses_oldest()
     CHECK(choices_api->hud_poll(choices_api->ctx, 500u, &answer) == VISE_ERR_NOT_FOUND);
     CHECK(choices_api->hud_poll(choices_api->ctx, 501u, &answer) == VISE_OK);
     CHECK(answer == 1);
+    CHECK(g_fake.deleted_prompts == std::vector<int32_t>({1065, 1066, 1001, 1002, 1003, 1004}));
     g_clears = {};
     CHECK(choices_api->notice_cancel(choices_api->ctx, 602u) == VISE_OK);
     CHECK(g_clears.count == 1 && g_clears.type == 4 && g_clears.id == 602);
