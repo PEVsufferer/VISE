@@ -67,3 +67,9 @@ when posted; a refused record is freed by the queue's own filter path, so the ca
 `answers` is used by type 7 only: each string becomes a prompt-manager prompt. `hud_poll` returns the
 pressed answer as 1..4, or 0 while none is pressed; a type 7 notice with answers that runs out of
 prompt support answers `NOT_SUPPORTED` before posting.
+
+`notice_cancel` and `hud_poll` know the 32 notices posted last. The title ends a notice by itself
+without reporting it, so a notice stays known until it is cancelled or 32 newer ones have been
+posted. Then the oldest one gives way, one without answers first, and its id answers `NOT_FOUND`;
+a choice that gives way has its answer prompts deleted. Cancelling a notice the title has already
+ended is harmless: the title ignores a clear request for an id it no longer has.

@@ -1471,6 +1471,40 @@ vise_status_t prompt_pressed_raw(
     uint32_t id,
     int32_t* out_pressed) noexcept;
 
+// Remembers a posted notice so it can be cancelled and its answers read. The
+// title ends most notices by itself and never says so, so an entry is only
+// freed by a cancel. A full table therefore gives up its oldest entry rather
+// than leave the new notice untracked: one without answer prompts first, as it
+// has nothing left to read or delete. The prompts of a dropped entry come back
+// in `dropped`, for the caller to delete once the lock is released.
+// The caller holds runtime.track_mutex.
+void track_notice(
+    GameUiRuntime& runtime,
+    const GameUiRuntime::NoticeEntry& posted,
+    CreatedPrompts& dropped) noexcept
+{
+    GameUiRuntime::NoticeEntry* slot = nullptr;
+    GameUiRuntime::NoticeEntry* oldest = nullptr;
+    GameUiRuntime::NoticeEntry* oldest_plain = nullptr;
+    for (auto& entry : runtime.notices) {
+        if (entry.id == 0u) {
+            slot = &entry;
+            break;
+        }
+        if (!oldest || entry.order < oldest->order)
+            oldest = &entry;
+        if (entry.prompt_count == 0u && (!oldest_plain || entry.order < oldest_plain->order))
+            oldest_plain = &entry;
+    }
+    if (!slot)
+        slot = oldest_plain ? oldest_plain : oldest;
+    if (!slot)
+        return;
+    dropped.count = slot->prompt_count;
+    dropped.ids = slot->prompts;
+    *slot = posted;
+}
+
 vise_status_t post_notice_impl(
     GameUiRuntime& runtime,
     NoticeSpec spec,
@@ -1557,17 +1591,15 @@ vise_status_t post_notice_impl(
         return VISE_ERR_INTERNAL; // post() owns and frees the record on refusal
     }
 
+    CreatedPrompts dropped{};
     {
         std::lock_guard<std::mutex> guard(runtime.track_mutex);
-        auto slot = std::find_if(runtime.notices.begin(), runtime.notices.end(),
-                                 [](const GameUiRuntime::NoticeEntry& entry) {
-                                     return entry.id == 0u;
-                                 });
-        if (slot != runtime.notices.end())
-            *slot = {build.id, spec.type, prompts.count, prompts.ids};
-        else
-            delete_created_prompts(runtime, prompts);
+        track_notice(runtime,
+                     {build.id, spec.type, prompts.count, prompts.ids,
+                      runtime.next_notice_order++},
+                     dropped);
     }
+    delete_created_prompts(runtime, dropped);
     *out_id = build.id;
     return VISE_OK;
 }
@@ -1618,6 +1650,7 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         return VISE_ERR_UNAVAILABLE;
 
     uint32_t type = 0u;
+    uint64_t order = 0u;
     CreatedPrompts prompts{};
     bool found = false;
     {
@@ -1625,6 +1658,7 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         for (auto& entry : runtime.notices) {
             if (entry.id == id) {
                 type = entry.type;
+                order = entry.order;
                 prompts.count = entry.prompt_count;
                 prompts.ids = entry.prompts;
                 entry = {};
@@ -1641,13 +1675,13 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         const vise_status_t status =
             invoke_native(runtime, gameui_clear_message_request_hash, ctx);
         if (status != VISE_OK) {
-            std::lock_guard<std::mutex> guard(runtime.track_mutex);
-            for (auto& entry : runtime.notices) {
-                if (entry.id == 0u) {
-                    entry = {id, type, prompts.count, prompts.ids};
-                    break;
-                }
+            // Not taken down: track it again, in its old place in the order.
+            CreatedPrompts dropped{};
+            {
+                std::lock_guard<std::mutex> guard(runtime.track_mutex);
+                track_notice(runtime, {id, type, prompts.count, prompts.ids, order}, dropped);
             }
+            delete_created_prompts(runtime, dropped);
         }
         return status;
     }
