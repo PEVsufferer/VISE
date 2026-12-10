@@ -84,7 +84,7 @@ Add VISE's generated type definitions to `.vscode/settings.json` for instant Int
 
 | Script | What it does | Hotkeys |
 | :--- | :--- | :--- |
-| [`vise_trainer.luau`](vise_trainer.luau) | All-in-one showcase trainer (invincibility, never-wanted, vehicle repair/boost, clock advance, waypoint teleport, infinite ammo, slow-mo). | `F4` Status · `F5` Godmode · `F6` Never Wanted · `F7` Repair · `F8` +2h · `F9` +3m Nudge · `F10` Waypoint TP · `F11` Infinite Ammo · `PageUp` Boost · `PageDown` Slow-Mo |
+| [`vise_trainer.luau`](vise_trainer.luau) | All-in-one showcase trainer (invincibility, never-wanted, vehicle repair/boost, clock advance, waypoint teleport, infinite ammo, slow-mo). Its hotkeys stay off until you set `hotkeys = true` at the top of the file. | `F4` Status · `F5` Godmode · `F6` Never Wanted · `F7` Repair · `F8` +2h · `F9` +3m Nudge · `F10` Waypoint TP · `F11` Infinite Ammo · `PageUp` Boost · `PageDown` Slow-Mo |
 | [`custom_hud_example.luau`](custom_hud_example.luau) | Custom-styled *Neon Dusk* floating menu window (`vise.ui.on_menu`) paired with a translucent screen-space telemetry HUD (`vise.ui.on_hud`). | Overlay menu toggle (host-configured) |
 | [`heartbeat.luau`](heartbeat.luau) | Minimal `vise.wait(1000)` + `dt` accumulator logging elapsed host time. | None (automatic) |
 | [`state_machine.luau`](state_machine.luau) | Two coordinated `WAIT(ms)` coroutine handlers (four-phase state machine + watchdog). | None (automatic) |

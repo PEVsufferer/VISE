@@ -826,10 +826,27 @@ bool natives()
               state.clock_seconds == 12 && state.clock_paused);
         CHECK(state.scalars_called && state.interface_called);
 
-        // Verify showcase trainer script loads and logs clock + coords on first tick.
+        // Verify showcase trainer script loads, logs clock + coords on first tick, then
+        // says its hotkeys stay off until its settings turn them on.
+        auto trainer_before = host.logs.info_count;
         CHECK(host.queue(trainer_source) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.info_count == trainer_before + 2);
+        CHECK(host.logs.last() ==
+              "vise_trainer: hotkeys off; set hotkeys = true at the top of vise_trainer.luau to use them");
+
+        // With hotkeys = true the first tick logs clock + coords only.
+        constexpr std::string_view hotkeys_off = "hotkeys = false";
+        std::string trainer_on = trainer_source;
+        const auto setting = trainer_on.find(hotkeys_off);
+        CHECK(setting != std::string::npos);
+        trainer_on.replace(setting, hotkeys_off.size(), "hotkeys = true");
+        trainer_before = host.logs.info_count;
+        CHECK(host.queue(trainer_on) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.info_count == trainer_before + 1);
         CHECK(host.logs.last() == "vise_trainer: clock=14:35 | pos=(123.50, -45.25, 18.75)");
 
         host.plugin.stop();
