@@ -1471,6 +1471,30 @@ vise_status_t prompt_pressed_raw(
     uint32_t id,
     int32_t* out_pressed) noexcept;
 
+// Remembers a posted notice so it can be cancelled and its answers read. The
+// title ends most notices by itself and never says so, so an entry is only
+// freed by a cancel. A full table therefore gives up its oldest entry that
+// holds no answer prompts rather than leave the new notice out. An entry that
+// still holds prompts is a choice waiting for its answer and never gives way:
+// when every entry is one, the new notice is not remembered and this answers
+// false. The caller holds runtime.track_mutex.
+bool track_notice(GameUiRuntime& runtime, const GameUiRuntime::NoticeEntry& posted) noexcept
+{
+    GameUiRuntime::NoticeEntry* slot = nullptr;
+    for (auto& entry : runtime.notices) {
+        if (entry.id == 0u) {
+            slot = &entry;
+            break;
+        }
+        if (entry.prompt_count == 0u && (!slot || entry.order < slot->order))
+            slot = &entry;
+    }
+    if (!slot)
+        return false;
+    *slot = posted;
+    return true;
+}
+
 vise_status_t post_notice_impl(
     GameUiRuntime& runtime,
     NoticeSpec spec,
@@ -1557,17 +1581,14 @@ vise_status_t post_notice_impl(
         return VISE_ERR_INTERNAL; // post() owns and frees the record on refusal
     }
 
+    bool tracked = false;
     {
         std::lock_guard<std::mutex> guard(runtime.track_mutex);
-        auto slot = std::find_if(runtime.notices.begin(), runtime.notices.end(),
-                                 [](const GameUiRuntime::NoticeEntry& entry) {
-                                     return entry.id == 0u;
-                                 });
-        if (slot != runtime.notices.end())
-            *slot = {build.id, spec.type, prompts.count, prompts.ids};
-        else
-            delete_created_prompts(runtime, prompts);
+        tracked = track_notice(runtime, {build.id, spec.type, prompts.count, prompts.ids,
+                                         runtime.next_notice_order++});
     }
+    if (!tracked)
+        delete_created_prompts(runtime, prompts); // shown, but without its answers
     *out_id = build.id;
     return VISE_OK;
 }
@@ -1618,6 +1639,7 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         return VISE_ERR_UNAVAILABLE;
 
     uint32_t type = 0u;
+    uint64_t order = 0u;
     CreatedPrompts prompts{};
     bool found = false;
     {
@@ -1625,6 +1647,7 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         for (auto& entry : runtime.notices) {
             if (entry.id == id) {
                 type = entry.type;
+                order = entry.order;
                 prompts.count = entry.prompt_count;
                 prompts.ids = entry.prompts;
                 entry = {};
@@ -1641,13 +1664,9 @@ vise_status_t notice_cancel_impl(GameUiRuntime& runtime, uint32_t id) noexcept
         const vise_status_t status =
             invoke_native(runtime, gameui_clear_message_request_hash, ctx);
         if (status != VISE_OK) {
+            // Not taken down: remember it again, in its old place in the order.
             std::lock_guard<std::mutex> guard(runtime.track_mutex);
-            for (auto& entry : runtime.notices) {
-                if (entry.id == 0u) {
-                    entry = {id, type, prompts.count, prompts.ids};
-                    break;
-                }
-            }
+            (void)track_notice(runtime, {id, type, prompts.count, prompts.ids, order});
         }
         return status;
     }

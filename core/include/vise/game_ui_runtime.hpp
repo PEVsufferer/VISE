@@ -231,6 +231,7 @@ struct GameUiRuntime {
         uint32_t type = 0u;
         uint32_t prompt_count = 0u;
         std::array<uint32_t, 4> prompts{};
+        uint64_t order = 0u; // when it was posted; the lowest is the oldest
     };
     struct PromptEntry {
         uint32_t id = 0u;
@@ -260,6 +261,7 @@ struct GameUiRuntime {
     std::array<PictureAlias, 16> aliases{};
     std::mutex track_mutex;
     std::array<NoticeEntry, 32> notices{};
+    uint64_t next_notice_order = 1u;
     std::array<PromptEntry, 32> prompts{};
     std::array<GroupEntry, 16> groups{};
     uint32_t next_group_id = 0x40000001u;
