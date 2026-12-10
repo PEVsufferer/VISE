@@ -89,7 +89,7 @@ VISE ships [`scripts/lib/vise_helpers.luau`](../scripts/lib/vise_helpers.luau) (
 | [`world_director.luau`](../scripts/examples/world_director.luau) | Weather, Clock, Slow-Mo, Rain/Wind, Lightning, and City Blackout studio panel + status bar |
 | [`vehicle_sandbox.luau`](../scripts/examples/vehicle_sandbox.luau) | Smooth Nitro Boost (`Hold E`), Instant Repair & Wash (`F5`), Auto-Flip, and pure-Luau Digital Speedometer HUD |
 | [`ped_companions.luau`](../scripts/examples/ped_companions.luau) | Combat Aura, Peacekeeper (Police Ignore / Friendly), Clear Nearby Threats, hostile radar, and Nearest Road Teleport |
-| [`vise_trainer.luau`](../scripts/examples/vise_trainer.luau) | All-in-one hotkey trainer (Godmode, Never Wanted, Infinite Ammo, Waypoint TP, Vehicle Boost/Repair, Clock, Slow-Mo) |
+| [`vise_trainer.luau`](../scripts/examples/vise_trainer.luau) | All-in-one hotkey trainer (Godmode, Never Wanted, Infinite Ammo, Waypoint TP, Vehicle Boost/Repair, Clock, Slow-Mo); hotkeys off until `hotkeys = true` at its top |
 | [`custom_hud_example.luau`](../scripts/examples/custom_hud_example.luau) | Custom-styled *Neon Dusk* floating `vise.ui.on_menu` window paired with a screen-space telemetry HUD |
 | [`heartbeat.luau`](../scripts/examples/heartbeat.luau) & [`state_machine.luau`](../scripts/examples/state_machine.luau) | Minimal `WAIT(ms)` coroutine, `dt` accumulator, and multi-handler state-machine references |
 
@@ -633,7 +633,7 @@ Leave it off for normal play: with the watchdog stopped, a real hang no longer e
 
 | Diagnostic Pattern | Cause | Fix |
 | :--- | :--- | :--- |
-| `missing required export 'vise_plugin_init' (export it with VISE_PLUGIN_ENTRY and C linkage)` | Module does not export an unmangled `vise_plugin_init`. | Define the entry point with `VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)`. |
+| `loaded plain ASI 'name.asi' (no vise_plugin_init, so VISE keeps it loaded but does not call it)` | Module does not export an unmangled `vise_plugin_init`. Plain ASI mods that do their work in `DllMain` are meant to look like this. | Nothing for a plain ASI. For a VISE plugin, define the entry point with `VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)`. |
 | `declared incompatible ABI X.Y (host ABI is 1.1; ABI major version must match 1)` | `info->abi_major` does not match `VISE_ABI_MAJOR` (`1`). | Rebuild against matching SDK headers and use `vise::fill_info` / `VISE_ABI_MAJOR`. |
 | `declared incompatible ABI 1.Y (host ABI is 1.1; plugin requires host ABI minor >= Y)` | Plugin requires a newer ABI minor than the host implements. | Upgrade the host, or compile against an older ABI minor header and gate optional features with `has_capability`. |
 | `rejected host ABI 1.1 (...; vise_plugin_init returned abi_mismatch)` | Plugin returned `VISE_ERR_ABI_MISMATCH` from init. | Verify `api.check()` / `vise_host_compatible()` against the headers you compiled with. |

@@ -662,6 +662,7 @@ public:
     struct DirectoryReport {
         std::size_t loaded = 0u;
         std::vector<LoadFailure> failures;
+        std::vector<std::string> plain;
     };
 
     explicit LinuxPluginManager(vise::offline::Core& core) noexcept : core_(core) {}
@@ -729,11 +730,8 @@ public:
 
             void* init_sym = dlsym(handle, "vise_plugin_init");
             if (!init_sym) {
-                dlclose(handle);
-                report.failures.push_back(LoadFailure{
-                    display,
-                    "plugin '" + display + "' is missing required export 'vise_plugin_init'",
-                });
+                plain_.push_back(handle);
+                report.plain.push_back(display);
                 continue;
             }
 
@@ -821,8 +819,11 @@ public:
                 it->handle = nullptr;
             }
         }
+        for (auto it = plain_.rbegin(); it != plain_.rend(); ++it)
+            (void)dlclose(*it);
 #endif
         plugins_.clear();
+        plain_.clear();
     }
 
 private:
@@ -834,6 +835,7 @@ private:
 
     vise::offline::Core& core_;
     std::vector<LoadedPlugin> plugins_;
+    std::vector<void*> plain_;
 };
 
 // -----------------------------------------------------------------------------
@@ -1263,11 +1265,17 @@ private:
             const auto report = manager.load_directory(plugins_dir);
             for (const auto& plugin_name : manager.loaded_names())
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
+            for (const auto& plain_name : report.plain) {
+                log(VISE_LOG_INFO,
+                    "loaded plain plugin '" + plain_name +
+                        "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)");
+            }
             for (const auto& failure : report.failures)
                 log(VISE_LOG_ERROR, failure.message);
             log(VISE_LOG_INFO,
                 "plugin directory load complete: loaded=" + std::to_string(report.loaded) +
-                    ", failed=" + std::to_string(report.failures.size()));
+                    ", failed=" + std::to_string(report.failures.size()) +
+                    ", plain=" + std::to_string(report.plain.size()));
 
             if (config.enable_luau_watch) {
                 const auto watch_dir =

@@ -5285,6 +5285,151 @@ bool audio_opus_tests()
     return true;
 }
 
+// scripts/lib/game_ui.luau's map points against fake blip natives that, as
+// the title does, answer MAP::DOES_BLIP_EXIST and MAP::REMOVE_BLIP only for
+// blips the calling script made, while MAP::GET_BLIP_COORDS answers for any
+// script: a point's blip made under one script stays the only one while ticks
+// run under another, a blip the title removed comes back, and a point removed
+// under another script loses its blip on a tick of the script that made it.
+struct MapPointsTitle {
+    int32_t next_blip = 100;
+    uint32_t script = 1u;
+    std::map<int32_t, uint32_t> live;
+    int adds = 0;
+};
+
+vise_status_t map_points_add(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<MapPointsTitle*>(ud);
+    ++title.adds;
+    const int32_t id = ++title.next_blip;
+    title.live[id] = title.script;
+    ctx.set_return_i32(id, 0u);
+    return VISE_OK;
+}
+
+vise_status_t map_points_remove(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<MapPointsTitle*>(ud);
+    auto* const id = reinterpret_cast<int32_t*>(static_cast<std::uintptr_t>(ctx.arg_u64(0)));
+    const auto it = title.live.find(*id);
+    if (it != title.live.end() && it->second == title.script) {
+        title.live.erase(it);
+        *id = 0;
+    }
+    return VISE_OK;
+}
+
+vise_status_t map_points_exists(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    const auto& title = *static_cast<MapPointsTitle*>(ud);
+    const auto it = title.live.find(ctx.arg_i32(0));
+    ctx.set_return_u64(it != title.live.end() && it->second == title.script ? 1u : 0u, 0u);
+    return VISE_OK;
+}
+
+vise_status_t map_points_coords(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    const auto& title = *static_cast<MapPointsTitle*>(ud);
+    const bool live = title.live.count(ctx.arg_i32(0)) != 0u;
+    const auto bits = [](float value) {
+        return static_cast<uint64_t>(std::bit_cast<uint32_t>(value));
+    };
+    ctx.set_return_u64(live ? bits(7.0f) | (bits(8.0f) << 32u) : 0u, 0u);
+    ctx.set_return_u64(live ? bits(9.0f) : 0u, 1u);
+    return VISE_OK;
+}
+
+vise_status_t map_points_true(void*, vise::core::NativeCallContext& ctx) noexcept
+{
+    ctx.set_return_u64(1u, 0u);
+    return VISE_OK;
+}
+
+bool game_ui_map_points_tests()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("game-ui-map-points");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        std::string source;
+        CHECK(read_file_text(lib / (std::string(name) + ".luau"), source));
+        CHECK(dir.write(("lib/" + std::string(name) + ".luau").c_str(), source));
+    }
+
+    MapPointsTitle title{};
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0x09692FFDAAB262ACULL, map_points_add, &title,
+                                   "MAP::BLIP_ADD_FOR_COORDS") == VISE_OK);
+    CHECK(registry.register_native(0xB8555AB50D3C3625ULL, map_points_remove, &title,
+                                   "MAP::REMOVE_BLIP") == VISE_OK);
+    CHECK(registry.register_native(0xBF7F4C4E327D05E8ULL, map_points_exists, &title,
+                                   "MAP::DOES_BLIP_EXIST") == VISE_OK);
+    CHECK(registry.register_native(0x684259FCDFE3CE68ULL, map_points_coords, &title,
+                                   "MAP::GET_BLIP_COORDS") == VISE_OK);
+    CHECK(registry.register_native(0xB8122E322D15FD34ULL, map_points_true, &title,
+                                   "MAP::_BLIP_OVERRIDE_COLOUR") == VISE_OK);
+
+    CHECK(dir.write("points.luau", R"(
+        local GameUI = require("game_ui")
+        local point: number? = nil
+        local ticks = 0
+        vise.on_tick(function()
+            GameUI.update()
+            ticks += 1
+            if point == nil then
+                point = GameUI.map.poi("Lookout", { 7, 8, 9 }, "custom", { persist = false })
+                vise.log("POINT " .. tostring(point))
+            elseif ticks == 120 then
+                vise.log("REMOVED " .. tostring(GameUI.map.remove_poi(point)))
+            end
+        end)
+    )"));
+
+    Host host;
+    host.core.set_native_registry(&registry);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    const auto ticks = [&host](int count) {
+        for (int i = 0; i < count; ++i) {
+            if (host.core.dispatch(0.25) != VISE_OK)
+                return false;
+        }
+        return true;
+    };
+    CHECK(ticks(4));
+    CHECK(has_info(host.logs, "POINT 1"));
+    CHECK(title.adds == 1 && title.live.size() == 1u);
+
+    // Ticks under another script: the blip is still there, so no other is made.
+    title.script = 2u;
+    CHECK(ticks(70));
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(title.adds == 1);
+    CHECK(title.live.size() == 1u);
+
+    // The title removed it: the point gets a blip again.
+    title.live.clear();
+    CHECK(ticks(40));
+    CHECK(title.adds == 2 && title.live.size() == 1u);
+
+    // The point is removed on a tick under the script that did not make its
+    // blip: the blip goes on the next tick under the one that did.
+    title.script = 1u;
+    CHECK(ticks(40));
+    CHECK(has_info(host.logs, "REMOVED true"));
+    CHECK(title.live.size() == 1u);
+    title.script = 2u;
+    CHECK(ticks(1));
+    CHECK(title.live.empty());
+    CHECK(ticks(40));
+    CHECK(title.adds == 2 && title.live.empty());
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -5318,8 +5463,10 @@ int main(int argc, char** argv)
         return unload_handlers_tests() ? 0 : 1;
     if (scenario == "audio_opus")
         return audio_opus_tests() ? 0 : 1;
+    if (scenario == "game_ui_map_points")
+        return game_ui_map_points_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, or audio_opus\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, or game_ui_map_points\n",
         stderr);
     return 2;
 }

@@ -3092,9 +3092,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             elif not p["exports_vise_plugin_init"]:
                 add_check(
                     f"plugin.{p['name']}",
-                    "error",
-                    f"Plugin '{p['name']}' is valid {expected_format} but does not export 'vise_plugin_init'",
-                    f"Export VISE_PLUGIN_ENTRY / vise_plugin_init or disable with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
+                    "warn",
+                    f"Plugin '{p['name']}' is valid {expected_format} without 'vise_plugin_init', so VISE keeps it loaded as a plain module but does not call it",
+                    f"Nothing to do for a plain ASI. A VISE plugin needs VISE_PLUGIN_ENTRY / vise_plugin_init; disable it with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
                     path=p["path"],
                 )
             else:

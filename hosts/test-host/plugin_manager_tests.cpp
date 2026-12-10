@@ -114,6 +114,19 @@ bool copy_fixture(const char8_t* source, const std::filesystem::path& destinatio
                                       ec) && !ec;
 }
 
+bool module_resident(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+    return GetModuleHandleW(path.filename().c_str()) != nullptr;
+#else
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (!handle)
+        return false;
+    dlclose(handle);
+    return true;
+#endif
+}
+
 int test_directory_load_and_isolation()
 {
     // Declare temp_dir before Core and PluginManager so DLL modules are unloaded
@@ -148,24 +161,23 @@ int test_directory_load_and_isolation()
     if (manager.loaded_names() != expected_names)
         return fail("loaded plugin names did not match deterministic order");
 
-    if (report.failures.size() != 2)
-        return fail("expected exactly 2 failed plugin diagnostics");
+    const auto plain_path = temp_dir.path() / "02-missing.asi";
+    const std::vector<std::string> expected_plain{"02-missing.asi"};
+    if (report.plain != expected_plain || manager.plain_names() != expected_plain)
+        return fail("module without vise_plugin_init was not kept as a plain ASI");
 
-    const auto& missing_diag = report.failures[0];
-    if (missing_diag.error != PluginLoadError::missing_required_export ||
-        missing_diag.missing_export != "vise_plugin_init" ||
-        !contains(missing_diag.message, "02-missing.asi") ||
-        !contains(missing_diag.message, "vise_plugin_init")) {
-        std::fprintf(stderr, "unexpected failure[0]: %s\n", missing_diag.message.c_str());
-        return fail("missing export diagnostic mismatch");
-    }
+    if (!module_resident(plain_path))
+        return fail("plain ASI was unloaded right after loading");
 
-    const auto& abi_diag = report.failures[1];
+    if (report.failures.size() != 1)
+        return fail("expected exactly 1 failed plugin diagnostic");
+
+    const auto& abi_diag = report.failures[0];
     if (abi_diag.error != PluginLoadError::incompatible_abi ||
         abi_diag.start.failure != Core::StartFailure::abi_major_mismatch ||
         !contains(abi_diag.message, "03-bad-abi.asi") ||
         !contains(abi_diag.message, "2.0")) {
-        std::fprintf(stderr, "unexpected failure[1]: %s\n", abi_diag.message.c_str());
+        std::fprintf(stderr, "unexpected failure[0]: %s\n", abi_diag.message.c_str());
         return fail("incompatible ABI diagnostic mismatch");
     }
 
@@ -179,6 +191,9 @@ int test_directory_load_and_isolation()
     manager.unload_all();
     if (logs.c_stops != 1 || manager.loaded_count() != 0 || !manager.loaded_names().empty())
         return fail("unload_all did not stop and clear loaded plugins");
+
+    if (!manager.plain_names().empty() || module_resident(plain_path))
+        return fail("unload_all did not release the plain ASI");
 
     if (core.dispatch(0.375) != VISE_OK ||
         logs.hello_ticks != 1 ||

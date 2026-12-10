@@ -13874,6 +13874,18 @@ MenuPage Trainer::build_settings_page() {
             maybe_auto_save_profile();
         }));
 
+    p.rows.push_back(make_choice("Font Size",
+        "Scales menu text on top of UI Scale, without changing the menu's size.",
+        {"0.85x", "1.0x", "1.15x", "1.3x"}, font_scale_to_preset_index(cfg.font_scale),
+        [this](int idx) {
+            auto s = menu_settings();
+            const std::size_t ci = static_cast<std::size_t>(
+                std::clamp(idx, 0, static_cast<int>(kFontScalePresets.size()) - 1));
+            s.font_scale = kFontScalePresets[ci];
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+        }));
+
     p.rows.push_back(make_choice("Menu Opacity",
         "Adjusts menu and HUD panel background opacity (80% to 100%) without dimming text readability.",
         {"80%", "90%", "95%", "100%"}, menu_opacity_to_preset_index(cfg.menu_opacity),

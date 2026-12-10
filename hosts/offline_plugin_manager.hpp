@@ -59,6 +59,7 @@ public:
     struct DirectoryLoadReport {
         std::size_t loaded = 0;
         std::vector<PluginLoadDiagnostic> failures;
+        std::vector<std::string> plain;
     };
 
     explicit PluginManager(Core& core) noexcept
@@ -87,6 +88,10 @@ public:
         auto session = std::make_unique<Core::Plugin>(core_);
 
         auto diagnostic = start_offline_plugin(*module, *session);
+        if (diagnostic.error == PluginLoadError::missing_required_export &&
+            diagnostic.missing_export == "vise_plugin_init") {
+            return keep_plain(std::move(module));
+        }
         if (diagnostic.error != PluginLoadError::none || diagnostic.status != VISE_OK) {
             session->stop();
             session.reset();
@@ -145,7 +150,9 @@ public:
 
         for (const auto& candidate : candidates) {
             auto diagnostic = load_plugin(candidate.path);
-            if (diagnostic.error == PluginLoadError::none && diagnostic.status == VISE_OK) {
+            if (diagnostic.plain) {
+                report.plain.push_back(std::move(diagnostic.plugin_name));
+            } else if (diagnostic.error == PluginLoadError::none && diagnostic.status == VISE_OK) {
                 ++report.loaded;
             } else {
                 report.failures.push_back(std::move(diagnostic));
@@ -167,11 +174,22 @@ public:
             it->module.reset();
         }
         plugins_.clear();
+        while (!plain_.empty())
+            plain_.pop_back();
     }
 
     std::size_t loaded_count() const noexcept
     {
         return plugins_.size();
+    }
+
+    std::vector<std::string> plain_names() const
+    {
+        std::vector<std::string> names;
+        names.reserve(plain_.size());
+        for (const auto& module : plain_)
+            names.push_back(plugin_display_name(module->path()));
+        return names;
     }
 
     std::vector<std::string> loaded_names() const
@@ -205,8 +223,20 @@ private:
         std::unique_ptr<Core::Plugin> session;
     };
 
+    PluginLoadDiagnostic keep_plain(std::unique_ptr<OfflineModule> module)
+    {
+        PluginLoadDiagnostic result{};
+        result.plain = true;
+        result.plugin_name = plugin_display_name(module->path());
+        result.message = "loaded plain ASI '" + result.plugin_name +
+                         "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)";
+        plain_.push_back(std::move(module));
+        return result;
+    }
+
     Core& core_;
     std::vector<LoadedPlugin> plugins_;
+    std::vector<std::unique_ptr<OfflineModule>> plain_;
 };
 
 using DirectoryLoadReport = PluginManager::DirectoryLoadReport;

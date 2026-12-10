@@ -1,4 +1,5 @@
 add_library(vise_offline_core STATIC
+    src/call_hook.cpp
     src/code_locator.cpp
     src/core_config.cpp
     src/fault_guard.cpp
@@ -6,11 +7,13 @@ add_library(vise_offline_core STATIC
     src/game_ui.cpp
     src/game_watchdog.cpp
     src/hud_hint.cpp
+    src/hook_memory.cpp
     src/interaction_text.cpp
     src/outfit_collections.cpp
     src/vehicle_create.cpp
     src/timecycle_vars.cpp
     src/inline_hook.cpp
+    src/jump_hook.cpp
     src/near_hook.cpp
     src/objective_text.cpp
     src/native_registry.cpp
@@ -21,6 +24,7 @@ add_library(vise_offline_core STATIC
     src/profile.cpp
     src/text_labels.cpp
     src/text_messages.cpp
+    src/thread_suspend.cpp
 )
 add_library(vise::offline_core ALIAS vise_offline_core)
 set_target_properties(vise_offline_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
