@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.4.0] - 2026-12-11
+
+Full release notes: [`docs/releases/v0.4.0.md`](docs/releases/v0.4.0.md).
+
 ### Added
 - **UI kit: your own menus and pages in the game's own look (`scripts/lib/ui_kit.luau`):** a Luau library for mod screens that look like the game's: pause-menu pages, the purple Settings and Help pages, the map section's pages, the full-screen alert and questions, a quick-pick wheel, text entry and HUD pieces, plus one **Mods** page that every script using the kit shares (**F10** or **LB + RB**). The text and controller buttons are the game's own: while the game runs, VISE reads its menu fonts and button icons from the player's install in memory and draws them into one atlas picture (`vise.gameui.game_atlas`), and the kit asks the game for its own menu textures (`vise.gameui.texture_set`, `texture_set_release`). Nothing from the game is shipped, written to disk or extracted with a tool; until the game's look is ready, and wherever VISE can't reach it, the kit draws with its own Roboto atlas and says why in `vise.log`. VISE now checks 64 bytes of a native's handler at load instead of 32, so 14 more of the profile's natives load, the four script sprite draws among them. Nine examples (`scripts/examples/ui_kit_*.luau`). How to use it: [`docs/ui/kit.md`](docs/ui/kit.md) (start at *Try it*), every piece with a picture in [`docs/ui/gallery.md`](docs/ui/gallery.md), the bridge calls in [`docs/ui/pictures.md`](docs/ui/pictures.md). GTA VI 1.0.2.1.
 - **Live RGBA8 Canvas API & Phone App Framework (`vise.ui.canvas_*`, `vise.gameui.phone.is_open`/`screen_rect`/`set_screen_rect`, `scripts/lib/phone_app.luau`):** Adds persistently-mapped DX12 streaming RGBA8 textures (`canvas_create`, `canvas_update` from Luau `buffer` or C++ `vise_core_get_ui_bridge`, `canvas_draw`, `canvas_destroy`, up to 1024x1024 / 16 active canvases with zero per-frame GPU stalls and automatic cleanup on script reload/unload), screen-space `viewport_size`, auto-balanced `push_clip_rect`/`pop_clip_rect`, and `draw_rect_outline`. Adds lock-free `vise.gameui.phone.is_open()`, `screen_rect()`, and `set_screen_rect()` for targeting GTA VI's phone screen region across aspect ratios, along with `require("phone_app")` (native-styled phone app shell + live canvas helper) and `scripts/examples/phone_app_arcade.luau`. Covered by `vise.offline.dx12_imgui_overlay` (WARP D3D12 debug layer), `vise.offline.game_ui`, and `vise.offline.luau_ecosystem_phone_canvas`.
