@@ -365,6 +365,9 @@ constexpr auto ui_fixture = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
             add_library(${fixture} SHARED reload_fixture.cpp)
             target_link_libraries(${fixture} PRIVATE vise::sdk_cpp)
             target_compile_definitions(${fixture} PRIVATE VISE_RELOAD_VERSION="${generation}")
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                target_link_options(${fixture} PRIVATE -Wl,--hash-style=both)
+            endif()
             vise_offline_warnings(${fixture})
         endforeach()
         target_compile_definitions(vise_reload_fault_fixture PRIVATE VISE_RELOAD_FAULT)
@@ -378,7 +381,7 @@ constexpr auto reload_fault = u8R"vise($<TARGET_FILE:vise_reload_fault_fixture>)
         add_dependencies(vise_plugin_manager_tests
             vise_reload_old_fixture vise_reload_new_fixture vise_reload_fault_fixture vise_rejected_fixture
         )
-        foreach(scenario IN ITEMS swap settle recovery)
+        foreach(scenario IN ITEMS swap settle recovery hardening)
             add_test(NAME vise.offline.plugin_reload.${scenario}
                      COMMAND vise_plugin_manager_tests ${scenario})
             set_tests_properties(vise.offline.plugin_reload.${scenario} PROPERTIES TIMEOUT 15)
