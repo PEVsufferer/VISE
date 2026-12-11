@@ -1719,8 +1719,9 @@ struct BufferCopies {
     std::array<Copy, VISE_NATIVE_MAX_ARGS> items{};
     std::size_t count = 0;
 
-    // The copy already made for this buffer, if it came before in the same call: one buffer
-    // passed twice must stay one address, or the second copy would undo writes to the first.
+    // The address already passed for this buffer, if it came before in the same call (a copy,
+    // or the buffer itself when it needed none): one buffer passed twice must stay one
+    // address, or the second copy would undo writes to the first.
     [[nodiscard]] const void* find(const void* luau) const noexcept
     {
         for (std::size_t i = 0; i < count; ++i) {
@@ -1732,8 +1733,10 @@ struct BufferCopies {
 
     void copy_back() const noexcept
     {
-        for (std::size_t i = 0; i < count; ++i)
-            std::memcpy(items[i].luau, items[i].passed, items[i].len);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (items[i].passed != items[i].luau)
+                std::memcpy(items[i].luau, items[i].passed, items[i].len);
+        }
     }
 };
 
@@ -1851,25 +1854,38 @@ void pack_native_args(lua_State* vm, const ParsedSignature& sig, int first_arg,
             arg_idx += 3;
             break;
         }
-        case NativeSlotType::buffer: {
+        case NativeSlotType::buffer:
+        case NativeSlotType::script_struct: {
             // The buffer is an argument on the Luau stack, so it stays alive (and Luau's
             // collector never moves it) until the native returns.
+            // A script struct starts with an 8-byte header and its fields are 16-byte aligned
+            // after it (TASK_FOLLOW_NAV_MESH_TO_COORD reads its target with vmovaps at +0x08).
+            const std::uintptr_t offset =
+                sig.args[i] == NativeSlotType::script_struct ? 8u : 0u;
             std::size_t len = 0;
             void* bytes = luaL_checkbuffer(vm, arg_idx, &len);
             if (len == 0u || !bytes)
                 luaL_argerror(vm, arg_idx, "buf argument must not be empty");
             auto address = reinterpret_cast<std::uintptr_t>(bytes);
-            if (const void* copied = copies.find(bytes)) {
+            const void* copied = copies.find(bytes);
+            if (copied != nullptr &&
+                reinterpret_cast<std::uintptr_t>(copied) % native_buffer_alignment == offset) {
                 address = reinterpret_cast<std::uintptr_t>(copied);
-            } else if (address % native_buffer_alignment != 0u) {
+            } else if (copied != nullptr) {
+                luaL_argerror(vm, arg_idx, "one buffer passed as buf and sbuf");
+            } else if (address % native_buffer_alignment == offset) {
+                copies.items[copies.count] = {bytes, bytes, len};
+                copies.count += 1u;
+            } else {
                 // The copy is a Luau buffer left on the stack, like a str argument's copy: it
                 // stays alive and in place until the native returns, and it counts against
                 // the script's memory limit.
                 luaL_checkstack(vm, 1, "native buf argument");
                 auto* room = static_cast<char*>(
-                    lua_newbuffer(vm, len + native_buffer_alignment - 1u));
-                address = (reinterpret_cast<std::uintptr_t>(room) + native_buffer_alignment - 1u) &
-                          ~(native_buffer_alignment - 1u);
+                    lua_newbuffer(vm, len + native_buffer_alignment - 1u + offset));
+                address = ((reinterpret_cast<std::uintptr_t>(room) + native_buffer_alignment - 1u) &
+                           ~(native_buffer_alignment - 1u)) +
+                          offset;
                 auto* aligned = reinterpret_cast<void*>(address);
                 std::memcpy(aligned, bytes, len);
                 copies.items[copies.count] = {bytes, aligned, len};
@@ -1955,6 +1971,7 @@ int push_native_returns(lua_State* vm, const ParsedSignature& sig, const vise::N
             break;
         }
         case NativeSlotType::buffer:
+        case NativeSlotType::script_struct:
             // parse_signature() rejects buf returns.
             slot += 1u;
             break;

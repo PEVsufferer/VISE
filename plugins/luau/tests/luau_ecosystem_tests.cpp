@@ -2486,6 +2486,59 @@ bool runtime_diagnostics_and_telemetry()
         host.plugin.stop();
     }
 
+    // Part 3b3: sbuf arguments are script structs: an 8-byte header, then fields 16-byte
+    // aligned after it, so the address the native gets is 8 past a 16-byte boundary. The fields
+    // the native writes are in the Luau buffer afterwards. A buffer passed as buf and as sbuf in
+    // one call cannot sit at both alignments and is refused before the native runs.
+    {
+        struct StructSeen {
+            unsigned calls = 0;
+            unsigned misplaced = 0;
+        } struct_seen;
+        auto mock_struct = [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+            auto& s = *static_cast<StructSeen*>(u);
+            ++s.calls;
+            const auto addr = static_cast<std::uintptr_t>(ctx.arg_u64(0));
+            if ((addr & 15u) != 8u) {
+                ++s.misplaced;
+                return VISE_OK;
+            }
+            auto* field = reinterpret_cast<float*>(addr + 8u);
+            field[0] = field[0] + 1.0f;
+            field[1] = 5.0f;
+            return VISE_OK;
+        };
+
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(0x3636363636363636ULL, mock_struct, &struct_seen,
+                                  "TEST::SCRIPT_STRUCT") == VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.on_tick(function()
+                for _, size in { 24, 32, 40, 72 } do
+                    local s = buffer.create(size)
+                    buffer.writef32(s, 8, 41)
+                    vise.native.call("TEST::SCRIPT_STRUCT", "sbuf->", s)
+                    assert(buffer.readf32(s, 8) == 42 and buffer.readf32(s, 12) == 5)
+                end
+                assert(not pcall(vise.native.call, "TEST::SCRIPT_STRUCT", "->sbuf"))
+                assert(not pcall(vise.native.call, "TEST::SCRIPT_STRUCT", "sbuf->", buffer.create(0)))
+                local both = buffer.create(32)
+                assert(not pcall(vise.native.call, "TEST::SCRIPT_STRUCT", "sbuf,buf->", both, both))
+                vise.log("native_sbuf_ok")
+            end)
+        )") == VISE_OK);
+
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.last_info() == "native_sbuf_ok");
+        CHECK(struct_seen.calls == 4u && struct_seen.misplaced == 0u);
+        host.plugin.stop();
+    }
+
 #if defined(_WIN32) || defined(__linux__)
     // Part 3c: str arguments pass a private NUL-terminated copy of a Luau string; str returns
     // read the C string a native points at, and answer nil when there is none to read.

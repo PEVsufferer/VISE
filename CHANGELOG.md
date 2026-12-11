@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`sbuf` native argument for script structs:** some natives take a pointer to a struct as the game's scripts lay it out, an 8-byte header and then fields 16-byte aligned after it (`TASK::TASK_FOLLOW_NAV_MESH_TO_COORD` reads its target at `+0x08` with an aligned move, which faults through `buf`). `sbuf` passes a non-empty Luau buffer like `buf`, but at an address 8 bytes past a 16-byte boundary, through an aligned copy when needed, with the native's writes copied back. Arguments only; one buffer passed as `buf` and `sbuf` in one call is refused. `validate-luau-scripts.py` knows the token. Covered by `vise.offline.luau_ecosystem` and `scripts/test-validate-luau.py`; documented in `docs/luau-cookbook.md`.
+
 ### Fixed
 - **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
 

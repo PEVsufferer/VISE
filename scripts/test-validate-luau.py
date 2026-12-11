@@ -955,15 +955,16 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.interface_call, 0x100, 3, "h,i32", ent, 1)
             pcall(vise.native.interface_call, 0x100, 4, "i32->buf", 1)
             pcall(vise.native.interface_call, 0x100, 5, "buf->buffer", b)
+            pcall(vise.native.call, "CLOCK::GET_CLOCK_HOURS", "->sbuf")
         end)
         """
         diags, _, _ = self._validate(bad_src)
         rules = [d.rule for d in diags]
-        self.assertEqual(rules.count("unsupported-signature-token"), 8)
+        self.assertEqual(rules.count("unsupported-signature-token"), 9)
         self.assertEqual(rules.count("malformed-native-signature"), 3)
         self.assertTrue(all(d.severity == "error" for d in diags))
         self.assertEqual(
-            sum("only allowed as a native argument" in d.message for d in diags), 2
+            sum("only allowed as a native argument" in d.message for d in diags), 3
         )
 
         good_src = """
@@ -980,6 +981,8 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.interface_call, 0x100, 6, "buf,buffer,i32->i32", name, out, 8)
             pcall(vise.native.interface_call, 0x100, 7, "str,string,i32->str", "one", "two", 8)
             pcall(vise.native.interface_call, 0x100, 8, "->string")
+            local params = buffer.create(0x48)
+            pcall(vise.native.interface_call, 0x100, 9, "h,sbuf->", h1, params)
             return ok, v
         end)
         """
