@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Phone arcade example:** Back in the launcher stopped the script, and "Launch Live Canvas" exceeded the execution budget before drawing a frame. `LiveCanvas:clear` and `fill_rect` now work at any canvas size, and the example and docs say the overlay needs `enable_overlay = true`.
 - **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
 
 ---

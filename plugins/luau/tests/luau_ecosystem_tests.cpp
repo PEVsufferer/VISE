@@ -7429,6 +7429,143 @@ bool phone_canvas_tests()
         }
     }
 
+    // Part 4: the shipped arcade example (open, launch the canvas, Back twice),
+    // canvas fills above the 20,000-step budget, and the overlay-off hint.
+    {
+        const auto scripts_dir = std::filesystem::path(luau_examples_dir).parent_path();
+        std::string phone_app_src;
+        std::string arcade_src;
+        CHECK(read_file_text(scripts_dir / "lib" / "phone_app.luau", phone_app_src));
+        CHECK(read_file_text(std::filesystem::path(luau_examples_dir) / "phone_app_arcade.luau", arcade_src));
+
+        {
+            TempDir dir("phone-arcade");
+            CHECK(!dir.path.empty());
+            std::error_code ec;
+            std::filesystem::create_directories(dir.path / "lib", ec);
+            CHECK(!ec);
+            // Keyboard input is scripted: the example and the library both read it from
+            // this stand-in, and the example's tick handler is driven one key per tick.
+            CHECK(dir.write("lib/fake_vise.luau", R"lua(
+                local fake = {}
+                fake.vise = setmetatable({
+                    input = {
+                        just_pressed = function(k) return k == fake.key end,
+                        pad_just_pressed = function() return false end,
+                    },
+                    on_tick = function(fn) fake.tick = fn end,
+                }, { __index = vise })
+                return fake
+            )lua"));
+            const std::string shim = "local vise = require(\"fake_vise\").vise\n";
+            CHECK(dir.write("lib/phone_app.luau", shim + phone_app_src));
+            const std::string source = "local real = vise\n" + shim + arcade_src + R"lua(
+                local fake = require("fake_vise")
+                local steps = { "F9", "ENTER", "", "BACKSPACE", "BACKSPACE" }
+                local n = 0
+                real.on_tick(function(dt)
+                    n += 1
+                    if n <= #steps then
+                        fake.key = steps[n]
+                        fake.tick(dt)
+                    end
+                end)
+            )lua";
+            CHECK(dir.write("demo.luau", source));
+
+            Host host;
+            CHECK(host.start());
+            CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+            CHECK(host.watch(dir.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.0) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK); // F9 opens the app
+            CHECK(host.core.dispatch(0.016) == VISE_OK); // ENTER launches the canvas
+            const unsigned updates_before = ui.update_calls;
+            CHECK(host.core.dispatch(0.016) == VISE_OK); // renders one frame
+            CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+            CHECK(ui.update_calls == updates_before + 1u);
+            ui.draw_canvas_calls = 0u;
+            CHECK(host.dispatch_ui(0) == VISE_OK);
+            CHECK(ui.draw_canvas_calls == 1u);
+
+            CHECK(host.core.dispatch(0.016) == VISE_OK); // Back: canvas -> launcher
+            ui.draw_canvas_calls = 0u;
+            ui.draw_rect_calls = 0u;
+            CHECK(host.dispatch_ui(0) == VISE_OK);
+            CHECK(ui.draw_canvas_calls == 0u && ui.draw_rect_calls > 0u);
+
+            CHECK(host.core.dispatch(0.016) == VISE_OK); // Back: closes the app
+            CHECK(host.logs.tick_failures == 0u);
+            ui.draw_rect_calls = 0u;
+            CHECK(host.dispatch_ui(0) == VISE_OK);
+            CHECK(ui.draw_rect_calls == 0u && host.logs.ui_failures == 0u);
+
+            CHECK(host.set_ui_bridge(nullptr) == VISE_OK);
+            host.plugin.stop();
+        }
+
+        {
+            TempDir dir("phone-big-canvas");
+            CHECK(!dir.path.empty());
+            std::error_code ec;
+            std::filesystem::create_directories(dir.path / "lib", ec);
+            CHECK(!ec);
+            CHECK(dir.write("lib/phone_app.luau", phone_app_src));
+            CHECK(dir.write("demo.luau", R"lua(
+                local PhoneApp = require("phone_app")
+                local canvas = PhoneApp.create_canvas(256, 256)
+                local function at(x, y)
+                    return buffer.readu32(canvas.pixels, (y * 256 + x) * 4)
+                end
+                vise.on_tick(function()
+                    canvas:clear(1, 2, 3, 4)
+                    assert(at(0, 0) == 0x04030201 and at(255, 0) == 0x04030201 and at(255, 255) == 0x04030201)
+                    canvas:fill_rect(1, 1, 254, 254, 5, 6, 7, 8)
+                    assert(at(1, 1) == 0x08070605 and at(254, 1) == 0x08070605 and at(254, 254) == 0x08070605)
+                    assert(at(0, 1) == 0x04030201 and at(255, 254) == 0x04030201)
+                    assert(at(1, 0) == 0x04030201 and at(254, 255) == 0x04030201)
+                    assert(canvas:present() == true)
+                    vise.log("big_canvas_ok")
+                end)
+            )lua"));
+
+            Host host;
+            CHECK(host.start());
+            CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+            CHECK(host.watch(dir.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.0) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+            CHECK(host.logs.last_info() == "big_canvas_ok");
+
+            CHECK(host.set_ui_bridge(nullptr) == VISE_OK);
+            host.plugin.stop();
+        }
+
+        {
+            // Without the overlay bridge (enable_overlay = false) the example says why nothing shows.
+            TempDir dir("phone-no-overlay");
+            CHECK(!dir.path.empty());
+            std::error_code ec;
+            std::filesystem::create_directories(dir.path / "lib", ec);
+            CHECK(!ec);
+            CHECK(dir.write("lib/phone_app.luau", phone_app_src));
+            CHECK(dir.write("demo.luau", arcade_src));
+
+            Host host;
+            CHECK(host.start());
+            CHECK(host.watch(dir.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.0) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+            bool hinted = false;
+            for (const auto& line : host.logs.infos)
+                hinted = hinted || line.find("enable_overlay = true") != std::string::npos;
+            CHECK(hinted);
+            host.plugin.stop();
+        }
+    }
+
     return true;
 }
 
