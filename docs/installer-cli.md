@@ -61,7 +61,16 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - On Windows, an `xinput1_4.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `xinput1_4.dll.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.
 - A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.
 - A plugin or script in `.disabled/` stays disabled; its disabled copy is updated.
-- Each file is written to a temporary file and then moved into place, so a failed write leaves the old file whole.
+- Upgrading with the Windows proxy switched off updates `xinput1_4.dll.off` in place. The proxy stays off until you run `toggle --on`. The doctor checks disabled copies against their original manifest entries.
+- The CLI installs the UI kit atlas from `scripts/lib/` and example PNGs from `scripts/examples/ui_kit_examples/`. Edited pictures get the same protection as edited scripts.
+
+#### Bundle integrity and recovery
+
+When a bundle contains `SHA256SUMS.txt`, even a dry run verifies every listed file and requires a checksum for each installable payload. If a check fails, extract a fresh copy from a trusted release. The list detects corrupted or incomplete bundles. It cannot establish who published them. Local builds and older bundles without a list still work.
+
+Before applying an upgrade, `vise-manage` saves temporary copies of changed files next to their originals. Allow enough disk space for those copies. Unchanged payloads stay in place. If a write fails, the CLI restores replaced files and removes newly installed files in reverse order. It updates the manifest last. If a restore fails, the error identifies the affected path and any retained `.vise-old-*` copy. Close the runner and restore that copy before trying again. Permanent backups and empty directories may remain after a failed install. A power loss or forced process termination can interrupt recovery.
+
+The standalone Windows `Install-VISE.cmd` also checks the list when copying from a separate extracted bundle. It skips this check for in-place installs where the folder can contain user edits. Automatic rollback across files is specific to `vise-manage`.
 
 ### 2. `doctor` — Comprehensive Runner Diagnostics
 
@@ -186,7 +195,7 @@ JSON schemas emitted:
 - `vise.doctor.v1` — overall `status` (`healthy` | `warnings` | `unhealthy`), `summary`, `runtime_binaries`, `config`, `profiles`, `plugins`, `scripts`, `log`, and `checks`.
 - `vise.plugins.v1` — plugin inventory with `state`, `format`, `valid_binary`, and `exports_vise_plugin_init`.
 - `vise.scripts.v1` — script inventory with `state`, `size_bytes`, and `over_size_limit`.
-- `vise.install.v1` — planned or applied install actions, `dry_run` flag and `vise_ini_backup` (path or `null`).
+- `vise.install.v1` — planned or applied install actions, `dry_run` flag, `vise_ini_backup` (path or `null`) and `verified_checksums` (number checked or `null` when no list was supplied).
 - `vise.lookup.v1` — offline dataset search matches (`results`, `total_matches`, `returned`, `datasets_loaded`) and, when nothing matched, close native names in `suggestions`.
 - `vise.luau-validator.v1` — Luau static validation `passed`, `summary`, `files`, and `diagnostics`.
 

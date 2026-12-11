@@ -397,12 +397,46 @@ function Read-InstallRecord {
     return $record
 }
 
+# Verify an extracted release before copying anything. Never open paths supplied by the list.
+function Assert-BundleChecksums {
+    $list = Join-Path $BundleDir 'SHA256SUMS.txt'
+    if (-not [System.IO.File]::Exists($list)) { return }
+    $expected = @{}
+    foreach ($line in [System.IO.File]::ReadLines($list)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -notmatch '^([0-9a-fA-F]{64}) [ *](.+)$') {
+            throw 'Invalid entry in SHA256SUMS.txt'
+        }
+        $rel = $Matches[2] -replace '\\', '/'
+        if ($expected.ContainsKey($rel)) { throw "Duplicate SHA256SUMS.txt entry for $rel" }
+        $expected[$rel] = $Matches[1]
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $BundleDir -File -Recurse -Force -ErrorAction Stop) {
+        $rel = $file.FullName.Substring($BundleDir.Length).TrimStart('\', '/') -replace '\\', '/'
+        if ($rel -ieq 'SHA256SUMS.txt') { continue }
+        if ($expected.ContainsKey($rel)) {
+            if ((Get-FileSha256Lower -LiteralPath $file.FullName) -ine $expected[$rel]) {
+                throw "SHA256SUMS.txt mismatch for $rel"
+            }
+            $expected.Remove($rel)
+        } elseif ($rel -match '^(xinput1_4\.dll$|vise_core\.dll$|vise\.ini$|vise-bundle\.json$|(profiles|plugins|scripts|mods|tools)/)') {
+            throw "SHA256SUMS.txt has no checksum for $rel"
+        }
+    }
+    if ($expected.Count) { throw "Missing files from SHA256SUMS.txt: $($expected.Keys -join ', ')" }
+    Write-Ok 'Verified bundle SHA-256 checksums'
+}
+
 # Where a file lives now: a plugin or script the user moved into .disabled/ stays there.
 function Resolve-DisabledRel {
     param(
         [Parameter(Mandatory = $true)][string]$Dir,
         [Parameter(Mandatory = $true)][string]$Rel
     )
+    if ($Rel -ieq 'xinput1_4.dll' -and [System.IO.File]::Exists((Join-Path $Dir 'xinput1_4.dll.off')) -and
+        -not [System.IO.File]::Exists((Join-Path $Dir $Rel))) {
+        return 'xinput1_4.dll.off'
+    }
     if ($Rel -match '^(plugins|scripts)/([^/]+)$') {
         $disabled = "$($Matches[1])/.disabled/$($Matches[2])"
         if ([System.IO.File]::Exists((Join-Path $Dir $disabled)) -and -not [System.IO.File]::Exists((Join-Path $Dir $Rel))) {
@@ -1021,20 +1055,22 @@ function Invoke-InstallCore {
     $iniStatus = 'created'
 
     try {
+        if (-not $sameFolder) { Assert-BundleChecksums }
         $record = Read-InstallRecord -Dir $TargetDir
         $newHashes = [ordered]@{}
 
         # 1. Back up any xinput1_4.dll VISE did not write (NEVER overwrite an existing backup!).
         $srcXinput    = Join-Path $BundleDir 'xinput1_4.dll'
-        $targetXinput = Join-Path $TargetDir 'xinput1_4.dll'
+        $proxyRel = Resolve-DisabledRel -Dir $TargetDir -Rel 'xinput1_4.dll'
+        $targetXinput = Join-Path $TargetDir $proxyRel
         $xinputBak    = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
         if (-not $sameFolder -and [System.IO.File]::Exists($targetXinput)) {
             $current = Get-FileSha256Lower -LiteralPath $targetXinput
             $oldHash = $record.Hashes['xinput1_4.dll']
-            $foreign = (-not (Test-HasViseInstalled -Dir $TargetDir)) -or ($oldHash -and $current -cne $oldHash)
+            $foreign = -not $oldHash -or $current -cne $oldHash
             if ($foreign -and $current -cne (Get-FileSha256Lower -LiteralPath $srcXinput)) {
                 $bak = Backup-PreVise -LiteralPath $targetXinput
-                Write-Info "Backed up pre-existing xinput1_4.dll to $bak"
+                Write-Info "Backed up pre-existing $proxyRel to $bak"
             }
         }
         $hasXinputBackup = [System.IO.File]::Exists($xinputBak)
@@ -1042,13 +1078,14 @@ function Invoke-InstallCore {
         # 2. Core runtime DLLs.
         foreach ($dll in @('xinput1_4.dll', 'vise_core.dll')) {
             $src = Join-Path $BundleDir $dll
-            $dst = Join-Path $TargetDir $dll
+            $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
+            $dst = Join-Path $TargetDir $liveDll
             if (-not $sameFolder) {
                 Copy-FileLiteral -Source $src -Destination $dst -Overwrite $true
             }
             $trackedFiles.Add($dll)
             $newHashes[$dll] = Get-FileSha256Lower -LiteralPath $src
-            Write-Ok "Installed $dll"
+            Write-Ok "Installed $liveDll"
         }
 
         # 2b. Machine-readable bundle manifest (when present in bundle).
@@ -1315,7 +1352,7 @@ function Invoke-UninstallCore {
                 continue
             }
         }
-        if ($normRel -ieq 'xinput1_4.dll' -and $recorded) {
+        if ($normRel -ieq 'xinput1_4.dll') {
             $current = Get-FileSha256Lower -LiteralPath $full
             $bundled = Join-Path $BundleDir 'xinput1_4.dll'
             if ($current -cne $recorded -and

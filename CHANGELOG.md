@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Upgrade recovery** — `vise-manage install` now skips identical files and rolls back earlier writes if an update fails. Both installers check bundled SHA-256 lists before copying from a separate release and respect the Windows proxy's off state.
+- **Mod manager** — `doctor` checks disabled mods in their current locations. CLI installs now include the UI kit atlas and example images.
 - **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
 
 ---

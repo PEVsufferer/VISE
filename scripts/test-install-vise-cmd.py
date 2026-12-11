@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -41,7 +42,7 @@ class InstallViseCmdTests(unittest.TestCase):
             path.write_bytes(text.encode())
         shutil.copy(INSTALLER, self.bundle / INSTALLER.name)
 
-    def run_installer(self, verb: str) -> str:
+    def run_installer(self, verb: str, expected: int = 0) -> str:
         res = subprocess.run(
             ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), verb, str(self.runner)],
             capture_output=True,
@@ -49,7 +50,7 @@ class InstallViseCmdTests(unittest.TestCase):
             timeout=120,
         )
         output = (res.stdout + res.stderr).decode("utf-8", "replace")
-        self.assertEqual(res.returncode, 0, output)
+        self.assertEqual(res.returncode, expected, output)
         return output
 
     def install(self, version: str) -> str:
@@ -86,6 +87,44 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertFalse(self.exists("scripts/examples/reminder.luau"))
         self.assertFalse(self.exists("vise_core.dll"))
         self.assertFalse(self.exists("xinput1_4.dll"))
+
+    def test_checksums_before_upgrade(self) -> None:
+        self.install("1")
+        self.make_bundle("2")
+        sums = self.bundle / "SHA256SUMS.txt"
+        lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
+                 for p in self.bundle.rglob("*") if p.is_file()]
+        sums.write_text("".join(lines))
+        plugin = self.bundle / "plugins/vise-menu.asi"
+        plugin.write_bytes(b"bad")
+        self.assertIn("SHA256SUMS.txt", self.run_installer("/install", expected=1))
+        self.assertEqual(self.read("vise_core.dll"), "core 1")
+        plugin.write_bytes(b"menu 2")
+        extra = self.bundle / "plugins/extra.asi"
+        extra.write_bytes(b"extra")
+        self.assertIn("no checksum", self.run_installer("/install", expected=1))
+        self.assertFalse(self.exists("plugins/extra.asi"))
+        extra.unlink()
+        self.run_installer("/install")
+        self.assertEqual(self.read("vise_core.dll"), "core 2")
+
+    def test_disabled_proxy_upgrade_and_uninstall(self) -> None:
+        self.write("xinput1_4.dll", "original")
+        self.install("1")
+        self.move("xinput1_4.dll", "xinput1_4.dll.off")
+        self.install("2")
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.assertEqual(self.read("xinput1_4.dll.off"), "proxy 2")
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("xinput1_4.dll.off"))
+        self.assertEqual(self.read("xinput1_4.dll"), "original")
+
+    def test_unrecorded_foreign_proxy_survives_uninstall(self) -> None:
+        self.make_bundle("1")
+        self.write("vise_core.dll", "core 1")
+        self.write("xinput1_4.dll", "foreign")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("xinput1_4.dll"), "foreign")
 
     def test_disabled_items_stay_disabled(self) -> None:
         self.install("1")
