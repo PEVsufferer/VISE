@@ -2779,6 +2779,127 @@ class ViseManageTests(unittest.TestCase):
         self.assertEqual(json.loads(res_none.stdout)["suggestions"], [])
         self.assertNotIn("Did you mean", run_cli("lookup", "zzzzqqqq").stdout)
 
+    def _install_version(self, root: Path, target: Path, version: str, *flags: str) -> dict:
+        """Install a Windows bundle whose plugin and scripts differ per version."""
+        bundle = root / f"bundle-{version}.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.writestr("vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+            zf.writestr("xinput1_4.dll", build_minimal_pe64(["XInputGetState"]))
+            zf.writestr(
+                "plugins/vise-menu.asi",
+                build_minimal_pe64(["vise_plugin_init", "vise_plugin_shutdown", f"v{version}"]),
+            )
+            zf.writestr("scripts/trainer.luau", f"-- trainer {version}\n")
+            zf.writestr("scripts/lib/util.luau", f"-- util {version}\n")
+        res = run_cli(
+            "install", "--target", str(target), "--bundle", str(bundle),
+            "--platform", "windows", "--json", *flags,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return json.loads(res.stdout)
+
+    def test_install_keeps_user_edited_scripts_across_upgrades(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            edited = target / "scripts" / "lib" / "util.luau"
+            edited.write_bytes(b"-- my edit\n")
+
+            for version in ("2", "3"):  # the edit must survive more than one upgrade
+                result = self._install_version(root, target, version)
+                self.assertEqual(edited.read_bytes(), b"-- my edit\n")
+                self.assertIn(
+                    ("keep", "scripts/lib/util.luau"),
+                    [(a["action"], a["path"]) for a in result["actions"]],
+                )
+                # An untouched script still upgrades.
+                self.assertEqual(
+                    (target / "scripts" / "trainer.luau").read_bytes(),
+                    f"-- trainer {version}\n".encode(),
+                )
+
+    def test_install_leaves_disabled_plugins_and_scripts_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            for kind, name in (("plugins", "vise-menu.asi"), ("scripts", "trainer.luau")):
+                res = run_cli(kind, "disable", name, "--target", str(target))
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            for version in ("2", "3"):
+                self._install_version(root, target, version)
+                self.assertFalse((target / "plugins" / "vise-menu.asi").exists())
+                self.assertFalse((target / "scripts" / "trainer.luau").exists())
+                # The disabled copies are upgraded, so enabling them later gets the new build.
+                self.assertIn(
+                    f"v{version}".encode(),
+                    (target / "plugins" / ".disabled" / "vise-menu.asi").read_bytes(),
+                )
+                self.assertEqual(
+                    (target / "scripts" / ".disabled" / "trainer.luau").read_bytes(),
+                    f"-- trainer {version}\n".encode(),
+                )
+
+    def test_install_backs_up_a_differing_script_it_has_no_record_of(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            (target / "scripts").mkdir(parents=True)
+            script = target / "scripts" / "trainer.luau"
+            script.write_bytes(b"-- unknown origin\n")
+
+            self._install_version(root, target, "1", "--dry-run")
+            self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["trainer.luau"])
+
+            self._install_version(root, target, "1")
+            self.assertEqual(script.read_bytes(), b"-- trainer 1\n")
+            self.assertEqual(
+                (script.parent / "trainer.luau.pre-vise.bak").read_bytes(), b"-- unknown origin\n"
+            )
+
+    def test_install_never_overwrites_a_foreign_xinput_without_a_new_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            target.mkdir()
+            proxy = target / "xinput1_4.dll"
+            proxy.write_bytes(b"FIRST-FOREIGN")
+            self._install_version(root, target, "1")
+
+            proxy.write_bytes(b"SECOND-FOREIGN")  # another tool replaced VISE's proxy
+            self._install_version(root, target, "2")
+
+            self.assertEqual((target / "xinput1_4.dll.pre-vise.bak").read_bytes(), b"FIRST-FOREIGN")
+            self.assertEqual((target / "xinput1_4.dll.pre-vise.bak-2").read_bytes(), b"SECOND-FOREIGN")
+
+    def test_atomic_write_keeps_the_old_file_when_replacing_fails(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "vise_core.dll"
+            dest.write_bytes(b"OLD")
+
+            def locked(_src, _dst):
+                raise PermissionError("file in use")
+
+            orig_replace = mod.os.replace
+            mod.os.replace = locked
+            try:
+                with self.assertRaises(PermissionError):
+                    mod._atomic_write(dest, b"NEW")
+            finally:
+                mod.os.replace = orig_replace
+            self.assertEqual(dest.read_bytes(), b"OLD")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["vise_core.dll"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
