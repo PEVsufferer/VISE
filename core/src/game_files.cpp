@@ -91,10 +91,32 @@ static bool read_handle(const GameArchiveCalls& calls,
             ok = false;
         }
     }
-    calls.close(calls.user, archive, handle);
+    // A file read whole but not closed is not a clean read: the archive calls
+    // may be off from here on, and nothing should treat the bytes as final.
+    if (!calls.close(calls.user, archive, handle) && ok) {
+        reason = label + " was read but could not be closed";
+        ok = false;
+    }
     if (!ok)
         out.clear();
     return ok;
+}
+
+void* find_game_archive(const GameArchiveCalls& calls, std::string_view archive)
+{
+    if (!calls.archive_at || !calls.archive_name || archive.empty())
+        return nullptr;
+    for (uint32_t index = 0; index < game_archive_max_slots; ++index) {
+        void* slot = nullptr;
+        if (!calls.archive_at(calls.user, index, &slot))
+            break;
+        if (!slot)
+            continue;
+        const char* name = calls.archive_name(calls.user, slot);
+        if (name && same_name(base_name(name), archive))
+            return slot;
+    }
+    return nullptr;
 }
 
 bool read_game_file(const GameArchiveCalls& calls,
@@ -226,14 +248,15 @@ bool read_smallest_movie(const GameArchiveCalls& calls,
         const int64_t size = calls.size(calls.user, archive, handle);
         uint8_t head[4] = {};
         const int32_t got = size >= 3 ? calls.read(calls.user, archive, handle, head, 4) : 0;
-        calls.close(calls.user, archive, handle);
+        (void)calls.close(calls.user, archive, handle);
         char sign[4] = {};
         for (int n = 0; n < 3; ++n)
             sign[n] = (head[n] >= 0x20u && head[n] < 0x7Fu) ? static_cast<char>(head[n]) : '?';
         seen += std::to_string(size) + " " + sign;
-        const bool movie = got >= 3 &&
-                           (((head[0] == 'G' || head[0] == 'C') && head[1] == 'F' && head[2] == 'X') ||
-                            ((head[0] == 'F' || head[0] == 'C') && head[1] == 'W' && head[2] == 'S'));
+        // Uncompressed movies only (GFX, FWS): the atlas reader can't unpack
+        // CFX or CWS, so a smaller compressed one must not win.
+        const bool movie = got >= 3 && ((head[0] == 'G' && head[1] == 'F' && head[2] == 'X') ||
+                                        (head[0] == 'F' && head[1] == 'W' && head[2] == 'S'));
         if (movie && size > 0 && static_cast<uint64_t>(size) <= max_size &&
             (best < 0 || size < best_size)) {
             best = index;

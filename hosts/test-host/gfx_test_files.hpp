@@ -106,8 +106,10 @@ inline std::vector<uint8_t> square_glyph()
     return w.bytes;
 }
 
-// DefineFont3 with one glyph 'H' (the square), ascent 16384, descent 4096.
-inline std::vector<uint8_t> font_tag_body(const std::string& name)
+// DefineFont3 with one glyph 'H' (the square, or `shape`), ascent 16384,
+// descent 4096.
+inline std::vector<uint8_t> font_tag_body(const std::string& name,
+                                          const std::vector<uint8_t>& shape = square_glyph())
 {
     std::vector<uint8_t> body;
     u16(body, 1);   // font id
@@ -116,7 +118,6 @@ inline std::vector<uint8_t> font_tag_body(const std::string& name)
     u8(body, static_cast<uint32_t>(name.size()));
     text(body, name);
     u16(body, 1); // glyphs
-    const auto shape = square_glyph();
     u16(body, 4);                                         // offset of glyph 0
     u16(body, 4u + static_cast<uint32_t>(shape.size())); // code table offset
     body.insert(body.end(), shape.begin(), shape.end());

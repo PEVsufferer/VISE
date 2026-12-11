@@ -34,6 +34,10 @@ public:
                  std::atomic<void*>* out_trampoline = nullptr);
 
     bool uninstall() noexcept;
+    // Restores the target like uninstall() but never frees the trampoline: a thread
+    // that already took the detour may still call through it. The trampoline stays
+    // allocated until the process exits.
+    bool uninstall_keep_trampoline() noexcept;
 
     void* trampoline() const noexcept;
     bool installed() const noexcept;

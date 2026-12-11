@@ -200,6 +200,16 @@ bool InlineHook::install(void* target,
 #endif
 }
 
+bool InlineHook::uninstall_keep_trampoline() noexcept
+{
+    void* const kept = trampoline_;
+    trampoline_ = nullptr; // not freed by uninstall()
+    if (uninstall())
+        return true;
+    trampoline_ = kept;
+    return false;
+}
+
 bool InlineHook::uninstall() noexcept
 {
     if (!installed_ || target_ == nullptr || patch_len_ == 0u)

@@ -285,8 +285,12 @@ typedef struct vise_gameui_api_v1 {
      *     files and draw the atlas on a worker thread, a later one adds it as
      *     a picture;
      *   VISE_OK, *out_atlas set: ready; the same pointer for the session;
-     *   an error and a reason: it cannot be built this session (the same
-     *     answer every time). UNAVAILABLE off the game thread is not final.
+     *   VISE_ERR_NOT_FOUND and a reason: a game archive it reads is not open
+     *     (the game opens some only when it needs them). Not final at first:
+     *     a call 10 seconds or more after a failed try tries again, up to 60
+     *     tries (about ten minutes); keep calling now and then until then;
+     *   any other error and a reason: it cannot be built this session (the
+     *     same answer every time). UNAVAILABLE off the game thread is not final.
      * The atlas picture belongs to VISE: picture_release refuses it. */
     vise_status_t (VISE_CALL* game_atlas)(
         void* ctx,

@@ -129,15 +129,16 @@ end
 function Page:_opened()
     self.is_open = true
     self.open_t = 0
-    local list = self:list()
-    if list ~= nil then
-        list:_fix_selection(1)
-    end
     if self.on_open then
         local ok, err = pcall(self.on_open, self)
         if not ok then
             log_error("on_open", err)
         end
+    end
+    -- after on_open (as Pause:_opened): it may hide or show rows, or change tab
+    local list = self:list()
+    if list ~= nil then
+        list:_fix_selection(1)
     end
 end
 

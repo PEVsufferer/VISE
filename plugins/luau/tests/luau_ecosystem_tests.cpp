@@ -6629,16 +6629,24 @@ vise_status_t VISE_CALL fake_game_atlas(void* ctx, const vise_gameui_atlas** out
 }
 
 // Texture sets: 0x1111 loads on the second ask, 0x2222 is unknown, 0x3333
-// finds every hold taken; 0x1111 can be given back once.
+// finds every hold taken; 0x1111 can be given back once. 0x4444 is shared by
+// two scripts and loaded at once.
 struct FakeSetBridge {
     int asks = 0;
     int releases = 0;
+    int shared_asks = 0;
+    int shared_releases = 0;
 };
 FakeSetBridge g_fake_sets;
 
 vise_status_t VISE_CALL fake_texture_set_request(void*, uint64_t key, int32_t* out_loaded)
 {
     *out_loaded = 0;
+    if (key == 0x4444u) {
+        ++g_fake_sets.shared_asks;
+        *out_loaded = 1;
+        return VISE_OK;
+    }
     if (key == 0x1111u) {
         *out_loaded = ++g_fake_sets.asks >= 2 ? 1 : 0;
         return VISE_OK;
@@ -6648,6 +6656,10 @@ vise_status_t VISE_CALL fake_texture_set_request(void*, uint64_t key, int32_t* o
 
 vise_status_t VISE_CALL fake_texture_set_release(void*, uint64_t key)
 {
+    if (key == 0x4444u) {
+        ++g_fake_sets.shared_releases;
+        return VISE_OK;
+    }
     if (key != 0x1111u || g_fake_sets.releases > 0)
         return VISE_ERR_NOT_FOUND;
     ++g_fake_sets.releases;
@@ -6731,10 +6743,44 @@ bool gameui_atlas_tests()
             assert(a == nil and why == "out_of_memory", tostring(why))
             a, why = vise.gameui.texture_set("nope")
             assert(a == nil and why ~= nil, "a bad key is refused")
+            -- the whole string is the key: no NUL and trailing text, no sign, no overflow
+            for _, bad in { "5\0tail", "-1", "18446744073709551616", " 0x10" } do
+                a, why = vise.gameui.texture_set(bad)
+                assert(a == nil and why ~= "not_found", "refused: " .. bad)
+            end
+            a, why = vise.gameui.texture_set("8738")
+            assert(a == nil and why == "not_found", "decimal keys still reach the game: " .. tostring(why))
             assert(vise.gameui.texture_set_release("0x1111") == true)
             local ok, err = vise.gameui.texture_set_release("0x1111")
             assert(ok == false and err == "not_found", tostring(err))
             vise.log("SETS_OK")
+        end)
+    )"));
+
+    // Two scripts hold 0x4444: the first to let go keeps the hold for the other.
+    CHECK(dir.write("check_share_a.luau", R"(
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                assert(vise.gameui.texture_set("0x4444") == true)
+                assert(vise.gameui.texture_set("0x4444") == true) -- asked again: still one user
+            elseif step == 3 then
+                assert(vise.gameui.texture_set_release("0x4444") == true)
+                vise.log("SHARE_A_RELEASED")
+            end
+        end)
+    )"));
+    CHECK(dir.write("check_share_b.luau", R"(
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                assert(vise.gameui.texture_set("0x4444") == true)
+            elseif step == 5 then
+                assert(vise.gameui.texture_set_release("0x4444") == true)
+                vise.log("SHARE_B_RELEASED")
+            end
         end)
     )"));
 
@@ -6745,7 +6791,7 @@ bool gameui_atlas_tests()
     CHECK(host.watch(dir.path) == VISE_OK);
     CHECK(host.core.dispatch(0.0) == VISE_OK);
     CHECK(host.core.dispatch(0.25) == VISE_OK);
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 8; ++i)
         CHECK(host.core.dispatch(0.016) == VISE_OK);
     CHECK(host.logs.reload_failures == 0u);
     CHECK(host.logs.tick_failures == 0u);
@@ -6753,6 +6799,8 @@ bool gameui_atlas_tests()
     CHECK(has_info(host.logs, "ATLAS_FAILURE_OK"));
     CHECK(has_info(host.logs, "SETS_OK"));
     CHECK(g_fake_sets.asks == 2 && g_fake_sets.releases == 1);
+    CHECK(has_info(host.logs, "SHARE_A_RELEASED") && has_info(host.logs, "SHARE_B_RELEASED"));
+    CHECK(g_fake_sets.shared_asks == 3 && g_fake_sets.shared_releases == 1);
     CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
     host.plugin.stop();
     return true;

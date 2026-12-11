@@ -281,7 +281,9 @@ LIB_FILES=()
 if [ -d "$LIB_DIR" ]; then
     while IFS= read -r lib_file; do
         [ -n "$lib_file" ] && LIB_FILES+=("$lib_file")
-    done < <(find "$LIB_DIR" -maxdepth 1 -type f \( -name '*.luau' -o -name '*.png' \) | LC_ALL=C sort)
+    # make-ui-kit-atlas.py --swf output is made from the player's own game: never shipped.
+    done < <(find "$LIB_DIR" -maxdepth 1 -type f \( -name '*.luau' -o -name '*.png' \) \
+        ! -name 'ui_kit_font_game.luau' ! -name 'ui_kit_atlas_game.png' | LC_ALL=C sort)
 fi
 
 EXAMPLE_FILES=()

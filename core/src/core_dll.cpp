@@ -278,12 +278,23 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
                                         const uint8_t* image_begin,
                                         const uint8_t* image_end,
                                         uint64_t expected_hash,
-                                        uint64_t& out_hash) noexcept
+                                        uint64_t& out_hash,
+                                        const uint8_t* function_end = nullptr) noexcept
 {
     if (!entry || !image_begin || !image_end || entry < image_begin || entry >= image_end)
         return false;
 
-    const auto avail = static_cast<std::size_t>(image_end - entry);
+    // The compare and the jump must sit inside the handler itself. A caller that knows
+    // the function's end (a .pdata entry) passes it, so a short function just before a
+    // native handler cannot borrow that handler's compare and hash. The jump target may
+    // still lie anywhere in the image.
+    const uint8_t* code_end = image_end;
+    if (function_end) {
+        if (function_end <= entry)
+            return false;
+        code_end = std::min(function_end, image_end);
+    }
+    const auto avail = static_cast<std::size_t>(code_end - entry);
     if (avail < 6u)
         return false;
 
@@ -485,10 +496,14 @@ void scan_pdata_batch_thunk(void* user)
         if (rf.BeginAddress == 0u || rf.BeginAddress >= image_size)
             continue;
 
+        if (rf.EndAddress <= rf.BeginAddress)
+            continue;
         const uint8_t* entry_ptr = ctx.image_begin + rf.BeginAddress;
+        const uint8_t* function_end =
+            rf.EndAddress < image_size ? ctx.image_begin + rf.EndAddress : ctx.image_end;
         uint64_t hash = 0u;
         if (extract_gta6_native_hash_from_stub(entry_ptr, ctx.image_begin, ctx.image_end, 0u,
-                                               hash)) {
+                                               hash, function_end)) {
             ctx.out_buffer[out_count++] = DiscoveredNativeHandler{
                 hash,
                 const_cast<uint8_t*>(entry_ptr),
@@ -1732,6 +1747,7 @@ void script_tick_detour(void* script_thread)
                                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                                 if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
+                                    vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
                                     // at those words again if the game reloaded its
                                     // tables (at most once a second).
@@ -2933,8 +2949,14 @@ private:
             // The game opens some archives (its font archive among them) only
             // while it starts, and closes them again: its two archive
             // factories are watched from now on, before anything else here.
-            vise::core::InlineHook archive_create_hook{};
-            vise::core::InlineHook archive_create_plain_hook{};
+            // A game thread may be inside a detour, about to call the original
+            // through its trampoline, when they come off (the exception path
+            // too): the trampolines stay for the rest of the process.
+            struct KeptTrampolineHook : vise::core::InlineHook {
+                ~KeptTrampolineHook() noexcept { (void)uninstall_keep_trampoline(); }
+            };
+            KeptTrampolineHook archive_create_hook{};
+            KeptTrampolineHook archive_create_plain_hook{};
             if (vise::core::game_ui_archive_watch_start(g_game_ui, matched_base,
                                                         match->identity.image_size)) {
                 constexpr std::array<uint8_t, 16> create_prologue = {
@@ -4209,6 +4231,10 @@ private:
                 },
                 publish_plugin_counts);
             if (using_script_thread_hook) {
+                // Texture-set holds can only go back on the game thread: ask its
+                // next tick to do it while VISE still ticks there.
+                if (!vise::core::game_ui_release_on_game_thread(g_game_ui, std::chrono::milliseconds(500)))
+                    log(VISE_LOG_WARN, "game ui: no game-thread tick to give texture sets back");
                 g_script_bridge.active.store(false, std::memory_order_release);
                 drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
                 (void)script_hook.uninstall();
@@ -4252,8 +4278,8 @@ private:
             }
             vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
-            (void)archive_create_hook.uninstall();
-            (void)archive_create_plain_hook.uninstall();
+            (void)archive_create_hook.uninstall_keep_trampoline();
+            (void)archive_create_plain_hook.uninstall_keep_trampoline();
             (void)settings_change_hook.uninstall();
             (void)settings_count_hook.uninstall();
             (void)pause_route_hook.uninstall();

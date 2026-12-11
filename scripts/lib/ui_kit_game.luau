@@ -200,6 +200,11 @@ function G.install(ui: any)
     ui.hooks.player_pos = G.player_pos
     if ui.hooks.blur == nil then -- a script (or test) may bring its own
         ui.hooks.blur = G.blur
+        -- the kit that took the controls owns the look now: unloading this one
+        -- must not stop it
+        ui.hooks.blur_handoff = function()
+            look_on = false
+        end
     end
     -- no front-end sound ids are known for this build: ui.hooks.sound stays unset
     if vise.on_unload ~= nil then

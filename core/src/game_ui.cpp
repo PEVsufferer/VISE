@@ -261,6 +261,10 @@ constexpr SymbolSpec texture_set_symbols[] = {
     {"txd.release", txd_resource_release_rva, "56 57 48 83 EC 38 48 8D 7C 24 2C 48 89 CE 48 89 FA"},
     {"txd.loaded", txd_loaded_rva,
      "56 48 83 EC 20 89 CE E8 ?? ?? ?? ?? 81 E6 FF FF FF 0F 81 FE FF FF FF 0F"},
+    // Every set call runs under the scripts' UI lock, as the natives do.
+    {"txd.lock", hud_lock_rva, "41 57 41 56 56 57 55 53 48 83 EC 28 8B 69 1C"},
+    {"txd.unlock", hud_unlock_rva,
+     "48 8B 01 FF 49 10 75 2A 49 B8 00 00 00 00 FF FF"},
 };
 
 constexpr SymbolSpec page_symbols[] = {
@@ -2382,6 +2386,32 @@ namespace {
 
 // Adds RGBA pixels to the game's picture store as `name` and records them in
 // the picture table under `key`. The caller has checked that there is room.
+// Tracks a picture the game's store already holds under `key`: VISE's own
+// (internal) picture, added before a restart in this process.
+vise_status_t picture_track_existing(GameUiRuntime& runtime, uint64_t key, const std::string& name,
+                                     const std::string& path, uint32_t width, uint32_t height) noexcept
+{
+    try {
+        std::lock_guard<std::mutex> guard(runtime.picture_mutex);
+        for (auto& entry : runtime.pictures) {
+            if (entry.key != 0u)
+                continue;
+            entry = {};
+            entry.key = key;
+            entry.texture_hash = joaat(name);
+            entry.width = width;
+            entry.height = height;
+            entry.path = path;
+            entry.name = name;
+            entry.internal = true;
+            return VISE_OK;
+        }
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+    return VISE_ERR_OUT_OF_MEMORY;
+}
+
 vise_status_t picture_insert_pixels(
     GameUiRuntime& runtime,
     uint64_t key,
@@ -5362,6 +5392,8 @@ vise_status_t VISE_CALL api_picture_release(void* ctx, uint64_t key) noexcept
     return runtime ? picture_release_impl(*runtime, key) : VISE_ERR_INVALID_ARG;
 }
 
+bool read_live_file(GameUiRuntime& runtime, bool font, std::vector<uint8_t>& bytes, std::string& why);
+
 namespace {
 
 constexpr const char* game_atlas_name = "vise_ui_kit_game_atlas";
@@ -5447,7 +5479,7 @@ std::string describe_archive_census(GameUiRuntime& runtime)
 {
     runtime.archive_others.clear();
     runtime.archive_census_on = true;
-    std::string line = describe_game_archives(runtime.game.archives, {"scaleform", "font"});
+    std::string line = describe_game_archives(runtime.archives, {"scaleform", "font"});
     runtime.archive_census_on = false;
     if (!runtime.archive_others.empty()) {
         uint32_t total = 0u;
@@ -5518,6 +5550,7 @@ vise_status_t game_atlas_impl(
             state.fontlib = {};
             state.icons = {};
             state.atlas = {};
+            state.view = {}; // it pointed into `atlas`
             if (state.tries == 1u) {
                 report(runtime, ("game ui atlas: not built: " + state.reason).c_str());
                 if (status == VISE_ERR_NOT_FOUND)
@@ -5568,10 +5601,8 @@ vise_status_t game_atlas_impl(
                 report(runtime, "game ui atlas: the font file was read when the game opened its archive "
                                 "at start-up");
             }
-            if ((!font_at_start && !read_game_file(runtime.game.archives, "scaleform_fontlib.rpf",
-                                                   "gfxfontlib_efigs.gfx", state.fontlib, why)) ||
-                (!icons_at_start && !read_game_file(runtime.game.archives, "scaleform_platform_xbsx.rpf",
-                                                    "input_icons.gfx", state.icons, why))) {
+            if ((!font_at_start && !read_live_file(runtime, true, state.fontlib, why)) ||
+                (!icons_at_start && !read_live_file(runtime, false, state.icons, why))) {
                 const bool faulted = runtime.archives_faulted.load(std::memory_order_acquire);
                 return fail(faulted ? VISE_ERR_INTERNAL : VISE_ERR_NOT_FOUND, "", why);
             }
@@ -5601,6 +5632,16 @@ vise_status_t game_atlas_impl(
         const std::string name = game_atlas_name;
         const uint64_t key = picture_key_for_name(name);
         const std::string path = "<the game's files>";
+        // Everything that allocates comes before the picture is added: once it
+        // is in the game's store there is nothing to undo.
+        if (state.view.key != key)
+            build_game_atlas_view(state, key);
+        // Not ready yet, but may be on a later call: the drawn atlas waits.
+        const auto waiting = [&](const char* what) noexcept {
+            if (out_reason)
+                *out_reason = what;
+            return VISE_ERR_UNAVAILABLE;
+        };
         {
             std::lock_guard<std::mutex> pictures(runtime.picture_mutex);
             bool has_room = false;
@@ -5610,18 +5651,23 @@ vise_status_t game_atlas_impl(
                 if (entry.key == 0u)
                     has_room = true;
             }
-            if (!has_room)
-                return fail(VISE_ERR_OUT_OF_MEMORY, "no room for another picture", {});
+            if (!has_room) // a script may release one of its pictures
+                return waiting("no free picture slot for the atlas yet");
         }
         if (!runtime.picture_ready.load(std::memory_order_acquire))
             return fail(VISE_ERR_NOT_SUPPORTED, "the game's picture store is not available", {});
-        const vise_status_t inserted = picture_insert_pixels(
+        vise_status_t inserted = picture_insert_pixels(
             runtime, key, name, path, state.atlas.width, state.atlas.height, state.atlas.rgba, true);
+        // The game's store already holds the atlas: VISE added it before a restart
+        // in this process, from the same files, and the game keeps it.
+        if (inserted == VISE_ERR_INVALID_ARG)
+            inserted = picture_track_existing(runtime, key, name, path, state.atlas.width,
+                                              state.atlas.height);
+        if (inserted == VISE_ERR_UNAVAILABLE) // the store has not its final shape yet
+            return waiting("the game's picture store is not ready yet");
         if (inserted != VISE_OK)
             return fail(inserted, "the atlas could not be added as a picture: ", vise_status_name(inserted));
-        build_game_atlas_view(state, key);
-        state.atlas.rgba.clear();
-        state.atlas.rgba.shrink_to_fit();
+        std::vector<uint8_t>().swap(state.atlas.rgba); // the game has its own copy now
 
         std::size_t glyphs = 0u;
         for (const auto& font : state.atlas.fonts)
@@ -5715,6 +5761,9 @@ vise_status_t texture_set_request_impl(GameUiRuntime& runtime, uint64_t key, int
 
     auto& calls = runtime.game.texture_sets;
     std::lock_guard<std::mutex> guard(runtime.texture_set_mutex);
+    // (under the lock: shutdown checks for holds under it after closing)
+    if (runtime.texture_sets_closing.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
     if (auto* held = held_texture_set(runtime, key)) {
         const int32_t loaded = calls.loaded(calls.user, held->index);
         if (loaded < 0)
@@ -5758,9 +5807,11 @@ vise_status_t texture_set_release_impl(GameUiRuntime& runtime, uint64_t key) noe
     auto* held = held_texture_set(runtime, key);
     if (!held)
         return VISE_ERR_NOT_FOUND;
-    calls.release(calls.user, held->object);
-    *held = {};
-    return runtime.texture_sets_faulted.load(std::memory_order_acquire) ? VISE_ERR_INTERNAL : VISE_OK;
+    const int32_t released = calls.release(calls.user, held->object);
+    if (released == 0)
+        return VISE_ERR_INTERNAL; // not tried: still held, shutdown tries again
+    *held = {};                   // given back, or lost to a fault: never twice
+    return released > 0 ? VISE_OK : VISE_ERR_INTERNAL;
 }
 
 // Every hold back to the game, when VISE unloads. Off the game thread nothing
@@ -5774,9 +5825,7 @@ void release_texture_sets(GameUiRuntime& runtime) noexcept
     for (auto& held : runtime.texture_sets) {
         if (held.key == 0u)
             continue;
-        if (can_call)
-            calls.release(calls.user, held.object);
-        else
+        if (!can_call || calls.release(calls.user, held.object) == 0)
             ++kept;
         held = {};
     }
@@ -5955,6 +6004,7 @@ struct ArchiveCall {
     void* buffer = nullptr;
     int32_t count = 0;
     int64_t result = -1;
+    bool closed = false;
     bool more = false;
 };
 
@@ -6155,6 +6205,18 @@ void archive_close_thunk(void* user)
     using Fn = int32_t (*)(void*, int64_t);
     (void)reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x88u))(call.archive,
                                                                          call.handle);
+    call.closed = true;
+}
+
+bool archive_is_ours(const GameUiRuntime& runtime, void* archive) noexcept;
+
+// Closes a file after a fault turned the archive calls off: only while its
+// archive is still the game's (checked under the guard too).
+void archive_close_after_fault_thunk(void* user)
+{
+    auto& call = *static_cast<ArchiveCall*>(user);
+    if (archive_is_ours(*call.runtime, call.archive))
+        archive_close_thunk(user);
 }
 
 bool archive_guarded(ArchiveCall& call, GuardedFn fn) noexcept
@@ -6279,17 +6341,21 @@ int32_t live_archive_read(void* user, void* archive, int64_t handle, void* buffe
     return archive_guarded(call, archive_read_thunk) ? static_cast<int32_t>(call.result) : -1;
 }
 
-void live_archive_close(void* user, void* archive, int64_t handle)
+bool live_archive_close(void* user, void* archive, int64_t handle)
 {
     ArchiveCall call{static_cast<GameUiRuntime*>(user)};
     call.archive = archive;
     call.handle = handle;
-    (void)archive_guarded(call, archive_close_thunk);
+    // A size or read fault on this very file turned new archive calls off; the
+    // file it left open is still closed, once, under the guard.
+    if (call.runtime->archives_faulted.load(std::memory_order_acquire))
+        return archive && !invoke_guarded(archive_close_after_fault_thunk, &call).faulted && call.closed;
+    return archive_guarded(call, archive_close_thunk) && call.closed;
 }
 
 void fill_archive_calls(GameUiRuntime& runtime) noexcept
 {
-    auto& calls = runtime.game.archives;
+    auto& calls = runtime.archives;
     calls.archive_at = &live_archive_at;
     calls.archive_name = &live_archive_name;
     calls.open = &live_archive_open;
@@ -6432,16 +6498,27 @@ bool live_txd_request(void* user, uint32_t index, void* object)
     return texture_set_guarded(call, txd_request_thunk) && txd_object_is_ours(*call.runtime, object);
 }
 
-void live_txd_release(void* user, void* object)
+int32_t live_txd_release(void* user, void* object)
 {
     TextureSetCall call{static_cast<GameUiRuntime*>(user)};
     call.object = object;
-    if (txd_object_is_ours(*call.runtime, object))
-        (void)texture_set_guarded(call, txd_release_thunk);
+    if (call.runtime->texture_sets_faulted.load(std::memory_order_acquire))
+        return 0; // not tried
+    if (!txd_object_is_ours(*call.runtime, object))
+        return 1; // nothing of ours in it to give back
+    return texture_set_guarded(call, txd_release_thunk) ? 1 : -1;
 }
 
 void fill_texture_set_calls(GameUiRuntime& runtime) noexcept
 {
+    // The UI lock the calls run under, checked with the set symbols (the HUD
+    // and radio paths may not have bound it).
+    const auto at = [&runtime](uint32_t rva) {
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+    };
+    runtime.game.native_lock = at(hud_lock_object_rva);
+    runtime.game.lock = reinterpret_cast<void (*)(void*)>(at(hud_lock_rva));
+    runtime.game.unlock = reinterpret_cast<void (*)(void*)>(at(hud_unlock_rva));
     auto& calls = runtime.game.texture_sets;
     calls.find = &live_txd_find;
     calls.loaded = &live_txd_loaded;
@@ -6832,10 +6909,10 @@ int32_t one_archive_read(void* user, void* archive, int64_t handle, void* buffer
     const auto& one = *static_cast<OneArchive*>(user);
     return one.calls->read(one.calls->user, archive, handle, buffer, count);
 }
-void one_archive_close(void* user, void* archive, int64_t handle)
+bool one_archive_close(void* user, void* archive, int64_t handle)
 {
     const auto& one = *static_cast<OneArchive*>(user);
-    one.calls->close(one.calls->user, archive, handle);
+    return one.calls->close(one.calls->user, archive, handle);
 }
 
 std::atomic<void*> g_archive_create_original{nullptr};
@@ -6898,6 +6975,29 @@ bool read_from_one(GameUiRuntime& runtime, const GameArchiveCalls& calls, void* 
         why += " [" + note + "]";
     // the game finds its own files by place: the wanted one is the smallest
     // movie in its archive (the Latin font library; the button movie)
+    std::string by_place;
+    std::string seen;
+    if (read_smallest_movie(calls, archive, bytes, by_place, seen)) {
+        report(runtime, ("game ui atlas: read " + std::string(file.entry) + " by its place in " +
+                         file.archive + " (" + seen + ")")
+                            .c_str());
+        return true;
+    }
+    why += "; by place: " + by_place;
+    return false;
+}
+
+// One file from the archive table as it is now: by name, else (the game refuses
+// names for these) by its place, like an archive caught as it opened.
+bool read_live_file(GameUiRuntime& runtime, bool font, std::vector<uint8_t>& bytes, std::string& why)
+{
+    const GameArchiveCalls& calls = runtime.archives;
+    const OpenedFile file = opened_file(font);
+    if (read_game_file(calls, file.archive, file.entry, bytes, why))
+        return true;
+    void* const archive = find_game_archive(calls, file.archive);
+    if (!archive)
+        return false;
     std::string by_place;
     std::string seen;
     if (read_smallest_movie(calls, archive, bytes, by_place, seen)) {
@@ -6982,7 +7082,7 @@ void game_ui_archive_opened(GameUiRuntime& runtime, void* archive, bool readable
     if (!archive || !runtime.archives_ready || runtime.archives_faulted.load(std::memory_order_acquire))
         return;
     // a copy: init_game_ui clears and refills them while the game opens archives
-    const GameArchiveCalls calls = runtime.game.archives;
+    const GameArchiveCalls calls = runtime.archives;
     if (!calls.archive_name || !calls.open || !calls.size || !calls.read || !calls.close)
         return;
     const char* const name = calls.archive_name(calls.user, archive);
@@ -7055,7 +7155,7 @@ bool game_ui_archive_poll(GameUiRuntime& runtime) noexcept
         }
         if (pending.empty())
             return false;
-        const GameArchiveCalls calls = runtime.game.archives;
+        const GameArchiveCalls calls = runtime.archives;
         const bool usable = !runtime.archives_faulted.load(std::memory_order_acquire) &&
                             calls.listed && calls.archive_name && calls.open && calls.size &&
                             calls.read && calls.close;
@@ -7157,8 +7257,16 @@ bool game_ui_archive_watch_start(GameUiRuntime& runtime, uint64_t image_base,
         return false;
     runtime.image_base = image_base;
     fill_archive_calls(runtime);
+    {
+        // A watch after a shutdown: the stopped poller may run again.
+        std::lock_guard<std::mutex> guard(runtime.opened_poller_mutex);
+        if (runtime.opened_poller.joinable() && !runtime.opened_poller_running)
+            runtime.opened_poller.join();
+        runtime.opened_poller_stop.store(false, std::memory_order_release);
+    }
     runtime.opened_poller_on = true; // reads that fail as an archive opens are tried again
     runtime.archives_ready = true;
+    runtime.archive_watch_on.store(true, std::memory_order_release);
     g_active_runtime.store(&runtime, std::memory_order_release);
     return true;
 }
@@ -7946,6 +8054,44 @@ GameUiRuntime::~GameUiRuntime() noexcept
 {
     GameUiRuntime* expected = this;
     g_active_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    // game_ui_shutdown joins the poller. Without it (the process exiting, a static
+    // runtime destroyed under the loader lock) a finished poller still owns its
+    // handle: let it go rather than join there or let std::thread terminate.
+    opened_poller_stop.store(true, std::memory_order_release);
+    if (opened_poller.joinable())
+        opened_poller.detach();
+}
+
+void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
+{
+    const uint32_t asked = runtime.texture_set_release_asked.load(std::memory_order_acquire);
+    if (asked == runtime.texture_set_release_done.load(std::memory_order_acquire))
+        return;
+    runtime.texture_sets_closing.store(true, std::memory_order_release);
+    release_texture_sets(runtime);
+    runtime.texture_set_release_done.store(asked, std::memory_order_release);
+}
+
+bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept
+{
+    runtime.texture_sets_closing.store(true, std::memory_order_release); // no new holds
+    {
+        // Nothing held: nothing to wait for (the game may be closing).
+        std::lock_guard<std::mutex> guard(runtime.texture_set_mutex);
+        bool any = false;
+        for (const auto& held : runtime.texture_sets)
+            any = any || held.key != 0u;
+        if (!any)
+            return true;
+    }
+    const uint32_t asked = runtime.texture_set_release_asked.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const auto until = std::chrono::steady_clock::now() + wait;
+    while (runtime.texture_set_release_done.load(std::memory_order_acquire) != asked) {
+        if (std::chrono::steady_clock::now() >= until)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
 }
 
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept
@@ -8044,10 +8190,16 @@ bool init_game_ui(
     runtime.prompt_ready = false;
     runtime.picture_ready.store(false, std::memory_order_release);
     runtime.picture_override_symbols_ok = false;
-    runtime.archives_ready = false;
-    runtime.archives_faulted.store(false);
+    // The archive watch, when it runs, set these up before this and reads them
+    // from game threads: they stay as they are.
+    const bool archive_watch = runtime.archive_watch_on.load(std::memory_order_acquire);
+    if (!archive_watch) {
+        runtime.archives_ready = false;
+        runtime.archives_faulted.store(false);
+    }
     runtime.texture_sets_ready = false;
     runtime.texture_sets_faulted.store(false);
+    runtime.texture_sets_closing.store(false);
     {
         auto& atlas = runtime.game_atlas;
         join_game_atlas(atlas);
@@ -8183,7 +8335,7 @@ bool init_game_ui(
                        archive_verified, archive_missing) &&
         verify_data_checks(archive_data_checks, archive_data_check_count, image_base,
                            image_size) &&
-        archive_table_global_rva < image_size) {
+        archive_table_global_rva < image_size && !archive_watch) {
         fill_archive_calls(runtime);
         runtime.archives_ready = true;
     }

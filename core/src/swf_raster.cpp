@@ -132,6 +132,8 @@ std::optional<Font> parse_font3(std::span<const uint8_t> d, std::size_t pos)
     if (!read_u16(d, pos, n))
         return std::nullopt;
     pos += 2u;
+    if (n == 0u)
+        return font; // no glyphs: nothing more to read
     const bool wide_off = (flags & 8u) != 0u;
     const bool wide_code = (flags & 4u) != 0u;
     const bool has_layout = (flags & 0x80u) != 0u;
@@ -150,6 +152,16 @@ std::optional<Font> parse_font3(std::span<const uint8_t> d, std::size_t pos)
     if (!offset_at(pos, code_off))
         return std::nullopt;
     pos += osz;
+    // The glyph shapes follow the offset table, in order, and end where the
+    // code table starts; all of it inside the font's tag.
+    const std::size_t table_len = static_cast<std::size_t>(n + 1u) * osz;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t next = i + 1u < n ? offs[i + 1u] : code_off;
+        if (offs[i] < table_len || offs[i] > next)
+            return std::nullopt;
+    }
+    if (code_off > d.size() - table_start)
+        return std::nullopt;
     for (uint32_t i = 0; i < n; ++i) {
         const std::size_t s = table_start + offs[i];
         const std::size_t e = table_start + (i + 1u < n ? offs[i + 1u] : code_off);
@@ -233,8 +245,10 @@ bool load_fonts(std::span<const uint8_t> body, std::vector<Font>& fonts)
         const uint64_t end = pos + length;
         if (code == 0u)
             break;
-        if (code == 75u) {
-            auto font = parse_font3(body, static_cast<std::size_t>(pos));
+        if (code == 75u && end <= body.size()) {
+            // Read from the tag's own bytes: nothing of the next tag is font data.
+            auto font = parse_font3(body.first(static_cast<std::size_t>(end)),
+                                    static_cast<std::size_t>(pos));
             if (font) {
                 const std::string base = font->name;
                 std::string name = base;
@@ -269,6 +283,11 @@ bool glyph_edges(std::span<const uint8_t> d,
                  std::vector<Run>& out,
                  std::string& reason)
 {
+    if (s > e || e > d.size()) {
+        reason = "a glyph outline lies outside its font";
+        return false;
+    }
+    d = d.first(e); // the outline and its end record are the glyph's own bytes
     Bits br{d, s};
     int nfill = static_cast<int>(br.ub(4));
     int nline = static_cast<int>(br.ub(4));
@@ -287,8 +306,6 @@ bool glyph_edges(std::span<const uint8_t> d,
     };
     while (true) {
         if (br.bad)
-            break;
-        if (br.p >= d.size() && br.p >= e + 4u)
             break;
         if (points > kMaxGlyphPoints) {
             reason = "a glyph outline is too long";
@@ -395,8 +412,8 @@ bool glyph_edges(std::span<const uint8_t> d,
             y = ayi;
         }
     }
-    if (br.bad) {
-        reason = "a glyph outline runs past the end of the file";
+    if (br.bad) { // ran out of the glyph's bytes before its end record
+        reason = "a glyph outline has no end";
         return false;
     }
     out.clear();
@@ -629,6 +646,10 @@ namespace {
 
 constexpr std::size_t kMaxShapePoints = 1u << 20;
 constexpr int kMaxSpriteDepth = 16;
+// Work one icon may take: a part placed costs 1, a shape also its points.
+constexpr std::size_t kMaxIconWork = 1u << 21;
+// Colour transform terms past this are refused (keeps the products in range).
+constexpr int64_t kMaxCxTerm = int64_t{1} << 40;
 constexpr double kPi = 3.14159265358979311600; // math.pi
 
 struct Matrix {
@@ -717,6 +738,8 @@ bool walk_tags(std::span<const uint8_t> d, uint64_t p, uint64_t end, Fn&& fn)
             length = longer;
             p += 4u;
         }
+        if (p > end || length > end - p)
+            return false; // the tag runs past its file or sprite
         if (!fn(code, p, length))
             return true;
         p += length;
@@ -945,13 +968,24 @@ Shape parse_shape3(std::span<const uint8_t> d, std::size_t q, uint64_t end)
     return shape;
 }
 
-Sprite parse_sprite(std::span<const uint8_t> d, std::size_t q, uint64_t end)
+Sprite parse_sprite(std::span<const uint8_t> sprite_bytes, std::size_t q, uint64_t end)
 {
     Sprite sprite;
     std::map<uint32_t, Place> places;
-    const bool walked = walk_tags(d, q + 4u, end, [&](uint32_t code, uint64_t at, uint64_t) {
+    const bool walked = walk_tags(sprite_bytes, q + 4u, end, [&](uint32_t code, uint64_t at, uint64_t length) {
         if (code == 1u)
             return false; // first frame only
+        // Each tag is read from its own bytes.
+        const auto d = sprite_bytes.first(static_cast<std::size_t>(at + length));
+        if (code == 5u || code == 28u) { // RemoveObject (character, depth) / RemoveObject2 (depth)
+            uint32_t depth = 0u;
+            if (!read_u16(d, static_cast<std::size_t>(at) + (code == 5u ? 2u : 0u), depth)) {
+                sprite.ok = false;
+                return false;
+            }
+            places.erase(depth);
+            return true;
+        }
         if (code != 26u && code != 70u)
             return true;
         const std::size_t p = static_cast<std::size_t>(at);
@@ -1005,19 +1039,21 @@ Sprite parse_sprite(std::span<const uint8_t> d, std::size_t q, uint64_t end)
 
 bool load_library(std::span<const uint8_t> file, Library& lib, std::string& reason)
 {
-    std::span<const uint8_t> d;
-    if (!file_body(file, d, reason))
+    std::span<const uint8_t> file_bytes;
+    if (!file_body(file, file_bytes, reason))
         return false;
-    if (d.empty()) {
+    if (file_bytes.empty()) {
         reason = "the GFX file is cut short";
         return false;
     }
-    const uint64_t n = d[0] >> 3;
+    const uint64_t n = file_bytes[0] >> 3;
     const uint64_t start = (5u + n * 4u + 7u) / 8u + 4u;
     bool broken = false;
-    const bool walked = walk_tags(d, start, d.size(), [&](uint32_t code, uint64_t at, uint64_t length) {
+    const bool walked = walk_tags(file_bytes, start, file_bytes.size(), [&](uint32_t code, uint64_t at, uint64_t length) {
         const std::size_t q = static_cast<std::size_t>(at);
         const uint64_t end = at + length;
+        // Each tag is read from its own bytes.
+        const auto d = file_bytes.first(static_cast<std::size_t>(end));
         if (code == 32u) {
             uint32_t id = 0u;
             if (!read_u16(d, q, id)) {
@@ -1045,7 +1081,7 @@ bool load_library(std::span<const uint8_t> file, Library& lib, std::string& reas
                     broken = true;
                     return false;
                 }
-                std::size_t e = r + 2u;
+                std::size_t e = r + 2u; // d ends with this tag
                 while (e < d.size() && d[e] != 0u)
                     ++e;
                 if (e >= d.size()) {
@@ -1079,23 +1115,37 @@ struct Item {
 };
 
 // _items: a character flattened into shapes with their matrix and colour
-// transform, in draw order.
+// transform, in draw order. `work` is what the whole icon may still take: a
+// sprite placed many times is expanded each time.
 bool flatten(const Library& lib,
              uint32_t id,
              const Matrix& m,
              const CxForm* cx,
              std::vector<Item>& out,
              int depth,
+             std::size_t& work,
              std::string& reason)
 {
     if (depth > kMaxSpriteDepth) {
         reason = "sprites nest too deep";
         return false;
     }
+    if (work == 0u) {
+        reason = "the icon places too many parts";
+        return false;
+    }
+    --work;
     if (const auto shape = lib.shapes.find(id); shape != lib.shapes.end()) {
         if (!shape->second.ok) {
             reason = "shape " + std::to_string(id) + " uses something VISE does not draw";
             return false;
+        }
+        for (const auto& run : shape->second.runs) {
+            if (run.pts.size() > work) {
+                reason = "the icon places too many parts";
+                return false;
+            }
+            work -= run.pts.size();
         }
         Item item{&shape->second, m, cx != nullptr, cx ? *cx : CxForm{}};
         out.push_back(item);
@@ -1116,16 +1166,23 @@ bool flatten(const Library& lib,
         const CxForm* use = cx;
         if (place.has_cx) {
             if (cx) {
+                // Terms stay within kMaxCxTerm and placed terms are 15-bit, so
+                // the products fit; a nest that grows past that is refused.
                 for (int k = 0; k < 4; ++k) {
                     combined.m[k] = floor_div_256(cx->m[k] * place.cx.m[k]);
                     combined.a[k] = floor_div_256(cx->m[k] * place.cx.a[k]) + cx->a[k];
+                    if (combined.m[k] > kMaxCxTerm || combined.m[k] < -kMaxCxTerm ||
+                        combined.a[k] > kMaxCxTerm || combined.a[k] < -kMaxCxTerm) {
+                        reason = "the icon's colour transforms grow too large";
+                        return false;
+                    }
                 }
             } else {
                 combined = place.cx;
             }
             use = &combined;
         }
-        if (!flatten(lib, place.character, m2, use, out, depth + 1, reason))
+        if (!flatten(lib, place.character, m2, use, out, depth + 1, work, reason))
             return false;
     }
     return true;
@@ -1218,7 +1275,8 @@ bool render_icon(std::span<const uint8_t> file,
         return false;
     }
     std::vector<Item> items;
-    if (!flatten(lib, entry->second, Matrix{}, nullptr, items, 0, reason))
+    std::size_t work = kMaxIconWork;
+    if (!flatten(lib, entry->second, Matrix{}, nullptr, items, 0, work, reason))
         return false;
 
     // bounds()
@@ -1228,7 +1286,9 @@ bool render_icon(std::span<const uint8_t> file,
     for (const auto& item : items) {
         const double k = std::sqrt(std::fabs(item.m.sx * item.m.sy - item.m.r0 * item.m.r1));
         for (const auto& run : item.shape->runs) {
-            const double hw = line_half_width(*item.shape, run, k, ok);
+            double hw = line_half_width(*item.shape, run, k, ok);
+            if (run.ln) // the paint pass draws a line at least a pixel wide
+                hw = std::max(hw, 0.5 / scale);
             for (const auto& p : run.pts) {
                 const Point t = transform(item.m, p);
                 const double lo_x = t.x - hw, hi_x = t.x + hw;

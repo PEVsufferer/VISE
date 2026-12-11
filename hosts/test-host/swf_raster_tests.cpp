@@ -95,6 +95,36 @@ bool test_truncated_files_fail_cleanly()
         std::string why;
         (void)rasterize_font(cut, "test_font", 40, codes, raster, why);
     }
+    // Cut inside the glyph's outline (the 13 bytes after it and the End tag go too).
+    std::vector<uint8_t> cut(file.begin(), file.end() - 17);
+    FontRaster raster;
+    std::string why;
+    CHECK(!rasterize_font(cut, "test_font", 40, codes, raster, why));
+    CHECK(raster.glyphs.empty() && !why.empty());
+    return true;
+}
+
+// A glyph's outline ends inside its own bytes: one missing its end record is
+// refused, not finished from the code table after it. An empty outline that
+// has its end record is still a glyph.
+bool test_glyph_needs_its_end_record()
+{
+    const uint32_t codes[] = {72u};
+    auto open = square_glyph();
+    open.pop_back(); // the end record's last bits
+    std::vector<uint8_t> tags;
+    tag(tags, 75, font_tag_body("test_font", open));
+    const auto broken = gfx_file(tags);
+    FontRaster raster;
+    std::string why;
+    CHECK(!rasterize_font(broken, "test_font", 40, codes, raster, why));
+    CHECK(raster.glyphs.empty());
+    CHECK(why.find("no end") != std::string::npos);
+
+    std::vector<uint8_t> empty_tags;
+    tag(empty_tags, 75, font_tag_body("test_font", {0x10u, 0x00u})); // 1 fill bit, then the end
+    CHECK(rasterize_font(gfx_file(empty_tags), "test_font", 40, codes, raster, why));
+    CHECK(raster.glyphs.size() == 1u && raster.glyphs[0].w == 4);
     return true;
 }
 
@@ -175,6 +205,151 @@ bool test_icon_truncated_files()
         (void)render_icon(cut, "t.Main_Button_1", 1.0 / 20.0, 1, icon, why);
         (void)render_icon(cut, "t.Main_Button_2", 1.0 / 20.0, 1, icon, why);
     }
+    // Cut inside the export table's last name: nothing is read from it.
+    std::vector<uint8_t> cut(file.begin(), file.end() - 5);
+    IconBitmap icon;
+    std::string why;
+    CHECK(list_exports(cut).empty());
+    CHECK(!render_icon(cut, "t.Main_Button_1", 1.0 / 20.0, 1, icon, why));
+    CHECK(icon.rgba.empty() && !why.empty());
+    return true;
+}
+
+std::vector<uint8_t> place_tag(uint32_t depth, uint32_t character, bool big_colour = false)
+{
+    std::vector<uint8_t> place;
+    u8(place, big_colour ? 0x0Au : 0x02u); // character (+ colour transform)
+    u16(place, depth);
+    u16(place, character);
+    if (big_colour) {
+        BitWriter w;
+        w.ub(0, 1);  // no add terms
+        w.ub(1, 1);  // mult terms
+        w.ub(15, 4); // 15 bits each: the largest the format holds
+        for (int k = 0; k < 4; ++k)
+            w.sb(16383, 15);
+        place.insert(place.end(), w.bytes.begin(), w.bytes.end());
+    }
+    std::vector<uint8_t> out;
+    tag(out, 26, place);
+    return out;
+}
+
+std::vector<uint8_t> sprite_of(uint32_t id, const std::vector<uint8_t>& frame_tags)
+{
+    std::vector<uint8_t> out;
+    u16(out, id);
+    u16(out, 1); // frames
+    out.insert(out.end(), frame_tags.begin(), frame_tags.end());
+    u16(out, 1u << 6); // show frame
+    u16(out, 0);       // end
+    return out;
+}
+
+std::vector<uint8_t> with_export(std::vector<uint8_t> tags, uint32_t id, const std::string& name,
+                                 bool nul = true)
+{
+    std::vector<uint8_t> table;
+    u16(table, 1u);
+    u16(table, id);
+    text(table, name);
+    if (nul)
+        u8(table, 0);
+    tag(tags, 56, table);
+    return gfx_file(tags);
+}
+
+// An export name is read inside its tag: one without its NUL does not run on
+// into the End tag's zero.
+bool test_export_name_ends_in_its_tag()
+{
+    std::vector<uint8_t> tags;
+    tag(tags, 32, shape_tag_body(1u, 400, 0u));
+    tag(tags, 39, sprite_tag_body(2u, 1u));
+    CHECK(list_exports(with_export(tags, 2u, "t.Main_Button_1")).size() == 1u);
+    CHECK(list_exports(with_export(tags, 2u, "t.Main_Button_1", false)).empty());
+    return true;
+}
+
+// A part removed before the first frame shows is not drawn.
+bool test_removed_parts_are_not_drawn()
+{
+    std::vector<uint8_t> frame = place_tag(1u, 1u);
+    const auto line = place_tag(2u, 3u);
+    frame.insert(frame.end(), line.begin(), line.end());
+    std::vector<uint8_t> remove2;
+    u16(remove2, 2u);
+    tag(frame, 28, remove2); // RemoveObject2: depth 2
+    const auto again = place_tag(3u, 3u);
+    frame.insert(frame.end(), again.begin(), again.end());
+    std::vector<uint8_t> remove1;
+    u16(remove1, 3u);
+    u16(remove1, 3u);
+    tag(frame, 5, remove1); // RemoveObject: character 3 at depth 3
+    std::vector<uint8_t> tags;
+    tag(tags, 32, shape_tag_body(1u, 400, 0u));
+    tag(tags, 32, shape_tag_body(3u, 400, 40u));
+    tag(tags, 39, sprite_of(2u, frame));
+    IconBitmap icon;
+    std::string why;
+    CHECK(render_icon(with_export(tags, 2u, "t.Main_Button_1"), "t.Main_Button_1", 1.0 / 20.0, 1,
+                      icon, why));
+    CHECK(icon.w == 22 && icon.h == 22); // the square alone
+    return true;
+}
+
+// A sprite placed many times is expanded each time: the icon's whole work is
+// bounded, so 8 levels of 8 copies (16.7 million parts) are refused quickly.
+bool test_icon_work_is_bounded()
+{
+    std::vector<uint8_t> tags;
+    tag(tags, 32, shape_tag_body(1u, 400, 0u));
+    for (uint32_t id = 2u; id <= 9u; ++id) {
+        std::vector<uint8_t> frame;
+        for (uint32_t depth = 1u; depth <= 8u; ++depth) {
+            const auto place = place_tag(depth, id - 1u);
+            frame.insert(frame.end(), place.begin(), place.end());
+        }
+        tag(tags, 39, sprite_of(id, frame));
+    }
+    IconBitmap icon;
+    std::string why;
+    CHECK(!render_icon(with_export(tags, 9u, "t.Main_Button_1"), "t.Main_Button_1", 1.0 / 20.0, 1,
+                       icon, why));
+    CHECK(why.find("too many parts") != std::string::npos);
+    return true;
+}
+
+// Colour transforms that multiply up through nested sprites are refused
+// before their products leave 64 bits.
+bool test_icon_colour_growth_refused()
+{
+    std::vector<uint8_t> tags;
+    tag(tags, 32, shape_tag_body(1u, 400, 0u));
+    for (uint32_t id = 2u; id <= 9u; ++id)
+        tag(tags, 39, sprite_of(id, place_tag(1u, id - 1u, true)));
+    IconBitmap icon;
+    std::string why;
+    CHECK(!render_icon(with_export(tags, 9u, "t.Main_Button_1"), "t.Main_Button_1", 1.0 / 20.0, 1,
+                       icon, why));
+    CHECK(why.find("colour") != std::string::npos);
+    return true;
+}
+
+// A line thinner than a pixel is drawn a pixel wide; the bounds hold that
+// width, so it stays off the pad rows.
+bool test_thin_line_stays_inside()
+{
+    const auto file = two_icons();
+    IconBitmap icon;
+    std::string why;
+    CHECK(render_icon(file, "t.Main_Button_2", 0.01, 1, icon, why));
+    CHECK(icon.w == 7 && icon.h == 3);
+    for (int32_t x = 0; x < icon.w; ++x) {
+        CHECK(icon.rgba[static_cast<std::size_t>(x) * 4u + 3u] == 0u); // top pad row
+        CHECK(icon.rgba[(static_cast<std::size_t>(2 * icon.w + x)) * 4u + 3u] == 0u);
+    }
+    CHECK(icon.rgba[(static_cast<std::size_t>(icon.w + 3)) * 4u + 3u] > 0u);
     return true;
 }
 
@@ -313,11 +488,17 @@ int main()
         {"square_glyph_metrics", test_square_glyph_metrics},
         {"unknown_font_reports_name", test_unknown_font_reports_name},
         {"truncated_files_fail_cleanly", test_truncated_files_fail_cleanly},
+        {"glyph_needs_its_end_record", test_glyph_needs_its_end_record},
         {"bad_sizes_refused", test_bad_sizes_refused},
         {"icon_square_renders", test_icon_square_renders},
         {"icon_stroke_widens", test_icon_stroke_widens},
         {"icon_unknown_export", test_icon_unknown_export},
         {"icon_truncated_files", test_icon_truncated_files},
+        {"export_name_ends_in_its_tag", test_export_name_ends_in_its_tag},
+        {"removed_parts_are_not_drawn", test_removed_parts_are_not_drawn},
+        {"icon_work_is_bounded", test_icon_work_is_bounded},
+        {"icon_colour_growth_refused", test_icon_colour_growth_refused},
+        {"thin_line_stays_inside", test_thin_line_stays_inside},
         {"atlas_packs_like_the_python_tool", test_atlas_packs_like_the_python_tool},
         {"atlas_places_each_size_together", test_atlas_places_each_size_together},
         {"atlas_needs_every_face", test_atlas_needs_every_face},

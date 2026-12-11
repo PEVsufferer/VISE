@@ -1226,7 +1226,10 @@ int32_t fake_archive_read(void*, void* archive, int64_t, void* buffer, int32_t c
     return static_cast<int32_t>(n);
 }
 
-void fake_archive_close(void*, void*, int64_t) {}
+bool fake_archive_close(void*, void*, int64_t)
+{
+    return true;
+}
 
 bool fake_archive_listed(void*, void* archive)
 {
@@ -1271,15 +1274,15 @@ void setup_atlas_runtime(GameUiRuntime& runtime, bool with_fontlib)
     }
     g_archives.list.push_back({"data.rpf/data/ui/scaleform/scaleform_platform_xbsx.rpf", "input_icons.gfx",
                                gfx_test::icon_file({{"platform_xbsx.input_icons.Main_Button_30", false}})});
-    runtime.game.archives.archive_at = &fake_archive_at;
-    runtime.game.archives.archive_name = &fake_archive_name;
-    runtime.game.archives.open = &fake_archive_open;
-    runtime.game.archives.size = &fake_archive_size;
-    runtime.game.archives.read = &fake_archive_read;
-    runtime.game.archives.close = &fake_archive_close;
-    runtime.game.archives.listed = &fake_archive_listed;
-    runtime.game.archives.file_count = &fake_archive_count;
-    runtime.game.archives.open_index = &fake_archive_open_index;
+    runtime.archives.archive_at = &fake_archive_at;
+    runtime.archives.archive_name = &fake_archive_name;
+    runtime.archives.open = &fake_archive_open;
+    runtime.archives.size = &fake_archive_size;
+    runtime.archives.read = &fake_archive_read;
+    runtime.archives.close = &fake_archive_close;
+    runtime.archives.listed = &fake_archive_listed;
+    runtime.archives.file_count = &fake_archive_count;
+    runtime.archives.open_index = &fake_archive_open_index;
     runtime.archives_ready = true;
     runtime.atlas_draw_inline = true;
 }
@@ -1356,6 +1359,68 @@ bool test_atlas_says_what_the_game_refused()
     CHECK(logs_starting("game ui picture: the game made no texture for 'vise_ui_kit_game_atlas' "
                         "(2048x256)") == 1u);
     CHECK(logs_starting("game ui atlas: not built") == 1u);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
+// A full picture table or a store not ready yet are waited out: the drawn
+// atlas is kept and added on a later call.
+bool test_atlas_waits_for_room_and_the_store()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    setup_atlas_runtime(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* why = nullptr;
+    for (std::size_t i = 0; i < runtime.pictures.size(); ++i)
+        runtime.pictures[i].key = 0x1000u + i;
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK); // drawn
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_ERR_UNAVAILABLE);
+    CHECK(atlas == nullptr && why != nullptr &&
+          std::string_view(why) == "no free picture slot for the atlas yet");
+    CHECK(g_fake.create_calls == 0);
+    runtime.pictures[3].key = 0u; // a script released one
+
+    // The store without its final vtable yet: wait for it too.
+    const uint64_t vtable = runtime.image_base + 0x61CF7C0ull;
+    const uint64_t early = vtable + 8u;
+    std::memcpy(g_fake.store.data(), &early, sizeof(early));
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_ERR_UNAVAILABLE);
+    CHECK(why != nullptr && std::string_view(why) == "the game's picture store is not ready yet");
+    std::memcpy(g_fake.store.data(), &vtable, sizeof(vtable));
+
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(atlas != nullptr && why == nullptr);
+    CHECK(g_fake.create_calls == 1 && g_fake.register_calls == 1);
+    CHECK(logs_starting("game ui atlas: not built") == 0u);
+    CHECK(runtime.game_atlas.atlas.rgba.capacity() == 0u);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
+// After a restart in the same process the game's store still holds the atlas
+// VISE added before: it is taken as it is.
+bool test_atlas_takes_its_picture_back_after_a_restart()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    setup_atlas_runtime(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* why = nullptr;
+    g_fake.key_exists = true;
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(atlas != nullptr && why == nullptr);
+    CHECK(atlas->key == game_ui_picture_key("vise_ui_kit_game_atlas"));
+    CHECK(g_fake.create_calls == 0 && g_fake.register_calls == 0);
+    bool tracked = false;
+    for (const auto& entry : runtime.pictures)
+        tracked = tracked || (entry.key == atlas->key && entry.internal);
+    CHECK(tracked);
+    CHECK(api->picture_release(api->ctx, atlas->key) == VISE_ERR_INVALID_ARG);
+    g_fake.key_exists = false;
     game_ui_shutdown(runtime);
     return true;
 }
@@ -1524,6 +1589,27 @@ bool test_atlas_reads_the_font_by_its_place()
     return true;
 }
 
+// An archive still in the game's table whose files the game won't give by name
+// is read by place too, not only one caught as it opened.
+bool test_atlas_reads_a_listed_archive_by_its_place()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    setup_atlas_runtime(runtime, true);
+    for (auto& archive : g_archives.list)
+        archive.named = false;
+    const auto* api = make_game_ui_api(runtime);
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* why = nullptr;
+    for (int i = 0; i < 4 && atlas == nullptr; ++i)
+        CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(atlas != nullptr && atlas->font_count == 8u);
+    CHECK(logs_starting("game ui atlas: read gfxfontlib_efigs.gfx by its place in scaleform_fontlib.rpf") == 1u);
+    CHECK(logs_starting("game ui atlas: read input_icons.gfx by its place in scaleform_platform_xbsx.rpf") == 1u);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
 // An archive is only read from while the game's table holds it: one closed
 // (or never listed) is let go, and the log says so.
 bool test_atlas_lets_a_closed_archive_go()
@@ -1644,6 +1730,7 @@ struct FakeSets {
     int finds = 0;
     int requests = 0;
     int releases = 0;
+    bool release_skips = false;
 } g_sets;
 
 bool fake_set_find(void*, uint64_t key, uint32_t* out_index)
@@ -1668,10 +1755,13 @@ bool fake_set_request(void*, uint32_t, void* object)
     return true;
 }
 
-void fake_set_release(void*, void* object)
+int32_t fake_set_release(void*, void* object)
 {
+    if (g_sets.release_skips) // the game call was not made (an earlier fault)
+        return 0;
     if (static_cast<const uint8_t*>(object)[0] == 0xABu)
         ++g_sets.releases;
+    return 1;
 }
 
 void setup_sets_runtime(GameUiRuntime& runtime)
@@ -1759,10 +1849,51 @@ bool test_texture_set_limit_and_shutdown()
     // A released set makes room.
     CHECK(api->texture_set_release(api->ctx, 0x100ull) == VISE_OK);
     CHECK(api->texture_set_request(api->ctx, 0x100ull + 32u, &loaded) == VISE_OK);
+    // A release that was not tried keeps its hold, to be given back later.
+    g_sets.release_skips = true;
+    CHECK(api->texture_set_release(api->ctx, 0x101ull) == VISE_ERR_INTERNAL);
+    g_sets.release_skips = false;
+    CHECK(api->texture_set_release(api->ctx, 0x101ull) == VISE_OK);
+    CHECK(api->texture_set_request(api->ctx, 0x101ull, &loaded) == VISE_OK);
     // Shutdown on the game thread gives every held set back.
     game_ui_shutdown(runtime);
-    CHECK(g_sets.releases == 1 + 32);
+    CHECK(g_sets.releases == 2 + 32);
     CHECK(api->texture_set_release(api->ctx, 0x101ull) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
+// Before VISE stops ticking on the game thread it asks that thread to give the
+// holds back, and new holds are refused from then on.
+bool test_texture_sets_go_back_on_the_game_thread()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    setup_sets_runtime(runtime);
+    const auto* api = make_game_ui_api(runtime);
+    int32_t loaded = -1;
+    g_sets.known[0x200ull] = 20u;
+    g_sets.loaded[20u] = 0;
+    CHECK(api->texture_set_request(api->ctx, 0x200ull, &loaded) == VISE_OK);
+    // Nothing asked: a tick does nothing.
+    game_ui_game_thread_tick(runtime);
+    CHECK(g_sets.releases == 0);
+    // Asked with no game-thread tick to answer: it gives up after the wait.
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(5)));
+    std::atomic<bool> stop{false};
+    std::thread game_thread([&runtime, &stop] {
+        while (!stop.load()) {
+            game_ui_game_thread_tick(runtime);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    const bool answered = game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(2000));
+    stop.store(true);
+    game_thread.join();
+    CHECK(answered);
+    CHECK(g_sets.releases == 1);
+    CHECK(api->texture_set_request(api->ctx, 0x200ull, &loaded) == VISE_ERR_UNAVAILABLE);
+    game_ui_shutdown(runtime);
+    CHECK(g_sets.releases == 1);
     return true;
 }
 
@@ -3045,14 +3176,18 @@ int main()
         !test_picture_insertion() || !test_atlas_one_build_per_session() ||
         !test_atlas_failure_is_sticky() || !test_atlas_draws_on_a_worker() ||
         !test_atlas_says_what_the_game_refused() ||
+        !test_atlas_waits_for_room_and_the_store() ||
+        !test_atlas_takes_its_picture_back_after_a_restart() ||
         !test_atlas_uses_the_font_read_at_start_up() ||
         !test_atlas_reads_the_font_again_while_its_archive_is_open() ||
         !test_atlas_lets_a_closed_archive_go() ||
         !test_atlas_reads_the_font_by_its_place() ||
+        !test_atlas_reads_a_listed_archive_by_its_place() ||
         !test_archive_full_name() ||
         !test_atlas_names_start_up_archives_when_the_font_is_missing() ||
 #endif
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
+        !test_texture_sets_go_back_on_the_game_thread() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_wallpaper() ||
         !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||

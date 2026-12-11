@@ -43,6 +43,7 @@ struct Fake {
     int fail_read_at = 0; // 1-based read number that fails, 0 = never
     int reads = 0;
     int closes = 0;
+    bool close_fails = false;
     int opens = 0;
     int32_t largest_read = 0;
     std::set<uint32_t> refused; // places open_index will not open
@@ -98,11 +99,12 @@ int32_t fake_read(void* user, void*, int64_t handle, void* buffer, int32_t count
     return static_cast<int32_t>(n);
 }
 
-void fake_close(void* user, void*, int64_t handle)
+bool fake_close(void* user, void*, int64_t handle)
 {
     auto& fake = *static_cast<Fake*>(user);
     ++fake.closes;
     fake.handles[static_cast<std::size_t>(handle - 1)].open = false;
+    return !fake.close_fails;
 }
 
 // Files by their place: the archive's files in name order.
@@ -322,6 +324,38 @@ bool test_no_movie_by_place()
     return true;
 }
 
+// The atlas reader can't unpack CFX or CWS: a smaller compressed movie must
+// not win over the uncompressed one.
+bool test_compressed_movie_is_skipped()
+{
+    World w;
+    FakeArchive fonts{"scaleform_fontlib.rpf", {}};
+    fonts.files["a_packed.gfx"] = movie('C', 'F', 'X', 1000u);
+    fonts.files["b_packed.swf"] = movie('C', 'W', 'S', 1500u);
+    fonts.files["c_fontlib.gfx"] = movie('G', 'F', 'X', 5000u);
+    w.calls.file_count = &fake_count;
+    w.calls.open_index = &fake_open_index;
+    std::vector<uint8_t> out;
+    std::string reason;
+    std::string seen;
+    CHECK(read_smallest_movie(w.calls, &fonts, out, reason, seen));
+    CHECK(out == fonts.files["c_fontlib.gfx"]);
+    return true;
+}
+
+// A file read whole whose close fails is not a clean read.
+bool test_unclosed_file_fails()
+{
+    World w;
+    w.fake.close_fails = true;
+    std::vector<uint8_t> out;
+    std::string why;
+    CHECK(!read_game_file(w.calls, "scaleform_fontlib.rpf", "gfxfontlib_efigs.gfx", out, why));
+    CHECK(out.empty() && w.fake.closes == 1);
+    CHECK(why.find("could not be closed") != std::string::npos);
+    return true;
+}
+
 int main()
 {
     struct Test {
@@ -339,6 +373,8 @@ int main()
         {"lists_archives_by_word", test_lists_archives_by_word},
         {"reads_the_smallest_movie_by_place", test_reads_the_smallest_movie_by_place},
         {"no_movie_by_place", test_no_movie_by_place},
+        {"compressed_movie_is_skipped", test_compressed_movie_is_skipped},
+        {"unclosed_file_fails", test_unclosed_file_fails},
     };
     int failed = 0;
     for (const auto& test : tests) {

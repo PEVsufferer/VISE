@@ -325,6 +325,31 @@ bool test_win64_inline_hook_lifecycle()
         CHECK(g_detour_calls == 1);
     }
 
+    // 4. uninstall_keep_trampoline restores the target but leaves the trampoline
+    //    callable, for a thread that took the detour just before.
+    {
+        g_detour_calls = 0;
+        g_trampoline = nullptr;
+
+        InlineHook hook;
+        CHECK(hook.install(code_page,
+                           reinterpret_cast<void*>(&detour_add_100),
+                           expected_prologue,
+                           patch_len));
+        const auto kept = reinterpret_cast<TargetFn>(hook.trampoline());
+        CHECK(kept != nullptr);
+        CHECK(hook.uninstall_keep_trampoline());
+        CHECK(!hook.installed());
+        CHECK(hook.trampoline() == nullptr);
+        CHECK(!hook.uninstall_keep_trampoline());
+        CHECK(!hook.uninstall());
+        CHECK(std::memcmp(code_page, synthetic_code, sizeof(synthetic_code)) == 0);
+        CHECK(target_fn(20) == 27);
+        CHECK(kept(20) == 27); // still runs the original
+        CHECK(g_detour_calls == 0);
+        (void)VirtualFree(reinterpret_cast<void*>(kept), 0, MEM_RELEASE);
+    }
+
     return true;
 }
 

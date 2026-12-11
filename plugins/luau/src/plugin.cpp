@@ -30,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
@@ -1095,6 +1096,9 @@ private:
         int callback = LUA_NOREF;
     };
     std::vector<GameUiSettingCallback> gameui_setting_rows_;
+    std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
+    bool forget_texture_set(uint64_t key); // true when no other script uses it
+    void release_texture_sets();
     std::array<LogLine, log_limit> init_logs_{};
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
@@ -3119,6 +3123,7 @@ void Script::unload(UnloadReason reason)
         lua_unref(vm, fn_ref);
     }
     unload_handler_count_ = 0;
+    release_texture_sets();
 
     // The cleanup is done, but the VM lives until every script leaving in this pass has
     // unloaded. Stop listening now, so an event a later script emits from its own handler
@@ -3541,6 +3546,10 @@ struct Runtime {
     double max_tick_us = 0.0;
     std::optional<vise_luau_ui_bridge_v1> ui_bridge;
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
+    // How many scripts use each game texture set VISE holds: the hold goes
+    // back to the game only when the last of them releases it.
+    mutable std::mutex texture_set_users_mutex;
+    mutable std::map<uint64_t, uint32_t> texture_set_users;
     EventBus event_bus;
     vise::luau::ScriptStorage queued_storage;
     std::optional<std::string> pending;
@@ -4155,12 +4164,13 @@ bool read_gameui_u64(lua_State* vm, int index, uint64_t& out)
     if (lua_isnoneornil(vm, index))
         return true;
     if (lua_type(vm, index) == LUA_TSTRING) {
-        const char* text = lua_tostring(vm, index);
-        char* end = nullptr;
-        const unsigned long long value = std::strtoull(text, &end, 0);
-        if (!text[0] || !end || *end != '\0')
+        // The whole string, decimal or 0x hex: no sign, no NUL, no overflow.
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, index, &len);
+        uint64_t value = 0u;
+        if (!text || !parse_u64_string(std::string_view(text, len), value))
             return false;
-        out = static_cast<uint64_t>(value);
+        out = value;
         return true;
     }
     if (lua_type(vm, index) == LUA_TNUMBER) {
@@ -4896,8 +4906,50 @@ int Script::gameui_texture_set(lua_State* vm)
         lua_pushstring(vm, vise_status_name(status));
         return 2;
     }
+    auto& self = script(vm);
+    auto& used = self.texture_sets_used_;
+    if (std::find(used.begin(), used.end(), key) == used.end()) {
+        used.push_back(key);
+        if (const Runtime* runtime = self.owner_runtime()) {
+            std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
+            ++runtime->texture_set_users[key];
+        }
+    }
     lua_pushboolean(vm, loaded != 0 ? 1 : 0);
     return 1;
+}
+
+bool Script::forget_texture_set(uint64_t key)
+{
+    const auto it = std::find(texture_sets_used_.begin(), texture_sets_used_.end(), key);
+    if (it == texture_sets_used_.end())
+        return false;
+    texture_sets_used_.erase(it);
+    if (const Runtime* runtime = owner_runtime()) {
+        std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
+        const auto users = runtime->texture_set_users.find(key);
+        if (users != runtime->texture_set_users.end()) {
+            if (users->second > 1u) {
+                --users->second;
+                return false;
+            }
+            runtime->texture_set_users.erase(users);
+        }
+    }
+    return true;
+}
+
+// Unloading: the sets this script held go back, unless another script uses them.
+void Script::release_texture_sets()
+{
+    if (texture_sets_used_.empty() || !vm_)
+        return;
+    const auto* bridge = gameui_bridge(vm_.get());
+    const auto keys = texture_sets_used_;
+    for (const uint64_t key : keys) {
+        if (forget_texture_set(key) && bridge && bridge->texture_set_release)
+            (void)bridge->texture_set_release(bridge->ctx, key);
+    }
 }
 
 int Script::gameui_texture_set_release(lua_State* vm)
@@ -4913,6 +4965,21 @@ int Script::gameui_texture_set_release(lua_State* vm)
         lua_pushboolean(vm, 0);
         lua_pushliteral(vm, "key must be a non-zero 64-bit key (number or 0x string)");
         return 2;
+    }
+    auto& self = script(vm);
+    const bool mine = std::find(self.texture_sets_used_.begin(), self.texture_sets_used_.end(), key) !=
+                      self.texture_sets_used_.end();
+    if (mine && !self.forget_texture_set(key)) {
+        lua_pushboolean(vm, 1); // another script still uses it: the hold stays
+        return 1;
+    }
+    if (!mine) {
+        // Not this script's: never release a set other scripts hold.
+        if (const Runtime* runtime = self.owner_runtime()) {
+            std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
+            if (runtime->texture_set_users.count(key) != 0u)
+                return push_gameui_ok(vm, VISE_ERR_NOT_FOUND);
+        }
     }
     return push_gameui_ok(vm, bridge->texture_set_release(bridge->ctx, key));
 }

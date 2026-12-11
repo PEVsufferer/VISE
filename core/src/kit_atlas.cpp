@@ -360,7 +360,7 @@ bool build_kit_atlas(std::span<const uint8_t> fontlib,
     for (auto& font : placed)
         atlas.fonts.push_back(std::move(font));
 
-    const uint32_t used = packer.y + packer.row + 1u;
+    const uint32_t used = packer.y + packer.row; // rows 0 .. used-1 hold pixels
     uint32_t height = 256u;
     while (height < used)
         height *= 2u;

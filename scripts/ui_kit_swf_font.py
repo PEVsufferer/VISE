@@ -12,6 +12,7 @@ CLI:
     py -I ui_kit_swf_font.py <swf> --sheet out.png
 """
 import math
+import os
 import struct
 import sys
 import zlib
@@ -24,10 +25,11 @@ _cache = {}
 
 
 class _Bits:
-    def __init__(self, data, pos):
+    def __init__(self, data, pos, end=None):
         self.d = data
         self.p = pos
         self.bit = 0
+        self.end = len(data) if end is None else end  # bytes past this are not read
 
     def align(self):
         if self.bit:
@@ -37,6 +39,8 @@ class _Bits:
     def ub(self, n):
         v = 0
         for _ in range(n):
+            if self.p >= self.end:
+                raise ValueError("read past the end of the record")
             byte = self.d[self.p]
             v = (v << 1) | ((byte >> (7 - self.bit)) & 1)
             self.bit += 1
@@ -54,9 +58,16 @@ class _Bits:
         return v
 
 
+def _cache_key(path):
+    """The path with the file's size and time: a changed file is read again."""
+    st = os.stat(path)
+    return (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+
+
 def _load(path):
-    if path in _cache:
-        return _cache[path]
+    key = _cache_key(path)
+    if key in _cache:
+        return _cache[key]
     with open(path, "rb") as f:
         raw = f.read()
     sig = raw[:3]
@@ -85,9 +96,10 @@ def _load(path):
         end = pos + ln
         if code == 0:
             break
-        if code == 75:
+        if code == 75 and end <= len(body):
             try:
-                fnt = _parse_font3(body, pos, end)
+                # Read from the tag's own bytes: nothing of the next tag is font data.
+                fnt = _parse_font3(memoryview(body)[:end], pos, end)
             except Exception:
                 fnt = None
             if fnt:
@@ -100,7 +112,7 @@ def _load(path):
                 fonts[name] = fnt
                 order.append(name)
         pos = end
-    _cache[path] = (fonts, order)
+    _cache[key] = (fonts, order)
     return fonts, order
 
 
@@ -110,10 +122,17 @@ def _parse_font3(d, pos, end):
     pos += 2  # flags + language code
     nlen = d[pos]
     pos += 1
-    name = d[pos:pos + nlen].split(b"\0")[0].decode("latin-1")
+    if pos + nlen > len(d):
+        raise ValueError("font name runs past its tag")
+    name = bytes(d[pos:pos + nlen]).split(b"\0")[0].decode("latin-1")
     pos += nlen
     n = struct.unpack_from("<H", d, pos)[0]
     pos += 2
+    if n == 0:  # no glyphs: nothing more to read
+        return {
+            "name": name, "n": 0, "flags": flags, "d": d, "shapes": [], "codes": [],
+            "ascent": 0, "descent": 0, "leading": 0, "adv": [], "paths": {},
+        }
     wide_off = bool(flags & 8)
     wide_code = bool(flags & 4)
     has_layout = bool(flags & 0x80)
@@ -124,6 +143,14 @@ def _parse_font3(d, pos, end):
     pos += n * osz
     code_off = struct.unpack_from(fmt, d, pos)[0]
     pos += osz
+    # The glyph shapes follow the offset table, in order, and end where the
+    # code table starts; all of it inside the font's tag.
+    for i in range(n):
+        nxt = offs[i + 1] if i + 1 < n else code_off
+        if offs[i] < (n + 1) * osz or offs[i] > nxt:
+            raise ValueError("font glyph table out of order")
+    if table_start + code_off > len(d):
+        raise ValueError("font code table past its tag")
     shapes = []
     for i in range(n):
         s = table_start + offs[i]
@@ -158,7 +185,9 @@ def _glyph_edges(fnt, gi):
         return fnt["paths"][gi]
     d = fnt["d"]
     s, e = fnt["shapes"][gi]
-    br = _Bits(d, s)
+    if not s <= e <= len(d):
+        raise ValueError("a glyph outline lies outside its font")
+    br = _Bits(d, s, e)  # the outline and its end record are the glyph's own bytes
     nfill = br.ub(4)
     nline = br.ub(4)
     x = y = 0
@@ -172,8 +201,6 @@ def _glyph_edges(fnt, gi):
 
     start_pt = True
     while True:
-        if br.d[br.p:br.p + 1] == b"" and br.p >= e + 4:
-            break
         edge = br.ub(1)
         if not edge:
             fl = br.ub(5)
@@ -194,18 +221,26 @@ def _glyph_edges(fnt, gi):
                 # new styles: not expected in fonts; skip fill/line arrays
                 br.align()
                 p = br.p
+                if p >= e:
+                    raise ValueError("a glyph outline has no end")
                 cnt = d[p]
                 p += 1
                 if cnt == 0xFF:
+                    if p + 2 > e:
+                        raise ValueError("a glyph outline has no end")
                     cnt = struct.unpack_from("<H", d, p)[0]
                     p += 2
                 for _ in range(cnt):
+                    if p >= e:
+                        raise ValueError("a glyph outline has no end")
                     t = d[p]
                     p += 1
                     if t == 0:
                         p += 3
                     else:
                         break
+                if p >= e:
+                    raise ValueError("a glyph outline has no end")
                 br.p = p
                 cnt = d[br.p]
                 br.p += 1

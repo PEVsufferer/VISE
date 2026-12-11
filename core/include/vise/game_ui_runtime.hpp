@@ -30,8 +30,10 @@ struct GameTextureSetCalls {
     int32_t (*loaded)(void* user, uint32_t index) = nullptr;
     // Asks the game to load the set and keep it: fills in `object`.
     bool (*request)(void* user, uint32_t index, void* object) = nullptr;
-    // Gives the hold made by request back.
-    void (*release)(void* user, void* object) = nullptr;
+    // Gives the hold made by request back: 1 given back, 0 not tried (the hold
+    // stays and may be given back later), < 0 the call faulted (the hold is
+    // lost: never tried again).
+    int32_t (*release)(void* user, void* object) = nullptr;
     void* user = nullptr;
 };
 
@@ -143,10 +145,6 @@ struct GameUiGame {
     void (*phone_array_store)(void* array, uint32_t index, void* value) = nullptr;
     void* (*phone_new_array)(uint32_t length, uint32_t room, void* klass) = nullptr;
 
-    // Game archives (RPF): read a file out of one the game has open
-    // (byte- and vtable-checked before use; see game_files.hpp).
-    GameArchiveCalls archives{};
-
     // Game texture sets (see GameTextureSetCalls).
     GameTextureSetCalls texture_sets{};
 };
@@ -158,6 +156,15 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime);
 // Waits for work the game UI started on its own threads (the kit atlas
 // drawing). Call it once the scripts have stopped, before the runtime goes.
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept;
+
+// Called on the game thread on every VISE tick there: does what shutdown asked
+// for on that thread (gives the texture-set holds back to the game).
+void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept;
+
+// Before VISE stops ticking on the game thread: asks the next game-thread tick
+// to give every texture-set hold back (new ones are refused from then on) and
+// waits up to `wait` for it. True once that tick has run.
+bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept;
 
 // Build the runtime against the running game. `build` is the matched
 // profile's build string; only 1.0.2.1 has an address table. `natives` must
@@ -286,6 +293,13 @@ struct GameUiRuntime {
         uint64_t asset_key = 0u;
         uint64_t picture_key = 0u;
     };
+    // Game archives (RPF): read a file out of one the game has open
+    // (byte- and vtable-checked before use; see game_files.hpp). Not in `game`:
+    // the archive watch (game_ui_archive_watch_start) reads these from game
+    // threads while init_game_ui resets `game`, so once it runs they are never
+    // written again.
+    GameArchiveCalls archives{};
+    std::atomic<bool> archive_watch_on{false};
     bool archives_ready = false;            // the archive calls are byte-checked
     std::atomic<bool> archives_faulted{false}; // a game archive call faulted: off for the session
     // While on, the live table walk counts archives of another class than the
@@ -372,6 +386,11 @@ struct GameUiRuntime {
     static constexpr std::size_t max_texture_sets = 32u;
     bool texture_sets_ready = false;               // the set calls are byte-checked
     std::atomic<bool> texture_sets_faulted{false}; // a set call faulted: off for the session
+    std::atomic<bool> texture_sets_closing{false}; // VISE is unloading: no new holds
+    // Shutdown asks the game thread to give the holds back (game_ui_release_on_game_thread);
+    // game_ui_game_thread_tick answers once it has.
+    std::atomic<uint32_t> texture_set_release_asked{0u};
+    std::atomic<uint32_t> texture_set_release_done{0u};
     std::mutex texture_set_mutex;                  // guards `texture_sets`
     std::array<HeldTextureSet, max_texture_sets> texture_sets{};
     std::mutex picture_mutex; // guards `pictures` and `aliases`

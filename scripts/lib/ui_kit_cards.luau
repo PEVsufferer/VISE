@@ -277,21 +277,26 @@ end
 
 function Cards.draw_filters(page: any, tab: any)
     local list = tab.list
+    -- as many filters as fit; scrolled so the chosen one is among them
+    local room = math.max(1, math.floor((G.list_bottom - M.filter_top) / G.pitch) + 1)
+    local first = math.clamp(list.first or 1, 1, math.max(1, #list.rows - room + 1))
+    if list.selected < first then
+        first = list.selected
+    elseif list.selected > first + room - 1 then
+        first = list.selected - room + 1
+    end
+    first = math.max(1, first)
+    list.first = first
+    local last = math.min(#list.rows, first + room - 1)
     local y = M.filter_top
-    for _ = 1, #list.rows do
+    for _ = first, last do
         Parts.page_line(M.filter_x, M.filter_w, y, M.filter_fade)
         y += G.pitch
-        if y > G.list_bottom then
-            break
-        end
     end
     y = M.filter_top
-    for i, r in ipairs(list.rows) do
-        Parts.page_row(r, M.filter_x, M.filter_w, y, i == list.selected)
+    for i = first, last do
+        Parts.page_row(list.rows[i], M.filter_x, M.filter_w, y, i == list.selected)
         y += G.pitch
-        if y > G.list_bottom then
-            break
-        end
     end
     local x = M.log_x
     Draw.rect(x, M.log_line_y, M.log_line_solid, M.log_line_h, M.log_line)

@@ -7501,8 +7501,8 @@ type ViseGameUiNoticeKind =
 -- Picture key or page handle returned by vise.gameui (64-bit decimal/hex string or number).
 type ViseGameUiKey = string | number
 
--- vise.gameui.game_atlas(): rectangles are x, y, w, h in atlas pixels.
-type ViseGameUiAtlasRect = { x: number, y: number, w: number, h: number }
+-- vise.gameui.game_atlas(): a rectangle is { x, y, w, h } in atlas pixels, at indices 1 to 4.
+type ViseGameUiAtlasRect = { number }
 
 type ViseGameUiAtlasFont = {
     face: string,

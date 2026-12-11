@@ -92,12 +92,23 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
                                         const uint8_t* image_begin,
                                         const uint8_t* image_end,
                                         uint64_t expected_hash,
-                                        uint64_t& out_hash) noexcept
+                                        uint64_t& out_hash,
+                                        const uint8_t* function_end) noexcept
 {
     if (!entry || !image_begin || !image_end || entry < image_begin || entry >= image_end)
         return false;
 
-    const auto avail = static_cast<std::size_t>(image_end - entry);
+    // The compare and the jump must sit inside the handler itself. A caller that knows
+    // the function's end (a .pdata entry) passes it, so a short function just before a
+    // native handler cannot borrow that handler's compare and hash. The jump target may
+    // still lie anywhere in the image.
+    const uint8_t* code_end = image_end;
+    if (function_end) {
+        if (function_end <= entry)
+            return false;
+        code_end = std::min(function_end, image_end);
+    }
+    const auto avail = static_cast<std::size_t>(code_end - entry);
     if (avail < 6u)
         return false;
 
@@ -208,12 +219,15 @@ std::vector<DiscoveredNative> scan_pdata_natives(std::span<const uint8_t> image_
     for (std::size_t idx = 0u; idx < entry_count; ++idx) {
         PeRuntimeFunction rf{};
         std::memcpy(&rf, table + idx * sizeof(PeRuntimeFunction), sizeof(rf));
-        if (rf.begin_address == 0u || rf.begin_address >= effective_size)
+        if (rf.begin_address == 0u || rf.begin_address >= effective_size ||
+            rf.end_address <= rf.begin_address)
             continue;
 
+        const uint8_t* function_end =
+            rf.end_address < effective_size ? begin + rf.end_address : end;
         uint64_t hash = 0u;
         if (extract_gta6_native_hash_from_stub(
-                begin + rf.begin_address, begin, end, 0u, hash)) {
+                begin + rf.begin_address, begin, end, 0u, hash, function_end)) {
             discovered.push_back(DiscoveredNative{hash, rf.begin_address});
         }
     }

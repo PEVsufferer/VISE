@@ -59,6 +59,9 @@ local hooks = {
     -- the game's pause look over the world (true when it played) and the menu
     -- sounds ("nav", "select", "back", "tab"); ui_kit_game sets what the game has
     blur = nil :: ((boolean) -> boolean)?,
+    -- another kit took the controls and keeps the pause look: this one must not
+    -- stop it later (when it unloads)
+    blur_handoff = nil :: (() -> ())?,
     sound = nil :: ((string) -> ())?,
 }
 UI.hooks = hooks
@@ -142,6 +145,9 @@ end
 function UI.replace(old: any, new: any)
     for i, g in ipairs(stack) do
         if g == old then
+            -- as UI.focus: the new screen must not see the press, or a held
+            -- direction's repeats, that opened it
+            Input.settle()
             stack[i] = new
             if new._opened then
                 new:_opened()
@@ -177,11 +183,16 @@ local function update_blur()
     blur_fresh = false
     if not want and blur_handed_off then
         blur_handed_off = false
+        if hooks.blur_handoff ~= nil then
+            pcall(hooks.blur_handoff)
+        end
         return
     end
     if hooks.blur ~= nil then
         local ok, played = pcall(hooks.blur, want)
         blur_failed = want and not (ok and played == true)
+    else
+        blur_failed = want -- nothing can blur: dim the world instead
     end
 end
 

@@ -506,9 +506,11 @@ function Parts.info_box(b: { [string]: any }, x: number, y: number, w: number): 
     local lines = 0
     local cap_y = y + pad + Look.u(37)
     if b.text ~= nil then
-        Draw.text(tostring(b.text), tx, cap_y, { size = size, face = "plain", color = C.text, capline = true,
-            tracking = G.text_tracking, wrap = x + w - pad - tx, line_gap = G.body_pitch - Draw.line_height(size, "plain") })
-        lines += 1
+        local gap = G.body_pitch - Draw.line_height(size, "plain")
+        local _, th = Draw.text(tostring(b.text), tx, cap_y, { size = size, face = "plain", color = C.text,
+            capline = true, tracking = G.text_tracking, wrap = x + w - pad - tx, line_gap = gap })
+        -- every line the text took (wrapped or on its own line), so a link goes below them all
+        lines += math.max(1, math.floor((th + gap) / G.body_pitch + 0.5))
     end
     if b.link ~= nil then
         Draw.text(tostring(b.link), tx, cap_y + G.body_pitch * lines, { size = size, face = "plain", color = C.pink,
