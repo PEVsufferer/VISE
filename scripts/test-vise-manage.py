@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -3006,6 +3007,28 @@ class ViseManageTests(unittest.TestCase):
                 with self.assertRaisesRegex(mod.CliError, "locked manifest"):
                     mod.cmd_install(args)
             self.assertEqual(inventory(), before)
+
+    def test_ctrl_c_between_replace_and_journal_restores_originals(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = root / "existing", root / "new"
+            old.write_bytes(b"old")
+            replace = os.replace
+            original_handler = signal.getsignal(signal.SIGINT)
+
+            def interrupt_after_replace(src, dst):
+                replace(src, dst)
+                if dst == new:
+                    # Invoke the installed handler directly, without signaling the test runner.
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+            with patch.object(mod.os, "replace", interrupt_after_replace):
+                with self.assertRaisesRegex(mod.CliError, "cancelled by user"):
+                    mod._apply_install(root, [(old, b"upgrade", False), (new, b"new", False)])
+            self.assertIs(signal.getsignal(signal.SIGINT), original_handler)
+            self.assertEqual(list(root.iterdir()), [old])
+            self.assertEqual(old.read_bytes(), b"old")
 
     def test_install_incomplete_rollback_retains_original(self) -> None:
         mod = self._load_manager()

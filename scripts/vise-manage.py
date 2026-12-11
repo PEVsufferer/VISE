@@ -16,12 +16,14 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 import zlib
@@ -1728,8 +1730,22 @@ def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None
     """Snapshot changed files beside their destinations. Commit the manifest last."""
     snapshots: Dict[Path, Optional[Path]] = {}
     committed: List[Path] = []
+    interrupted = False
+
+    # Ctrl+C can arrive after os.replace succeeds but before the journal records it.
+    # Defer cancellation to file boundaries and let rollback finish uninterrupted.
+    def request_cancel(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    handle_interrupt = (threading.current_thread() is threading.main_thread()
+                        and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+    if handle_interrupt:
+        signal.signal(signal.SIGINT, request_cancel)
     try:
         for dest, _, _ in writes:
+            if interrupted:
+                raise CliError("cancelled by user")
             ensure_safe_write_target(target, dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             snapshots[dest] = None
@@ -1739,10 +1755,14 @@ def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None
                 snapshots[dest] = backup
                 shutil.copy2(dest, backup)
         for dest, payload, executable in writes:
+            if interrupted:
+                raise CliError("cancelled by user")
             ensure_safe_write_target(target, dest)
             _atomic_write(dest, payload, executable=executable)
             committed.append(dest)
-    except (OSError, CliError) as exc:
+        if interrupted:
+            raise CliError("cancelled by user")
+    except (OSError, CliError, KeyboardInterrupt) as exc:
         failures = []
         for dest in reversed(committed):
             backup = snapshots[dest]
@@ -1757,8 +1777,11 @@ def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None
                 recovery = f"original saved at {backup}" if backup else "new file remains"
                 failures.append(f"{dest} ({recovery}): {error}")
         status = "Rollback incomplete: " + "; ".join(failures) if failures else "No runtime changes retained."
-        raise CliError(f"Install failed: {exc}. {status}") from exc
+        reason = "cancelled by user" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        raise CliError(f"Install failed: {reason}. {status}") from exc
     finally:
+        if handle_interrupt:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         for backup in snapshots.values():
             if backup is not None:
                 try:
