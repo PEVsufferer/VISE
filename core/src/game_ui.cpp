@@ -4320,7 +4320,7 @@ void phone_register_checked(void* user)
         return;
     const uint32_t name = static_cast<uint32_t>(args[0]);
     const uint64_t object = args[1];
-    if (name != phone_name_home || object == 0u)
+    if (object == 0u || (name != phone_name_home && name != phone_contacts_name))
         return;
 
     void* klass = nullptr;
@@ -4330,6 +4330,18 @@ void phone_register_checked(void* user)
         return;
     uint32_t type = 0u;
     std::memcpy(&type, static_cast<uint8_t*>(klass) + 0x18u, sizeof(type));
+    if (name == phone_contacts_name) {
+        if (type != phone_contacts_class)
+            return;
+        const uint64_t prev = call.runtime->phone_contacts_obj.exchange(object, std::memory_order_acq_rel);
+        if (prev != object) {
+            char line[140] = {};
+            std::snprintf(line, sizeof(line), "game ui phone: contacts registered object=%p",
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(object)));
+            report(*call.runtime, line);
+        }
+        return;
+    }
     if (type != phone_class_home)
         return;
 
@@ -4364,6 +4376,11 @@ void phone_unregister_checked(void* user)
     uint64_t args[1]{};
     if (!phone_cell_args(call.cell, args, 1u) || args[0] == 0u)
         return;
+    const uint64_t contacts = call.runtime->phone_contacts_obj.load(std::memory_order_acquire);
+    if (contacts != 0u && args[0] == contacts) {
+        call.runtime->phone_contacts_obj.store(0u, std::memory_order_release);
+        return;
+    }
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
     if (home == 0u || args[0] != home - 8u)
         return;
@@ -5310,6 +5327,14 @@ void resolve_phone_contacts(void* user)
 
 uint64_t phone_contacts_object(GameUiRuntime& runtime, uint32_t thread) noexcept
 {
+    const uint64_t direct = runtime.phone_contacts_obj.load(std::memory_order_acquire);
+    if (direct != 0u) {
+        uint64_t klass = 0u;
+        uint32_t class_id = 0u;
+        if (phone_read(direct, klass) && klass &&
+            phone_read(klass + 0x18u, class_id) && class_id == phone_contacts_class)
+            return direct;
+    }
     if (!runtime.game.phone_resolve_ui_handle || !thread || !phone_take_lock(runtime, true))
         return 0u;
     PhoneContactRoot root{&runtime, thread};
@@ -5479,6 +5504,10 @@ void append_phone_contact(GameUiRuntime& runtime, uint32_t thread, PhoneContactL
     phone_write(list.list + phone_list_count, index + 1u);
     phone_write(list.list + phone_list_changes, list.changes + 1u);
     (void)phone_notify_appended(runtime, list.field);
+    char line[140] = {};
+    std::snprintf(line, sizeof(line), "game ui phone: contact added id=0x%08X count=%u",
+                  entry.id, index + 1u);
+    report(runtime, line);
 }
 
 void remove_phone_contact(GameUiRuntime& runtime, PhoneContactList& list, uint32_t index)
@@ -5595,7 +5624,12 @@ void phone_contact_peek_checked(void* user)
     }
     if (runtime.phone_disabled.load(std::memory_order_acquire))
         return;
-    const uint32_t thread = runtime.game.phone_vm_thread_id();
+    const bool has_direct = runtime.phone_contacts_obj.load(std::memory_order_acquire) != 0u;
+    const uint32_t thread =
+        (!has_direct && runtime.game.phone_vm_thread_id &&
+         runtime.game.phone_vm_thread_id != &phone_vm_thread_id)
+            ? runtime.game.phone_vm_thread_id()
+            : 0u;
     const auto object = phone_contacts_object(runtime, thread);
     PhoneContactList list{};
     if (!read_phone_contacts_list(object, list))
@@ -8298,6 +8332,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     runtime.phone_ready.store(runtime.phone_symbols_ok && hooks_installed, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
+    runtime.phone_contacts_obj.store(0u, std::memory_order_release);
     runtime.phone_fill_active.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
@@ -9033,6 +9068,7 @@ bool init_game_ui(
     runtime.phone_events_ready.store(false, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
+    runtime.phone_contacts_obj.store(0u, std::memory_order_release);
     runtime.phone_wallpaper.store(0u, std::memory_order_release);
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);

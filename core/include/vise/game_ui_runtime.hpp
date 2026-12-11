@@ -270,6 +270,7 @@ struct GameUiRuntime {
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
+    std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_wallpaper{0u};
     std::atomic<bool> phone_fill_active{false};
     std::mutex phone_mutex; // guards the fields below
