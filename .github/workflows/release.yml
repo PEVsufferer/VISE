@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON -DVISE_BUILD_ADAPTERS=ON -DVISE_BUILD_LUAU_TESTS=ON -DVISE_BUILD_LUAU_PLUGIN=ON -DVISE_BUILD_MENU_PLUGIN=ON -DVISE_BUILD_VFS_PLUGIN=ON -DVISE_BUILD_MNK_PLUGIN=ON
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON -DVISE_BUILD_ADAPTERS=ON -DVISE_BUILD_LUAU_TESTS=ON -DVISE_BUILD_LUAU_PLUGIN=ON -DVISE_BUILD_MENU_PLUGIN=ON -DVISE_BUILD_VFS_PLUGIN=ON -DVISE_BUILD_MNK_PLUGIN=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build --config Release --parallel 4
       - name: Test
