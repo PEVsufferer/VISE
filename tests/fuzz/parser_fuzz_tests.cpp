@@ -54,6 +54,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -104,6 +105,19 @@ namespace {
             fail_invariant((target), #cond, (sample)); \
         }                                      \
     } while (false)
+
+// Fuzz bytes as a path, one code unit per byte. The narrow path constructor
+// decodes with the system code page instead, and throws on bytes that code page
+// has no character for.
+std::filesystem::path path_from_bytes(std::string_view bytes)
+{
+    std::u16string units;
+    units.reserve(bytes.size());
+    for (const char byte : bytes) {
+        units.push_back(static_cast<unsigned char>(byte));
+    }
+    return std::filesystem::path(units);
+}
 
 bool contains_control_chars(std::string_view sv) noexcept
 {
@@ -556,7 +570,7 @@ void fuzz_vfs_paths(std::span<const uint8_t> bytes)
     if (text.find('\0') == std::string_view::npos && text.size() <= 512u) {
         std::string rel_key;
         std::string mount;
-        const std::filesystem::path p(text);
+        const std::filesystem::path p = path_from_bytes(text);
         const bool rok = vise_vfs::relative_disk_path_to_vfs_key(p, rel_key, &mount);
         if (rok) {
             VISE_FUZZ_ASSERT("vfs_paths", !rel_key.empty() && !mount.empty(), text);
@@ -628,7 +642,7 @@ void fuzz_menu_settings(std::span<const uint8_t> bytes)
 
     // Exercise path traversal guard with fuzzed NUL-free paths.
     if (text.find('\0') == std::string_view::npos && text.size() <= 256u) {
-        const std::filesystem::path candidate(text);
+        const std::filesystem::path candidate = path_from_bytes(text);
         const bool safe = vise_menu::menu_settings_detail::is_safe_settings_path(candidate);
         if (safe) {
             for (const auto& part : candidate) {
@@ -1135,7 +1149,7 @@ void fuzz_profile_match_and_filenames(std::span<const uint8_t> bytes)
     const std::string_view text = as_string_view(bytes);
 
     if (text.find('\0') == std::string_view::npos && text.size() <= 256u) {
-        const std::filesystem::path p(text);
+        const std::filesystem::path p = path_from_bytes(text);
         (void)vise::core::is_profile_schema_filename(p);
         (void)vise::core::is_native_map_filename(p);
     }
@@ -1672,6 +1686,20 @@ std::vector<std::vector<uint8_t>> build_seed_corpus()
 
 void run_targeted_adversarial_vectors()
 {
+    // Bytes that are not text must reach the path code in any locale. 0xAA has no
+    // character in Greek code page 1253; a UTF-8 locale, which Windows also applies
+    // to std::filesystem, rejects it on every other machine too.
+    {
+        std::setlocale(LC_ALL, ".UTF8");
+        constexpr std::string_view raw = "common/data/\xAA\x81\xFF.dat";
+        const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(raw.data()),
+                                             raw.size());
+        fuzz_vfs_paths(bytes);
+        fuzz_menu_settings(bytes);
+        fuzz_profile_match_and_filenames(bytes);
+        std::setlocale(LC_ALL, "C");
+    }
+
     // Oversize core_config (> 256 KiB) must be rejected cleanly.
     {
         std::vector<uint8_t> huge(256u * 1024u + 64u, static_cast<uint8_t>(' '));

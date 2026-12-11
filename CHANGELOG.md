@@ -101,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the next fill end. New `landing count/room/length/template_icon` and `pending fill=active|closed`
   lines make the next run say where it stopped. Docs record the item field layout
   (`+0x0` id, `+0x4` label, `+0x8` u64 icon asset key, `+0x10` badge byte) and the landing rule.
+- **Locale-independent path handling:** `vise-mnk` converted the plugin folder name and the game executable name through the Windows system code page, which throws when the code page cannot spell them; both are now read as UTF-8. The `parser_fuzz_smoke` test crashed on non-Western code pages for the same reason.
 
 ---
 

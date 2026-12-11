@@ -3,6 +3,7 @@
 #include "mnk_mapper.hpp"
 #include "sdl3_bridge.hpp"
 
+#include <clocale>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -973,6 +974,24 @@ void test_ini_bom_sections_overflow_and_paths() {
         EXPECT(vise_mnk::resolve_base_dir("/game/mods/") == std::filesystem::path("/game/mods"));
         EXPECT(vise_mnk::resolve_base_dir("/") == std::filesystem::path("/"));
         EXPECT(vise_mnk::resolve_base_dir("plugins") == std::filesystem::path("plugins"));
+    }
+
+    // Folder names the system code page cannot spell: path::string() throws on
+    // them. No legacy code page has the emoji, so this holds on every machine.
+    {
+        const std::filesystem::path game(u8"/games/\u03A0\u03B1\u03B9\u03C7\u03BD\u03AF\u03B4\u03B9 \u30B2\u30FC\u30E0 \U0001F600");
+        EXPECT(vise_mnk::resolve_base_dir(game / "plugins") == game);
+        EXPECT(vise_mnk::resolve_base_dir(game) == game);
+    }
+
+    // A comma-decimal locale must not change how settings are read or written.
+    // Where the locale is not installed, setlocale leaves "C" in place.
+    {
+        std::setlocale(LC_ALL, "de-DE");
+        const auto cfg = vise_mnk::parse_config_text("sensitivity = 1.50\n");
+        EXPECT(cfg.sensitivity == 1.5f);
+        EXPECT(vise_mnk::serialize_mnk_config(cfg).find("1.50") != std::string::npos);
+        std::setlocale(LC_ALL, "C");
     }
 }
 

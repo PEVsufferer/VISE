@@ -368,6 +368,13 @@ inline bool save_config_file(const std::filesystem::path& path, const MnkConfig&
     return save_mnk_config(path, cfg);
 }
 
+// UTF-8, not path::string(): that converts through the system code page and
+// throws on a name the code page cannot spell.
+inline std::string utf8_filename(const std::filesystem::path& path) {
+    const auto name = path.filename().u8string();
+    return std::string(name.begin(), name.end());
+}
+
 inline std::filesystem::path resolve_base_dir(const std::filesystem::path& plugin_dir) {
     std::filesystem::path normalized = plugin_dir;
     while (normalized.filename().empty() &&
@@ -375,7 +382,7 @@ inline std::filesystem::path resolve_base_dir(const std::filesystem::path& plugi
            normalized != normalized.parent_path()) {
         normalized = normalized.parent_path();
     }
-    const auto leaf = normalized.filename().string();
+    const auto leaf = utf8_filename(normalized);
     if (detail::to_lower_ascii(leaf) == "plugins" && normalized.has_parent_path()) {
         return normalized.parent_path();
     }
