@@ -92,6 +92,9 @@ using Gta6NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
 using Gta6ScriptInterpFn = void (*)(void*);
 
 std::mutex g_core_dispatch_mutex{};
+std::mutex g_active_core_mutex{};
+vise::offline::Core* g_active_core = nullptr;
+std::atomic<bool> g_external_menu_open{false};
 
 struct ScriptReadableRegionEntry {
     uintptr_t base = 0u;
@@ -3905,6 +3908,22 @@ private:
                 std::string("game ui surfaces: ") + g_game_ui.status_text.data());
 
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
+            core.set_target_image(matched_base, match->identity.image_size,
+                                  match->identity.coff_timestamp, matched_profile->build);
+            core.set_menu_open(g_external_menu_open.load(std::memory_order_acquire));
+            struct ActiveCoreGuard {
+                explicit ActiveCoreGuard(vise::offline::Core* ptr) noexcept
+                {
+                    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+                    g_active_core = ptr;
+                }
+                ~ActiveCoreGuard() noexcept
+                {
+                    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+                    g_active_core = nullptr;
+                    g_external_menu_open.store(false, std::memory_order_release);
+                }
+            } active_core_guard(&core);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,
@@ -4467,6 +4486,15 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
     (void)bridge_size;
     return 0;
 #endif
+}
+
+VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
+{
+    const bool is_open = (open != 0);
+    g_external_menu_open.store(is_open, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+    if (g_active_core != nullptr)
+        g_active_core->set_menu_open(is_open);
 }
 
 } // extern "C"

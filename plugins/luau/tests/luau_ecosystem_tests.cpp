@@ -2139,7 +2139,7 @@ bool runtime_diagnostics_and_telemetry()
             assert(type(ver) == "table")
             assert(ver.version == "0.2.0")
             assert(ver.abi_major == 1)
-            assert(ver.abi_minor == 1)
+            assert(ver.abi_minor == 2)
             assert(ver.engine == "luau")
 
             -- vise.platform()

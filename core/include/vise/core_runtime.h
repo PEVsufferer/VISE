@@ -87,6 +87,9 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void);
  * `out_bridge` up to `bridge_size` bytes. Returns 1 on success, 0 on error. */
 VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size);
 
+/* Reports whether a VISE overlay/menu is currently open and capturing input. */
+VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open);
+
 #ifdef __cplusplus
 }
 #endif

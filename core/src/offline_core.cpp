@@ -119,6 +119,47 @@ bool Core::natives_enabled() const noexcept
     return native_registry_ != nullptr;
 }
 
+void Core::set_menu_open(bool open) noexcept
+{
+    menu_open_.store(open, std::memory_order_release);
+}
+
+bool Core::menu_open() const noexcept
+{
+    return menu_open_.load(std::memory_order_acquire);
+}
+
+void Core::set_target_image(uint64_t base_address, uint64_t image_size, uint32_t coff_timestamp,
+                            std::string_view build) noexcept
+{
+    has_target_image_.store(false, std::memory_order_release);
+    target_base_address_ = base_address;
+    target_image_size_ = image_size;
+    target_coff_timestamp_ = coff_timestamp;
+    const std::size_t copy_len =
+        build.size() < target_build_.size() ? build.size() : target_build_.size();
+    target_build_.fill('\0');
+    if (copy_len > 0u)
+        std::memcpy(target_build_.data(), build.data(), copy_len);
+    target_build_len_ = copy_len;
+    has_target_image_.store(base_address != 0u && image_size != 0u, std::memory_order_release);
+}
+
+void Core::clear_target_image() noexcept
+{
+    has_target_image_.store(false, std::memory_order_release);
+    target_base_address_ = 0u;
+    target_image_size_ = 0u;
+    target_coff_timestamp_ = 0u;
+    target_build_.fill('\0');
+    target_build_len_ = 0u;
+}
+
+bool Core::has_target_image() const noexcept
+{
+    return has_target_image_.load(std::memory_order_acquire);
+}
+
 Core::Slot* Core::find(vise_handle_t handle) noexcept
 {
     if (handle.id == 0 || handle.id > slots_.size())
@@ -313,7 +354,8 @@ Core::Plugin::Plugin(Core& core) noexcept
     : core_(core),
       api_{sizeof(vise_host_api_v1), VISE_ABI_MAJOR, VISE_ABI_MINOR, this,
            log, register_tick, unregister_tick, query, register_ui, unregister_ui,
-           invoke_native, invoke_interface, resolve_native_name}
+           invoke_native, invoke_interface, resolve_native_name,
+           is_menu_open, target_image}
 {
 }
 
@@ -533,7 +575,8 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
         name.data ? std::string_view(name.data, name.len) : std::string_view{};
     *out = active && (capability == "script_tick" ||
                       (plugin.core_.overlay_enabled_ && capability == "overlay") ||
-                      (plugin.core_.native_registry_ != nullptr && capability == "natives"));
+                      (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
+                      (plugin.core_.has_target_image() && capability == "target_image"));
     return VISE_OK;
 }
 
@@ -679,6 +722,45 @@ vise_status_t VISE_CALL Core::Plugin::resolve_native_name(void* ctx, vise_str_vi
         return VISE_ERR_NOT_FOUND;
 
     *out_hash = *found;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::is_menu_open(void* ctx, int32_t* out_open) noexcept
+{
+    if (!out_open)
+        return VISE_ERR_INVALID_ARG;
+    *out_open = 0;
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+
+    const auto& plugin = *static_cast<const Plugin*>(ctx);
+    if (plugin.state_ != State::starting && plugin.state_ != State::running)
+        return VISE_ERR_UNAVAILABLE;
+
+    *out_open = plugin.core_.menu_open() ? 1 : 0;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::target_image(void* ctx,
+                                                   vise_target_image_info_v1* out_info) noexcept
+{
+    if (!ctx || !out_info || out_info->size < sizeof(vise_target_image_info_v1))
+        return VISE_ERR_INVALID_ARG;
+
+    const auto& plugin = *static_cast<const Plugin*>(ctx);
+    if ((plugin.state_ != State::starting && plugin.state_ != State::running) ||
+        !plugin.core_.has_target_image()) {
+        return VISE_ERR_UNAVAILABLE;
+    }
+
+    out_info->size = sizeof(vise_target_image_info_v1);
+    out_info->coff_timestamp = plugin.core_.target_coff_timestamp_;
+    out_info->base_address = plugin.core_.target_base_address_;
+    out_info->image_size = plugin.core_.target_image_size_;
+    out_info->build = {
+        plugin.core_.target_build_len_ > 0u ? plugin.core_.target_build_.data() : nullptr,
+        plugin.core_.target_build_len_,
+    };
     return VISE_OK;
 }
 
