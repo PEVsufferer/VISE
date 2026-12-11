@@ -431,6 +431,12 @@ constexpr auto ui_fixture_path = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
 endif()
 
 if(WIN32 AND BUILD_TESTING AND TARGET vise_adapter_xinput1_4 AND TARGET vise_core_dll AND TARGET hello_asi)
+    add_library(vise_slow_boot_core_fixture SHARED slow_boot_core_fixture.cpp)
+    target_include_directories(vise_slow_boot_core_fixture PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
+    target_compile_definitions(vise_slow_boot_core_fixture PRIVATE VISE_BUILDING_CORE_DLL)
+    target_link_libraries(vise_slow_boot_core_fixture PRIVATE vise::sdk)
+    vise_offline_warnings(vise_slow_boot_core_fixture)
+
     set(vise_adapter_boot_config_content [=[
 #pragma once
 constexpr auto adapter_xinput_path = u8R"vise($<TARGET_FILE:vise_adapter_xinput1_4>)vise";
@@ -438,6 +444,7 @@ constexpr auto core_dll_path = u8R"vise($<TARGET_FILE:vise_core_dll>)vise";
 constexpr auto hello_fixture = u8R"vise($<TARGET_FILE:hello_asi>)vise";
 constexpr auto c_fixture = u8R"vise($<TARGET_FILE:vise_c_abi_fixture>)vise";
 constexpr auto missing_export_fixture = u8R"vise($<TARGET_FILE:vise_missing_export_fixture>)vise";
+constexpr auto slow_boot_core_fixture = u8R"vise($<TARGET_FILE:vise_slow_boot_core_fixture>)vise";
 ]=])
     if(TARGET vise_luau_plugin)
         string(APPEND vise_adapter_boot_config_content [=[
@@ -457,6 +464,7 @@ constexpr auto luau_fixture = u8R"vise($<TARGET_FILE:vise_luau_plugin>)vise";
         hello_asi
         vise_c_abi_fixture
         vise_missing_export_fixture
+        vise_slow_boot_core_fixture
     )
     if(TARGET vise_luau_plugin)
         add_dependencies(vise_adapter_boot_tests vise_luau_plugin)

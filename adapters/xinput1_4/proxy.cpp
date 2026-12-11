@@ -95,7 +95,6 @@ struct RealXInput {
 };
 
 HMODULE g_self_module = nullptr;
-HANDLE g_bootstrap_thread = nullptr;
 
 INIT_ONCE g_real_xinput_once = INIT_ONCE_STATIC_INIT;
 RealXInput g_real_xinput{};
@@ -406,15 +405,11 @@ std::wstring get_module_directory(HMODULE module)
     return path;
 }
 
-DWORD WINAPI bootstrap_thread_proc(LPVOID)
+void bootstrap_core()
 {
-    if (g_detaching.load(std::memory_order_acquire)) {
-        return 0;
-    }
-
     const std::wstring adapter_dir = get_module_directory(g_self_module);
     if (adapter_dir.empty()) {
-        return 0;
+        return;
     }
 
     std::wstring core_dll_path = adapter_dir;
@@ -423,21 +418,12 @@ DWORD WINAPI bootstrap_thread_proc(LPVOID)
     }
     core_dll_path.append(L"vise_core.dll");
 
-    if (g_detaching.load(std::memory_order_acquire)) {
-        return 0;
-    }
-
     HMODULE core_mod = LoadLibraryExW(
         core_dll_path.c_str(),
         nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (core_mod == nullptr) {
-        return 0;
-    }
-
-    if (g_detaching.load(std::memory_order_acquire)) {
-        FreeLibrary(core_mod);
-        return 0;
+        return;
     }
 
     const auto bootstrap_fn = resolve_proc<ViseCoreBootstrapFn>(core_mod, "vise_core_bootstrap");
@@ -448,20 +434,18 @@ DWORD WINAPI bootstrap_thread_proc(LPVOID)
     g_core_get_status.store(get_status_fn, std::memory_order_release);
     g_core_module.store(core_mod, std::memory_order_release);
 
-    if (g_detaching.load(std::memory_order_acquire)) {
-        HMODULE reclaimed = g_core_module.exchange(nullptr, std::memory_order_acq_rel);
-        if (reclaimed != nullptr) {
-            g_core_shutdown.store(nullptr, std::memory_order_release);
-            g_core_get_status.store(nullptr, std::memory_order_release);
-            FreeLibrary(reclaimed);
-        }
-        return 0;
-    }
-
     if (bootstrap_fn != nullptr) {
         bootstrap_fn(adapter_dir.c_str());
     }
-    return 0;
+}
+
+// The thread owns a reference to this DLL, taken in DllMain. A host that unloads
+// the proxy mid-boot therefore cannot unmap this code or reach the
+// DLL_PROCESS_DETACH teardown until the boot is done.
+DWORD WINAPI bootstrap_thread_proc(LPVOID)
+{
+    bootstrap_core();
+    FreeLibraryAndExitThread(g_self_module, 0);
 }
 
 std::uint64_t current_nonzero_tick_ms() noexcept
@@ -878,7 +862,16 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpv_reserved)
         g_self_module = hinst;
         DisableThreadLibraryCalls(hinst);
         if (!should_skip_core_bootstrap_env() && !should_skip_core_bootstrap(GetCommandLineW())) {
-            g_bootstrap_thread = CreateThread(nullptr, 0, &bootstrap_thread_proc, nullptr, 0, nullptr);
+            HMODULE thread_ref = nullptr;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                   reinterpret_cast<LPCWSTR>(&bootstrap_thread_proc), &thread_ref)) {
+                const HANDLE thread = CreateThread(nullptr, 0, &bootstrap_thread_proc, nullptr, 0, nullptr);
+                if (thread != nullptr) {
+                    CloseHandle(thread);
+                } else {
+                    FreeLibrary(thread_ref);
+                }
+            }
         }
         return TRUE;
     }
@@ -891,12 +884,6 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpv_reserved)
         g_detaching.store(true, std::memory_order_release);
         g_virtual_pad_enabled.store(false, std::memory_order_release);
         g_suppress_button_mask.store(0u, std::memory_order_release);
-
-        if (g_bootstrap_thread != nullptr) {
-            WaitForSingleObject(g_bootstrap_thread, 50);
-            CloseHandle(g_bootstrap_thread);
-            g_bootstrap_thread = nullptr;
-        }
 
         HMODULE core_mod = g_core_module.exchange(nullptr, std::memory_order_acq_rel);
         if (core_mod != nullptr) {
