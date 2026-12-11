@@ -791,6 +791,16 @@ bool test_choice_and_stubs()
     CHECK(api->phone_feed_post(api->ctx, "t", "b", 0u, &id) == VISE_ERR_NOT_SUPPORTED);
     CHECK(api->phone_wallpaper_set(api->ctx, 1u) == VISE_ERR_NOT_SUPPORTED);
     CHECK(api->phone_picture_set(api->ctx, 1u) == VISE_ERR_NOT_SUPPORTED);
+    // The game save API is not wrapped here.
+    uint64_t save_generation = 0u;
+    uint32_t save_size = 0u;
+    int32_t save_present = 0;
+    char save_out[8] = {};
+    CHECK(api->save_data_get(api->ctx, nullptr, &save_generation, save_out, sizeof(save_out),
+                             &save_size, &save_present) == VISE_ERR_INVALID_ARG);
+    CHECK(api->save_data_get(api->ctx, "Stats", &save_generation, save_out, sizeof(save_out),
+                             &save_size, &save_present) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->save_data_set(api->ctx, "Stats", 0u, "x", 1u) == VISE_ERR_UNAVAILABLE);
     CHECK(api->pause_row_add(api->ctx, "row", &id) == VISE_ERR_NOT_SUPPORTED);
     CHECK(api->pause_row_remove(api->ctx, 77u) == VISE_ERR_NOT_SUPPORTED);
     CHECK(api->settings_section_add(api->ctx, "sec", &id) == VISE_ERR_NOT_SUPPORTED);
