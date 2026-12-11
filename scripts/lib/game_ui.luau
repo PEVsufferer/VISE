@@ -718,7 +718,16 @@ end
 local phone = {}
 GameUI.phone = phone
 
-function phone.app(opts: { [string]: any }): (number?, string?)
+export type PhoneAppOptions = {
+    id: string | number,
+    label: string?,
+    icon_path: string?,
+    icon_key: (string | number)?,
+    icon: (string | number)?,
+    on_open: ((number) -> ())?,
+}
+
+function phone.app(opts: PhoneAppOptions): (number?, string?)
     return provider_id("phone_app", { opts })
 end
 
@@ -1507,6 +1516,7 @@ local function refresh_capabilities()
     c.image = if api_function(vise.ui, "draw_image") ~= nil then "luau" else false
     c.sound = if api_function(vise.audio, "play") ~= nil then "luau" else false
     c.phone_apps = if has_provider("phone_app") then "native" else false
+    c.phone_app_events = false
     c.phone_contacts = if has_provider("phone_contact") then "native" else false
     c.phone_dial = false
     c.phone_call = false

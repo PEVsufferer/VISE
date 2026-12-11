@@ -84,10 +84,8 @@ struct GameUiGame {
     uint32_t (*slot_holders)(void* store, uint32_t slot) = nullptr;
     void (*remove_slot)(void* store_slot, uint32_t slot) = nullptr;
     void (*release_texture)(void* texture) = nullptr;
-    void* (*store_picture)(void* renderer, uint32_t use, uint64_t key, uint32_t hash,
-                           void* part) = nullptr;
-    void* (*wrap_picture)(void* renderer, void* texture, uint32_t a3, uint32_t part,
-                          uint32_t slot, uint64_t key, void* place) = nullptr;
+    void* (*store_picture)(void* renderer, uint32_t flags, uint64_t key, uint32_t hash,
+                           const void* rectangle) = nullptr;
 
     // Alert-based pages (byte-checked before use).
     void* (*alert_manager)() = nullptr;
@@ -256,17 +254,27 @@ struct GameUiRuntime {
         uint32_t name_hash = 0u;
         uint32_t label_hash = 0u;
         uint64_t icon_key = 0u;
+        uint32_t pending_launches = 0u;
         bool active = false;
         bool added = false;
     };
+    struct PhoneFocus {
+        uint32_t id = 0u;
+        uint32_t label_hash = 0u;
+        std::array<uint32_t, 2> previous_labels{};
+        uint8_t previous_visible = 0u;
+    };
     bool phone_symbols_ok = false;
+    bool phone_event_symbols_ok = false;
     std::atomic<bool> phone_ready{false};
+    std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
     std::atomic<uint64_t> phone_wallpaper{0u};
     std::atomic<bool> phone_fill_active{false};
     std::mutex phone_mutex; // guards the fields below
     std::array<PhoneApp, 8> phone_apps{};
+    PhoneFocus phone_focus{};
     uint32_t next_phone_app_id = 0x4C415001u;
     struct PhoneContact {
         uint32_t id = 0u;
@@ -496,10 +504,6 @@ bool game_ui_text_is_ours(uint32_t hash) noexcept;
 void game_ui_text_reset() noexcept;
 void game_ui_text_hook_install(void* original) noexcept;
 void game_ui_button_hook_install(void* original) noexcept;
-void game_ui_override_hook_install(
-    void* asset_original,
-    void* ready_original,
-    void* size_original) noexcept;
 void game_ui_set_override_ready(GameUiRuntime& runtime, bool ready) noexcept;
 void game_ui_set_pages_ready(GameUiRuntime& runtime, bool text_hook_active) noexcept;
 void game_ui_radio_hook_install(void* original) noexcept;
@@ -545,6 +549,8 @@ void game_ui_phone_hook_install(
     void* text_original) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+std::atomic<void*>& game_ui_phone_event_original() noexcept;
 void game_ui_page_events_reset() noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
@@ -560,13 +566,20 @@ extern "C" int VISE_CALL game_ui_settings_section_count(
 extern "C" void VISE_CALL game_ui_settings_value_change(
     void* page, void* address) noexcept;
 
+struct GameUiPictureTrampolines {
+    std::atomic<void*> asset{nullptr};
+    std::atomic<void*> ready{nullptr};
+    std::atomic<void*> size{nullptr};
+};
+GameUiPictureTrampolines& game_ui_picture_trampolines() noexcept;
+
 extern "C" void* VISE_CALL game_ui_asset_override(
     void* context,
     void* data,
     uint64_t asset_key,
     void* place) noexcept;
-extern "C" int VISE_CALL game_ui_picture_ready(void* reference) noexcept;
-extern "C" bool VISE_CALL game_ui_picture_size(void* out_size, uint64_t key) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_picture_ready(const void* reference) noexcept;
+extern "C" void VISE_CALL game_ui_picture_size(float* out_size, uint64_t key) noexcept;
 extern "C" void VISE_CALL game_ui_radio_parser(void* parser, void* storage_field) noexcept;
 extern "C" void** VISE_CALL game_ui_archive_create(void* source, void** out, uint64_t a3, void* a4,
                                                    void* a5, uint64_t a6, uint64_t a7) noexcept;
@@ -584,6 +597,7 @@ extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void* context)
 extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void* context) noexcept;
 extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void* context) noexcept;
 extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* event) noexcept;
 
 } // namespace vise::core
 

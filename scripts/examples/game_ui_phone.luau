@@ -58,7 +58,12 @@ vise.on_tick(function(dt: number)
     end)
 
     if app_id == nil then
-        local id, err = vise.gameui.phone.app_add(APP_NAME, APP_LABEL, nil)
+        local key, reason = vise.gameui.picture_load("examples/ui_kit_examples/icon_pin.png")
+        if type(key) ~= "string" then
+            say("app icon unavailable: " .. tostring(reason))
+            return
+        end
+        local id, err = vise.gameui.phone.app_add(APP_NAME, APP_LABEL, key)
         if type(id) == "number" then
             app_id = id
             say("app tracked as " .. tostring(id) .. "; it draws at the next phone open")

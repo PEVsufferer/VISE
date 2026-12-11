@@ -152,9 +152,12 @@ local registered_once = false
 vise.on_tick(function(dt: number)
     if not registered_once and installed and type(vise.gameui) == "table" and vise.gameui.available() then
         registered_once = true
-        local id = vise.gameui.phone.app_add("vice_arcade", "Arcade", nil)
-        if type(id) == "number" then
-            phone_app_id = id
+        local key = vise.gameui.picture_load("examples/ui_kit_examples/icon_star.png")
+        if type(key) == "string" then
+            local id = vise.gameui.phone.app_add("vice_arcade", "Arcade", key)
+            if type(id) == "number" then
+                phone_app_id = id
+            end
         end
     end
 

@@ -991,6 +991,7 @@ def build_luau_definitions(
             "type ViseGameUiPhoneApi = {",
             "    app_add: (id: string, label: string?, icon_key: ViseGameUiKey?) -> (number | boolean, string?),",
             "    app_remove: (id: number) -> (boolean, string?),",
+            "    app_poll: (id: number) -> (number | boolean, string?),",
             "    reminder_add: (title: string, body: string?) -> (number | boolean, string?),",
             "    message_send: (thread: string, body: string) -> (number | boolean, string?),",
             "    feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),",

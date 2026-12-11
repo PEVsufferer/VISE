@@ -46,7 +46,7 @@ local function state_for(g: NativeTable): any
     local state = states[g]
     if state == nil then
         state = {
-            groups = {}, pages = {}, next_id = 0, contacts = {},
+            groups = {}, pages = {}, next_id = 0, apps = {}, contacts = {},
             settings_rows = {}, settings_sections = {},
         }
         states[g] = state
@@ -189,6 +189,10 @@ local function build(g: NativeTable): any
     -- Tells the facade this provider is the native map (no hint kind); a plain
     -- future provider table is not marked and keeps the whole notice contract.
     local provider: any = { __native_adapter = true }
+    local function phone_app_events_ready(status: any): boolean
+        return type(g.phone.app_poll) == "function" and type(status) == "string" and
+            string.find(status, "phone_app_events=ready", 1, true) ~= nil
+    end
 
     local function close_group(entry: any): (boolean, string?)
         if entry.closed then
@@ -381,6 +385,18 @@ local function build(g: NativeTable): any
                 call(g.page_close, entry.handle)
             end
         end
+        if next(state.apps) ~= nil then
+            for id, entry in pairs(table.clone(state.apps)) do
+                if state.apps[id] == entry and entry.on_open ~= nil then
+                    local opened, err = call(g.phone.app_poll, id)
+                    if opened == id then
+                        pcall(entry.on_open, id)
+                    elseif err == "not_found" then
+                        state.apps[id] = nil
+                    end
+                end
+            end
+        end
         if next(state.contacts) ~= nil then
             for id, entry in pairs(table.clone(state.contacts)) do
                 if state.contacts[id] == entry then
@@ -408,6 +424,10 @@ local function build(g: NativeTable): any
         for id, entry in pairs(state.pages) do
             state.pages[id] = nil
             pcall(g.page_close, entry.handle)
+        end
+        for id, entry in pairs(state.apps) do
+            entry.on_open = nil
+            provider.phone_remove("app", id)
         end
         for id, entry in pairs(state.contacts) do
             entry.on_call = nil
@@ -495,23 +515,43 @@ local function build(g: NativeTable): any
             return nil, "label is not a string"
         end
         if opts.on_select ~= nil then
-            return nil, "native phone apps do not report presses"
+            return nil, "use on_open for a phone app"
         end
-        local key, why = picture_key(g, opts.icon)
-        if why ~= nil then
-            if string.find(why, "not installed", 1, true) then
-                -- No picture path in this build: add the app with the stock icon.
-                key = nil
-            else
-                -- A requested icon that failed to load is an error, not a cue
-                -- to silently use the template icon.
-                return nil, why
+        if opts.on_open ~= nil then
+            if type(opts.on_open) ~= "function" then
+                return nil, "on_open is not a function"
+            end
+            if not phone_app_events_ready(call(g.status)) then
+                return nil, "not_supported"
             end
         end
+        local source = opts.icon
+        if opts.icon_path ~= nil then
+            if source ~= nil or opts.icon_key ~= nil or type(opts.icon_path) ~= "string" or
+                opts.icon_path == "" or is_key(opts.icon_path) then
+                return nil, "icon_path requires one image path"
+            end
+            source = opts.icon_path
+        elseif opts.icon_key ~= nil then
+            local key_type = type(opts.icon_key)
+            if source ~= nil or (key_type ~= "string" and key_type ~= "number") or
+                (key_type == "string" and not is_key(opts.icon_key)) then
+                return nil, "icon_key requires one 64-bit picture key"
+            end
+            source = opts.icon_key
+        end
+        local key, why = picture_key(g, source)
+        if why ~= nil then
+            return nil, why
+        end
+        if is_zero_key(key) then
+            return nil, "app needs an icon_path or icon_key"
+        end
         local id, err = call(g.phone.app_add, tostring(name), opts.label, key)
-        if id == false or id == nil then
+        if type(id) ~= "number" then
             return false, err or "the native bridge refused the app"
         end
+        state.apps[id] = { on_open = opts.on_open }
         return id, nil
     end
 
@@ -644,6 +684,9 @@ local function build(g: NativeTable): any
         end
         if kind == "app" then
             local ok, err = call(g.phone.app_remove, id)
+            if ok == true or err == "not_found" then
+                state.apps[id] = nil
+            end
             if ok == false then
                 return false, err or "the native bridge refused the app removal"
             end
@@ -824,12 +867,13 @@ local function build(g: NativeTable): any
     function provider.capabilities(): any
         local status = call(g.status)
         if type(status) ~= "string" then
-            return { phone_contacts = false }
+            return { phone_app_events = false, phone_contacts = false }
         end
         local function has(token: string): boolean
             return string.find(status, token, 1, true) ~= nil
         end
         local c: any = {}
+        c.phone_app_events = if phone_app_events_ready(status) then "native" else false
         c.phone_contacts = if contacts_present and has("phone_contacts=ready") then "native" else false
         if has("hud=ready") then
             c.notice = "native"
