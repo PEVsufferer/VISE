@@ -2304,10 +2304,17 @@ void fake_item_source_orig_request(void* base, uint32_t start, uint32_t end)
     g_item_source.last_orig_start = start;
     g_item_source.last_orig_end = end;
     if (base == g_item_source.base && g_item_source.slots && start < end) {
+        uint32_t win_start = 0u;
+        std::memcpy(&win_start, static_cast<uint8_t*>(base) + 0x118u, sizeof(win_start));
         const uint64_t fake_path = 0x100000ull;
-        const uint32_t prefab = 0x12345678u;
-        std::memcpy(g_item_source.slots + 0x18u, &fake_path, sizeof(fake_path));
-        std::memcpy(g_item_source.slots + 0x20u, &prefab, sizeof(prefab));
+        const uint32_t prefab = 0x8C36CF96u;
+        for (uint32_t i = start; i < end; ++i) {
+            if (i < win_start || i - win_start >= 4u)
+                continue;
+            auto* const slot = g_item_source.slots + static_cast<std::size_t>(i - win_start) * 0x30u;
+            std::memcpy(slot + 0x18u, &fake_path, sizeof(fake_path));
+            std::memcpy(slot + 0x20u, &prefab, sizeof(prefab));
+        }
     }
 }
 
@@ -2440,27 +2447,27 @@ bool test_phone_contacts_item_source_sync()
     CHECK(g_item_source.last_reset_mode == 0);
     CHECK(g_item_source.orig_request_calls == 1u);
     CHECK(g_item_source.last_orig_start == 0u);
-    CHECK(g_item_source.last_orig_end == 1u);
-    CHECK(g_item_source.bind_calls == 1u);
-    CHECK(g_item_source.last_bind_src == item_source + 8u);
-    CHECK(g_item_source.last_bind_global == 1u);
-    CHECK(g_item_source.last_bind_slot == 1u);
-    CHECK(g_item_source.last_bind_list == 1u);
-    CHECK(g_item_source.last_bind_prefab == 0x12345678u);
+    CHECK(g_item_source.last_orig_end == 2u);
+    CHECK(g_item_source.bind_calls == 0u);
 
     // A second tick with total_count already synced must not reset again.
     tick_peek();
     CHECK(g_item_source.reset_calls == 1u);
 
-    // Scrolling so window_start=1 skips the stock delegate and binds slot 0.
+    // If the script delegate leaves a custom slot unbound, fallback binds it with 0x8C36CF96.
+    std::memset(slots, 0, sizeof(slots));
+    game_ui_phone_item_source_original().store(
+        reinterpret_cast<void*>(+[](void*, uint32_t, uint32_t) {}), std::memory_order_release);
     store(base, 0x118u, 1u);
     store(base, 0x11Cu, 2u);
     game_ui_phone_item_source_request(base, 1u, 2u);
-    CHECK(g_item_source.orig_request_calls == 1u);
-    CHECK(g_item_source.bind_calls == 2u);
+    CHECK(g_item_source.bind_calls == 1u);
     CHECK(g_item_source.last_bind_global == 1u);
     CHECK(g_item_source.last_bind_slot == 0u);
-    CHECK(g_item_source.last_bind_list == 1u);
+    CHECK(g_item_source.last_bind_list == 0u);
+    CHECK(g_item_source.last_bind_prefab == 0x8C36CF96u);
+    game_ui_phone_item_source_original().store(
+        reinterpret_cast<void*>(&fake_item_source_orig_request), std::memory_order_release);
 
     // Removing the contact shrinks the item source back to 1.
     CHECK(api->phone_contact_remove(api->ctx, id) == VISE_OK);
@@ -2469,7 +2476,7 @@ bool test_phone_contacts_item_source_sync()
     CHECK(g_item_source.last_reset_count == 1u);
     CHECK(g_item_source.orig_request_calls == 2u);
     CHECK(g_item_source.last_orig_end == 1u);
-    CHECK(g_item_source.bind_calls == 2u);
+    CHECK(g_item_source.bind_calls == 1u);
 
     game_ui_phone_item_source_original().store(nullptr, std::memory_order_release);
     game_ui_set_phone_item_source_ready(runtime, false);

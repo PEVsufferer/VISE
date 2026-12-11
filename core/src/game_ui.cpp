@@ -5799,8 +5799,26 @@ void phone_contact_peek_checked(void* user)
     if (!phone_read(call.result, has_event) || has_event > 1u)
         return;
     PhoneUiEvent event{};
-    if (has_event && (!phone_read(call.record, event) || event.type != phone_event_select))
-        return;
+    if (has_event) {
+        if (!phone_read(call.record, event))
+            return;
+        if (event.type != phone_event_select) {
+            const uint32_t maybe_ours = event.hash - GameUiRuntime::first_phone_contact_id;
+            if (maybe_ours < GameUiRuntime::phone_contact_id_count &&
+                runtime.published_phone_contacts[maybe_ours]) {
+                static std::atomic<uint64_t> last_ev{0u};
+                const uint64_t ev_key = (static_cast<uint64_t>(event.type) << 32u) | event.hash;
+                if (last_ev.exchange(ev_key) != ev_key) {
+                    char line[160] = {};
+                    std::snprintf(line, sizeof(line),
+                                  "game ui phone: contact event type=0x%08X index=%u hash=0x%08X",
+                                  event.type, event.index, event.hash);
+                    report(runtime, line);
+                }
+            }
+            return;
+        }
+    }
 
     // Preserve the queue's pop ownership even for a queued press on a row
     // whose mod has just unloaded. Published IDs are never reused.
@@ -8686,13 +8704,14 @@ void phone_item_source_bind_checked(void* user)
         slots == 0u || slot_count == 0u || slot_count > item_source_max_slots)
         return;
 
-    const uint32_t prefab = cache_item_source_prefab(runtime, call.base, std::max(call.stock_count, 1u));
     const uint32_t custom_start = std::max(call.start, call.stock_count);
     const uint32_t custom_end = std::min(std::min(call.end, call.total_count), live_total);
-    if (prefab == 0u || custom_start >= custom_end)
+    if (custom_start >= custom_end)
         return;
 
-    uint32_t bound = 0u;
+    uint32_t native_bound = 0u;
+    uint32_t fallback_bound = 0u;
+    uint32_t observed_prefab = 0u;
     void* const src_plus_8 = reinterpret_cast<void*>(static_cast<uintptr_t>(call.base - 8u));
     for (uint32_t idx = custom_start; idx < custom_end; ++idx) {
         if (idx < window_start)
@@ -8700,21 +8719,34 @@ void phone_item_source_bind_checked(void* user)
         const uint32_t slot_idx = idx - window_start;
         if (slot_idx >= slot_count)
             break;
-        runtime.game.phone_item_source_bind(src_plus_8, idx, slot_idx, idx, prefab);
-        ++bound;
+        const uint64_t slot = slots + static_cast<uint64_t>(slot_idx) * item_source_slot_stride;
+        uint64_t path_ptr = 0u;
+        uint32_t prefab = 0u;
+        if (phone_read(slot + item_source_slot_path_off, path_ptr) && path_ptr != 0u &&
+            phone_read(slot + item_source_slot_prefab_off, prefab) && prefab != 0u) {
+            observed_prefab = prefab;
+            ++native_bound;
+            continue;
+        }
+        // Fallback only if the script delegate skipped the custom row.
+        runtime.game.phone_item_source_bind(src_plus_8, idx, slot_idx, slot_idx,
+                                            phone_standard_row);
+        observed_prefab = phone_standard_row;
+        ++fallback_bound;
     }
 
     static std::atomic<uint64_t> last_log{0u};
     const uint64_t log_key = (static_cast<uint64_t>(custom_start) << 48u) |
                              (static_cast<uint64_t>(custom_end) << 32u) |
-                             (static_cast<uint64_t>(window_start) << 16u) |
-                             static_cast<uint64_t>(bound);
-    if (bound != 0u && last_log.exchange(log_key) != log_key) {
-        char line[180] = {};
+                             (static_cast<uint64_t>(native_bound) << 16u) |
+                             static_cast<uint64_t>(fallback_bound);
+    if ((native_bound != 0u || fallback_bound != 0u) && last_log.exchange(log_key) != log_key) {
+        char line[200] = {};
         std::snprintf(line, sizeof(line),
-                      "game ui phone: item source bound range=[%u,%u) window_start=%u slots=%u "
-                      "prefab=0x%08X bound=%u",
-                      custom_start, custom_end, window_start, slot_count, prefab, bound);
+                      "game ui phone: item source range=[%u,%u) win=%u slots=%u "
+                      "prefab=0x%08X native=%u fallback=%u",
+                      custom_start, custom_end, window_start, slot_count, observed_prefab,
+                      native_bound, fallback_bound);
         report(runtime, line);
     }
 }
@@ -8727,28 +8759,24 @@ extern "C" void VISE_CALL game_ui_phone_item_source_request(
     using RequestFn = void (*)(void*, uint32_t, uint32_t);
     const auto original = reinterpret_cast<RequestFn>(
         g_phone_item_source_original.load(std::memory_order_acquire));
+    // Let the game's ItemSource<T> delegate run unclamped so it copies custom
+    // rows from _allContactsDataList into its window list and binds them with
+    // the real contact-row prefab (0x8C36CF96).
+    if (original)
+        original(base, start, end);
+
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     const uint64_t base_addr = reinterpret_cast<uint64_t>(base);
     if (!runtime || !base ||
         !runtime->phone_item_source_ready.load(std::memory_order_acquire) ||
         runtime->phone_disabled.load(std::memory_order_acquire) ||
-        base_addr != runtime->phone_contacts_item_source_base.load(std::memory_order_acquire)) {
-        if (original)
-            original(base, start, end);
+        base_addr != runtime->phone_contacts_item_source_base.load(std::memory_order_acquire))
         return;
-    }
 
     const uint32_t stock_count = runtime->phone_contacts_stock_count.load(std::memory_order_acquire);
     const uint32_t total_count = runtime->phone_contacts_total_count.load(std::memory_order_acquire);
-    if (stock_count == 0u || total_count <= stock_count || !runtime->game.phone_item_source_bind) {
-        if (original)
-            original(base, start, end);
+    if (stock_count == 0u || total_count <= stock_count || !runtime->game.phone_item_source_bind)
         return;
-    }
-
-    const uint32_t stock_end = std::min(end, stock_count);
-    if (original && start < stock_end)
-        original(base, start, stock_end);
 
     PhoneItemSourceBindCall bind_call{runtime, base_addr, start, end, stock_count, total_count};
     phone_detour_report(*runtime, invoke_guarded(phone_item_source_bind_checked, &bind_call),
