@@ -198,9 +198,11 @@ If a launcher passes a top-level runner or launcher folder instead of the exact 
 ### Install Manifest & Backup Guarantees
 
 - Copies `xinput1_4.dll`, `vise_core.dll`, `vise-bundle.json`, `profiles/`, `plugins/`, `scripts/`, `tools/`, and prepares `mods/` + `mods/stream/`.
-- Backs up a pre-existing non-VISE `xinput1_4.dll` once to `xinput1_4.dll.pre-vise.bak` (never overwrites an existing backup) and restores it on `/uninstall`.
+- Backs up a non-VISE `xinput1_4.dll` to `xinput1_4.dll.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name holds a different file, and never overwrites an existing backup. `/uninstall` restores `.pre-vise.bak`, unless the current `xinput1_4.dll` is no longer the one VISE installed, in which case it is kept.
+- Keeps scripts you edited, on upgrade and on `/uninstall`. A script that differs from the bundle and has no install record is copied to `<name>.pre-vise.bak` before an upgrade replaces it.
+- Leaves plugins and scripts in `.disabled/` disabled, and updates them there.
 - Preserves `vise.ini`, `plugins/vise-menu-settings.json`, `plugins/vise-mnk.ini`, custom mods, and custom scripts.
-- Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
+- Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`, with a SHA-256 per installed file in `file_hashes`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
 
 For read-only health checks, plugin/script inventories, and log diagnostics in JSON, launchers can also invoke `tools/vise-manage.py doctor --target "<dir>" --json` (see [`docs/installer-cli.md`](installer-cli.md)).
 

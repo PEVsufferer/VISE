@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
+
 ---
 
 ## [0.4.0] - 2026-12-11
