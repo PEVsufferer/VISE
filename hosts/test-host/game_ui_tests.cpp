@@ -71,6 +71,7 @@ struct Fake {
     uint64_t allocated_size = 0u;
     std::string prompt_text;
     int create_calls = 0;
+    std::array<uint8_t, 16> texture_desc{}; // the description of the last texture asked for
     bool refuse_texture = false; // the game makes no texture (no memory for one)
     int register_calls = 0;
     int remove_calls = 0;
@@ -205,7 +206,7 @@ void* g_dict_vtable[1] = {reinterpret_cast<void*>(&fake_dict_dtor)};
 
 void* fake_create_texture(
     uint64_t,
-    const void*,
+    const void* desc,
     uint32_t,
     uint32_t,
     const void*,
@@ -216,6 +217,8 @@ void* fake_create_texture(
     void*)
 {
     ++g_fake.create_calls;
+    // The game reads the description's first 14 bytes; keep 16 to see its padding.
+    std::memcpy(g_fake.texture_desc.data(), desc, g_fake.texture_desc.size());
     if (g_fake.refuse_texture)
         return nullptr;
     g_fake.texture.fill(0);
@@ -1125,6 +1128,12 @@ bool test_picture_insertion()
     CHECK(key == game_ui_picture_key("vise_test_quadrants"));
     CHECK(g_fake.create_calls == 1);
     CHECK(g_fake.register_calls == 1);
+    // 2x2 RGBA8, and every byte the game reads past the known fields is zero:
+    // left unwritten, +0xD bit 1 makes the game refuse the texture.
+    CHECK(g_fake.texture_desc[0] == 2u && g_fake.texture_desc[2] == 2u);
+    CHECK(g_fake.texture_desc[7] == 0x1Cu);
+    for (std::size_t at = 0xBu; at < g_fake.texture_desc.size(); ++at)
+        CHECK(g_fake.texture_desc[at] == 0u);
 
     uint64_t again = 0u;
     CHECK(api->picture_load(api->ctx, "vise_game_ui_quadrants.png", "vise_test_quadrants",

@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -2215,6 +2216,10 @@ vise_status_t hud_poll_impl(
 
 namespace {
 
+// The game's texture description. The game reads 14 bytes of it: its check
+// (0x2478140) tests +0xB to +0xD, and the texture copies +0 to +0xD. Every
+// byte past `unk10` must be written: left as stack leftovers, a set bit 1 of
+// +0xD makes the game refuse every RGBA8 texture.
 struct TextureDescBytes {
     uint16_t width = 0u;
     uint16_t height = 0u;
@@ -2224,7 +2229,13 @@ struct TextureDescBytes {
     uint8_t unk8 = 0xFFu;
     uint8_t unk9 = 0u;
     uint8_t unk10 = 1u;
+    uint8_t unk11 = 0u;
+    uint8_t flags12 = 0u;
+    uint8_t flags13 = 0u; // bit 1 set: kept to a few formats (not RGBA8)
+    uint8_t reserved14[2]{};
 };
+static_assert(sizeof(TextureDescBytes) == 16u, "the game reads 14 bytes of a texture description");
+static_assert(offsetof(TextureDescBytes, flags13) == 0xDu, "the game's flags byte sits at +0xD");
 
 struct TextureSourceBytes {
     const void* pixels = nullptr;
