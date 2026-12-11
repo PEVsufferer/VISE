@@ -177,11 +177,10 @@ typedef struct vise_gameui_api_v1 {
         const char* body);
     vise_status_t (VISE_CALL* page_poll)(void* ctx, uint64_t handle, int32_t* out_slot);
 
-    /* Phone surfaces: wallpaper and one home-grid app are implemented; the
-     * other phone surfaces are not. app_add returns a synthetic id tracked by
-     * this table and lands at the phone's next grid fill (the call allocates
-     * only inside the script's own fill window). wallpaper_set keeps the key
-     * and re-applies it at each phone open. */
+    /* Home-grid apps require a nonzero icon key. app_add allocates a synthetic
+     * id and inserts the tile during the title's grid fill. When the home is
+     * closed, it returns VISE_ERR_UNAVAILABLE with the queued id in out_id.
+     * wallpaper_set keeps the key and re-applies it at each phone open. */
     vise_status_t (VISE_CALL* phone_app_add)(
         void* ctx,
         const char* name,
@@ -338,6 +337,9 @@ typedef struct vise_gameui_api_v1 {
         uint32_t* out_id);
     vise_status_t (VISE_CALL* phone_contact_remove)(void* ctx, uint32_t id);
     vise_status_t (VISE_CALL* phone_contact_poll)(void* ctx, uint32_t id, uint32_t* out_called_id);
+
+    // Consume one home-grid launch. Returns zero when no launch is pending.
+    vise_status_t (VISE_CALL* phone_app_poll)(void* ctx, uint32_t id, uint32_t* out_opened_id);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

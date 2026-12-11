@@ -3579,6 +3579,8 @@ private:
             vise::core::InlineHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
             vise::core::InlineHook asset_override_hook{};
+            vise::core::NearHook picture_ready_hook{};
+            vise::core::NearHook picture_size_hook{};
             vise::core::InlineHook pause_parse_hook{};
             vise::core::InlineHook pause_attach_hook{};
             vise::core::InlineHook pause_send_hook{};
@@ -3590,6 +3592,7 @@ private:
             vise::core::NearHook phone_field_hook{};
             vise::core::NearHook phone_cleared_hook{};
             vise::core::NearHook phone_text_hook{};
+            vise::core::NearHook phone_event_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -3743,29 +3746,39 @@ private:
                                    (g_game_ui.settings_ready ? "ready" : "unavailable"));
 
             if (g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
-                // 15, not 16: one more byte splits `mov r14, r9`, r14 stays
-                // unset and the resolver faults reading through it.
                 constexpr std::array<uint8_t, 15> asset_prologue = {
                     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
                     0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1,
                 };
+                constexpr std::array<uint8_t, 19> ready_prologue = {
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
+                    0x53, 0x48, 0x83, 0xEC, 0x30, 0x4C, 0x8B, 0x79, 0x08,
+                };
+                constexpr std::array<uint8_t, 14> size_prologue = {
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7,
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85,
+                };
+                const auto at = [matched_base](uint32_t rva) {
+                    return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
+                };
+                auto& originals = vise::core::game_ui_picture_trampolines();
                 std::string hook_error;
-                std::atomic<void*> asset_trampoline{nullptr};
                 const bool asset_ok = asset_override_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x4037A10u)),
+                    at(0x4037A10u),
                     reinterpret_cast<void*>(&vise::core::game_ui_asset_override),
-                    asset_prologue, asset_prologue.size(), &hook_error, &asset_trampoline);
-                if (asset_ok) {
-                    // Asset lookup only. The ready/natural-size gate hooks are
-                    // needed for picture-sized elements; the wallpaper is
-                    // screen-sized, and those hooks faulted at boot.
-                    vise::core::game_ui_override_hook_install(asset_trampoline.load(), nullptr,
-                                                              nullptr);
-                    override_ok = true;
+                    asset_prologue, asset_prologue.size(), &hook_error, &originals.asset);
+                const bool ready_ok = asset_ok && picture_ready_hook.install(
+                    at(0x13B8A20u), reinterpret_cast<void*>(&vise::core::game_ui_picture_ready),
+                    nullptr, ready_prologue, 6u, &hook_error, &originals.ready);
+                override_ok = ready_ok && picture_size_hook.install(
+                    at(0x15BE960u), reinterpret_cast<void*>(&vise::core::game_ui_picture_size),
+                    nullptr, size_prologue, 5u, &hook_error, &originals.size);
+                if (override_ok) {
                     log(VISE_LOG_INFO,
-                        "game ui: picture asset override installed (gate off)");
+                        "game ui: picture asset override and image gates installed");
                 } else {
+                    (void)picture_ready_hook.uninstall();
+                    (void)asset_override_hook.uninstall();
                     log(VISE_LOG_WARN,
                         "game ui: picture asset override not installed: " + hook_error);
                 }
@@ -3890,6 +3903,21 @@ private:
                 }
             }
             vise::core::game_ui_set_phone_ready(g_game_ui, phone_ok);
+            bool phone_events_ok = false;
+            if (phone_ok && g_game_ui.phone_event_symbols_ok && text_hook_ok) {
+                constexpr std::array<uint8_t, 11> peek_prologue = {
+                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2, 0x74, 0x1D,
+                };
+                std::string hook_error;
+                phone_events_ok = phone_event_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x44D1130u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_event_peek),
+                    nullptr, peek_prologue, 6u, &hook_error,
+                    &vise::core::game_ui_phone_event_original());
+                if (!phone_events_ok)
+                    log(VISE_LOG_WARN, "game ui: phone event hook not installed: " + hook_error);
+            }
+            vise::core::game_ui_set_phone_events_ready(g_game_ui, phone_events_ok);
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));

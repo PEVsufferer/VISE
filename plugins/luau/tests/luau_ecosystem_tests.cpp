@@ -109,7 +109,9 @@ struct Logs {
 struct Host {
     Logs logs;
     OfflineModule module{luau_plugin_path};
-    Core core{Logs::write, &logs};
+    Core core;
+
+    explicit Host(bool overlay_enabled = true) : core(Logs::write, &logs, overlay_enabled) {}
     Core::Plugin plugin{core};
     vise_plugin_entry_fn init = module.symbol<vise_plugin_entry_fn>("vise_plugin_init");
     vise_plugin_shutdown_fn shutdown =
@@ -6970,6 +6972,155 @@ bool error_messages_tests()
     return true;
 }
 
+bool phone_home_apps_tests()
+{
+    struct PhoneHome {
+        uint32_t launches = 0u;
+        bool present = false;
+        bool supported = false;
+        unsigned pictures = 0u;
+    } phone;
+    constexpr uint64_t icon_key = 0xF123456789ABCDEFull;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &phone;
+    bridge.status = [](void* ctx, const char** out) -> vise_status_t {
+        *out = static_cast<PhoneHome*>(ctx)->supported ? "phone_app_events=ready"
+                                                     : "phone_app_events=not_supported";
+        return VISE_OK;
+    };
+    bridge.picture_load = [](void* ctx, const char* path, const char*, uint64_t* out) -> vise_status_t {
+        ++static_cast<PhoneHome*>(ctx)->pictures;
+        if (std::strcmp(path, "icons/eats.png") != 0)
+            return VISE_ERR_NOT_FOUND;
+        *out = icon_key;
+        return VISE_OK;
+    };
+    bridge.phone_app_add = [](void* ctx, const char* name, const char* label, uint64_t key,
+                              uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<PhoneHome*>(ctx);
+        if (std::strcmp(name, "eats") != 0 || !label || std::strcmp(label, "ViceEats") != 0 ||
+            key != icon_key)
+            return VISE_ERR_INVALID_ARG;
+        state.present = true;
+        *out = 19u;
+        return VISE_ERR_UNAVAILABLE; // id assigned while the phone is closed
+    };
+    bridge.phone_app_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& state = *static_cast<PhoneHome*>(ctx);
+        if (id != 19u || !state.present)
+            return VISE_ERR_NOT_FOUND;
+        state.present = false;
+        state.launches = 0u;
+        return VISE_OK;
+    };
+    bridge.phone_app_poll = [](void* ctx, uint32_t id, uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<PhoneHome*>(ctx);
+        if (id != 19u || !state.present)
+            return VISE_ERR_NOT_FOUND;
+        *out = state.launches != 0u ? id : 0u;
+        if (*out != 0u)
+            --state.launches;
+        return VISE_OK;
+    };
+
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("phone-home-apps");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+    for (const char* name : {"game_ui", "game_ui_native", "phone_app", "prompt_helpers",
+                             "list_menu_helpers"}) {
+        std::string source;
+        const auto path = std::string(name) + ".luau";
+        CHECK(read_file_text(lib / path, source));
+        CHECK(dir.write(("lib/" + path).c_str(), source));
+    }
+    CHECK(dir.write("phone-home.luau", R"lua(
+        local GameUI = require("game_ui")
+        local PhoneApp = require("phone_app")
+        local phase = 0
+        local launches = 0
+        vise.on_tick(function()
+            phase += 1
+            GameUI.update()
+            if phase == 1 then
+                assert(GameUI.capabilities.phone_app_events == false)
+                local unavailable, why = GameUI.phone.app({
+                    id = "eats", icon_path = "icons/eats.png", on_open = function() end,
+                })
+                assert(unavailable == nil and why == "not_supported")
+                vise.log("PHONE_APP_UNSUPPORTED")
+            elseif phase == 2 then
+                assert(GameUI.capabilities.phone_app_events == "native")
+                assert(GameUI.phone.app({ id = "eats" }) == nil)
+                assert(GameUI.phone.app({ id = "eats", icon_path = "icons/missing.png" }) == nil)
+                assert(PhoneApp.register_home({
+                    id = "eats", label = "ViceEats", icon_path = "icons/eats.png",
+                    on_open = function(id)
+                        launches += 1
+                        assert(id == 19)
+                        assert(GameUI.phone.remove("app", id))
+                    end,
+                }) == 19)
+                assert(vise.gameui.phone.app_poll(19) == 0)
+                vise.log("PHONE_APP_QUEUED")
+            elseif phase == 3 then
+                assert(launches == 1)
+                assert(vise.gameui.phone.app_poll(19) == false)
+                assert(GameUI.phone.app({
+                    id = "eats", label = "ViceEats", icon_key = "0xF123456789ABCDEF",
+                    on_open = function()
+                        launches += 1
+                    end,
+                }) == 19)
+                vise.log("PHONE_APP_REPLACED")
+            elseif phase == 4 then
+                assert(launches == 1)
+                GameUI.close_all()
+                assert(vise.gameui.phone.app_poll(19) == false)
+                vise.log("PHONE_APP_CLOSED")
+            end
+        end)
+    )lua"));
+
+    {
+        Host legacy_host(false);
+        CHECK(legacy_host.start() && legacy_host.set_gameui_bridge != nullptr);
+        auto legacy = bridge;
+        legacy.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_app_poll));
+        CHECK(legacy_host.set_gameui_bridge(&legacy) == VISE_OK);
+        CHECK(legacy_host.queue(R"lua(
+            local opened, why = vise.gameui.phone.app_poll(19)
+            assert(opened == false and why == "not_supported")
+            vise.log("PHONE_APP_LEGACY")
+        )lua") == VISE_OK);
+        CHECK(legacy_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(legacy_host.logs, "PHONE_APP_LEGACY"));
+        legacy_host.plugin.stop();
+    }
+    Host host(false);
+    CHECK(host.start() && host.set_gameui_bridge != nullptr);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int i = 0; i < 4 && !has_info(host.logs, "PHONE_APP_UNSUPPORTED"); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_UNSUPPORTED") && phone.pictures == 0u);
+    phone.supported = true;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_QUEUED") && phone.present && phone.pictures == 2u);
+    phone.launches = 1u;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_REPLACED") && phone.present && phone.launches == 0u);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_CLOSED") && !phone.present);
+    host.plugin.stop();
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    return true;
+}
+
 bool phone_contacts_tests()
 {
     struct Contacts {
@@ -7629,6 +7780,8 @@ int main(int argc, char** argv)
         return phone_canvas_tests() ? 0 : 1;
     if (scenario == "phone_contacts")
         return phone_contacts_tests() ? 0 : 1;
+    if (scenario == "phone_home_apps")
+        return phone_home_apps_tests() ? 0 : 1;
     if (scenario == "ui_kit")
         return ui_kit_tests() ? 0 : 1;
     if (scenario == "gameui_atlas")
