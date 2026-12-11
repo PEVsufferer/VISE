@@ -31,7 +31,8 @@
 //     writes the game's own words of the label (in the language the game
 //     shows, words set by a mod left out) into `out` with a NUL, and returns
 //     their length in bytes; 0 when the label is not loaded, is no plain text
-//     entry, or its words do not fit `size` (at most text_label_max bytes).
+//     entry, or its words do not fit `size` (at most text_label_max bytes);
+//     a size below 1 is refused with VISE_ERR_INVALID_ARG.
 // Words stay until a script clears them or the game exits, whichever script
 // set them: a script clears its own.
 

@@ -174,7 +174,7 @@ bool shown(const Result& result);
 struct GetResult {
     vise_status_t status = VISE_OK;
     int length = -1;
-    std::string words;
+    std::string words{};
 };
 
 GetResult get_label(TextLabelsNative& native, uint32_t label, int32_t size)

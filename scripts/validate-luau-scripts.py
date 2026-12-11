@@ -319,6 +319,11 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
 }
 
+# `buf` arguments a native writes into: these take a buffer, never a `str` in its place.
+VISE_BUILTIN_OUT_BUFFERS: dict[str, frozenset[int]] = {
+    "VISE::_GET_TEXT_LABEL": frozenset({1}),
+}
+
 # Exact 64-bit hashes for VISE's built-in natives (hud_hint.hpp, interaction_text.hpp, text_labels.hpp,
 # text_messages.hpp, outfit_collections.hpp, vehicle_create.hpp, timecycle_vars.hpp).
 VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
@@ -400,11 +405,15 @@ def normalize_signature(sig: str) -> str:
     return fold(args) + "->" + fold(rets)
 
 
-def vise_builtin_signature_matches(expected: str, actual: str) -> bool:
-    """True for `expected` itself, and for `str` in place of any of its `buf` arguments.
+def vise_builtin_signature_matches(
+    expected: str, actual: str, out_args: frozenset[int] = frozenset()
+) -> bool:
+    """True for `expected` itself, and for `str` in place of any of its `buf` arguments
+    except those at the positions in `out_args`.
 
-    Every `buf` argument of a VISE native is NUL-terminated text. A `str` argument passes
-    the same thing: the runtime copies the Luau string and adds the terminator.
+    A `buf` argument the native only reads is NUL-terminated text. A `str` argument passes
+    the same thing: the runtime copies the Luau string and adds the terminator. A `buf` the
+    native writes into needs a buffer: a string's copy is too small and is not copied back.
     """
     want_args, _, want_rets = normalize_signature(expected).partition("->")
     got_args, _, got_rets = normalize_signature(actual).partition("->")
@@ -413,7 +422,8 @@ def vise_builtin_signature_matches(expected: str, actual: str) -> bool:
     want = want_args.split(",") if want_args else []
     got = got_args.split(",") if got_args else []
     return len(want) == len(got) and all(
-        g == w or (w == "buf" and g == "str") for w, g in zip(want, got)
+        g == w or (w == "buf" and g == "str" and i not in out_args)
+        for i, (w, g) in enumerate(zip(want, got))
     )
 
 
@@ -443,7 +453,9 @@ def vise_builtin_diagnostic(
                 f"{', '.join(sorted(VISE_BUILTIN_NATIVES))}.{hint}"
             ),
         )
-    if luau_sig is not None and not vise_builtin_signature_matches(expected, luau_sig):
+    if luau_sig is not None and not vise_builtin_signature_matches(
+        expected, luau_sig, VISE_BUILTIN_OUT_BUFFERS.get(name, frozenset())
+    ):
         return Diagnostic(
             file=file_label,
             line=line,

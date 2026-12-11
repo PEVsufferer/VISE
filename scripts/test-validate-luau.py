@@ -73,6 +73,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_INTERACTION_PROMPT_TEXT", "i32,buffer->", id, text)
             pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,buf->b", label, words)
             pcall(vise.native.call, "VISE::_CLEAR_TEXT_LABEL", "u32->bool", label)
+            pcall(vise.native.call, "VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", label, out, 256)
             pcall(vise.native.resolve, "VISE::_SHOW_HINT")
             -- Text arguments take a Luau string through `str` in place of a `buf`.
             pcall(vise.native.call, "VISE::_SHOW_HINT", "str,string,f32,u32,u32,u32,u32->i32", "Title", "Body", 5, 0, 0, 0, 0)
@@ -87,7 +88,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         """
         diags, _, names_checked = self._validate(src)
         self.assertEqual(diags, [])
-        self.assertEqual(names_checked, 15)
+        self.assertEqual(names_checked, 16)
 
     def test_vise_natives_flag_wrong_signature_and_unknown_name(self) -> None:
         src = """
@@ -97,6 +98,8 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_PROMPT_TEXT", "i32,buf->", id, text)
             pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,buf->", label, words)
             pcall(vise.native.call, "VISE::_CLEAR_TEXT_LABEL", "str->b", "Order")
+            -- The getter writes into its buffer: a string cannot take its place.
+            pcall(vise.native.call, "VISE::_GET_TEXT_LABEL", "u32,str,i32->i32", label, "", 256)
             pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "u64->b", collection)
             pcall(vise.native.call, "VISE::_CREATE_VEHICLE", "u64,f32,f32,f32,f32->b", model, x, y, z, heading)
             pcall(vise.native.call, "VISE::_SET_TIMECYCLE_VAR_OVERRIDE", "u32,f32->", var, 0)
@@ -111,6 +114,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 ("unknown-native-name", "VISE::_SET_PROMPT_TEXT"),
                 ("vise-native-signature", "VISE::_SET_TEXT_LABEL"),
                 ("vise-native-signature", "VISE::_CLEAR_TEXT_LABEL"),
+                ("vise-native-signature", "VISE::_GET_TEXT_LABEL"),
                 ("vise-native-signature", "VISE::_LOAD_OUTFIT_COLLECTION"),
                 ("vise-native-signature", "VISE::_CREATE_VEHICLE"),
                 ("vise-native-signature", "VISE::_SET_TIMECYCLE_VAR_OVERRIDE"),
