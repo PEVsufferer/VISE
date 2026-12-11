@@ -48,7 +48,8 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
                                         const uint8_t* image_begin,
                                         const uint8_t* image_end,
                                         uint64_t expected_hash,
-                                        uint64_t& out_hash) noexcept;
+                                        uint64_t& out_hash,
+                                        const uint8_t* function_end = nullptr) noexcept;
 
 // Span + RVA convenience overload of extract_gta6_native_hash_from_stub.
 bool extract_gta6_native_hash_from_stub(std::span<const uint8_t> image_bytes,

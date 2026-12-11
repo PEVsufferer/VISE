@@ -69,7 +69,8 @@ function Pause.row(spec: any): Row
     if r.kind == nil then
         if type(second) == "function" then
             r.kind, r.on_select = "action", second
-        elseif type(second) == "table" and getmetatable(second) == Pause then
+        elseif type(second) == "table" and (getmetatable(second) == Pause or type(second._opened) == "function") then
+            -- a menu, or any other kit screen (a page, an alert)
             r.kind, r.menu = "submenu", second
         elseif r.menu ~= nil then
             r.kind = "submenu"
@@ -84,7 +85,9 @@ function Pause.row(spec: any): Row
     elseif r.kind == "slider" then
         r.min = r.min or 0
         r.max = r.max or 1
-        r.step = r.step or ((r.max - r.min) / 10)
+        if not (type(r.step) == "number" and r.step > 0) then
+            r.step = (r.max - r.min) / 10 -- 0 for a fixed range: such a slider never moves
+        end
         r.value = math.clamp(r.value or r.min, r.min, r.max)
     elseif r.kind == "toggle" then
         r.value = r.value == true
@@ -353,6 +356,9 @@ function Pause:_change(r: Row, dir: number)
     end
     if r.kind == "slider" then
         local step = r.step
+        if not (step > 0) then
+            return -- a fixed range (or no step): nothing to change, and no 0 / 0
+        end
         local v = math.clamp(r.value + step * dir, r.min, r.max)
         v = math.floor((v - r.min) / step + 0.5) * step + r.min
         v = math.clamp(v, r.min, r.max)

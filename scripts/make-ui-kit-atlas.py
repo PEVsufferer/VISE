@@ -83,6 +83,9 @@ gdi.DeleteObject.argtypes = [wt.HANDLE]
 gdi.DeleteDC.argtypes = [wt.HANDLE]
 gdi.CreateCompatibleDC.argtypes = [wt.HANDLE]
 gdi.AddFontResourceExW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.c_void_p]
+gdi.TextOutW.restype = wt.BOOL
+gdi.GdiFlush.restype = wt.BOOL
+gdi.GdiFlush.argtypes = []
 
 
 def png(path: str, w: int, h: int, rgba: bytearray) -> None:
@@ -155,8 +158,16 @@ def add_buttons(at: Atlas, path: str, here: str) -> dict[str, tuple[int, int, in
     for name, number in BUTTONS.items():
         export = f"platform_xbsx.input_icons.Main_Button_{number}"
         if export not in exports:
-            sys.exit(f"{path} has no {export}")
-        w, h, px = icons_swf.render(path, export, BUTTON_PX / 1280.0, pad=1)
+            # As kit_atlas.cpp does: the kit keeps its stand-in for this button.
+            print(f"note: {path} has no {export}", file=sys.stderr)
+            continue
+        try:
+            w, h, px = icons_swf.render(path, export, BUTTON_PX / 1280.0, pad=1)
+        except ValueError as e:
+            print(f"note: {export} not drawn: {e}", file=sys.stderr)
+            continue
+        if w < 3 or h < 3:
+            continue
         x0, y0 = at.place(w, h)
         for y in range(h):
             for x in range(w):
@@ -292,50 +303,67 @@ def gdi_font(path: str, face: str, size: int, weight: int, chars: list[int],
              squeeze: float = 1.0) -> tuple:
     """squeeze < 1 asks GDI for narrower glyphs (the kit's stand-in condensed faces)."""
     hdc = gdi.CreateCompatibleDC(None)
-    width = 0
-    if squeeze != 1.0:
-        probe = gdi.CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face)
-        gdi.SelectObject(hdc, probe)
-        ptm = TEXTMETRICW()
-        gdi.GetTextMetricsW(hdc, ctypes.byref(ptm))
-        width = max(1, int(round(ptm.tmAveCharWidth * squeeze)))
-        gdi.DeleteObject(probe)
-    font = gdi.CreateFontW(-size, width, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face)
-    gdi.SelectObject(hdc, font)
-    got = ctypes.create_unicode_buffer(64)
-    gdi.GetTextFaceW(hdc, 64, got)
-    if got.value.lower() != face.lower():
-        sys.exit(f"GDI picked {got.value!r}, not {face!r}: check --face")
-    tm = TEXTMETRICW()
-    gdi.GetTextMetricsW(hdc, ctypes.byref(tm))
-    cell_h = tm.tmHeight + PAD * 2
-    bw, bh = W, cell_h
-    bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0)
-    bits = ctypes.c_void_p()
-    dib = gdi.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    gdi.SelectObject(hdc, dib)
-    gdi.SetTextColor(hdc, 0x00FFFFFF)
-    gdi.SetBkMode(hdc, 1)
-    out = []
-    for code in chars:
-        abc = ABC()
-        if not gdi.GetCharABCWidthsW(hdc, code, code, ctypes.byref(abc)):
-            continue
-        a, b, c = abc.abcA, abc.abcB, abc.abcC
-        gw = (b if code != 32 else 1) + PAD * 2
-        ctypes.memset(bits, 0, bw * bh * 4)
-        gdi.TextOutW(hdc, PAD - a, PAD, chr(code), 1)
-        buf = ctypes.string_at(bits, bw * bh * 4)
-        alpha = bytearray(gw * cell_h)
-        for y in range(cell_h):
-            for x in range(gw):
-                i = (y * bw + x) * 4
-                alpha[y * gw + x] = max(buf[i], buf[i + 1], buf[i + 2])
-        out.append((code, gw, cell_h, a - PAD, a + b + c, bytes(alpha)))
-    gdi.DeleteObject(dib)
-    gdi.DeleteObject(font)
-    gdi.DeleteDC(hdc)
-    return tm.tmAscent, tm.tmDescent, tm.tmHeight + tm.tmExternalLeading, out
+    made = []  # objects to delete once nothing selects them
+    first_font = None  # the DC's own font and bitmap, put back before the deletes
+    first_bitmap = None
+    try:
+        width = 0
+        if squeeze != 1.0:
+            probe = gdi.CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face)
+            made.append(probe)
+            first_font = gdi.SelectObject(hdc, probe)
+            ptm = TEXTMETRICW()
+            gdi.GetTextMetricsW(hdc, ctypes.byref(ptm))
+            width = max(1, int(round(ptm.tmAveCharWidth * squeeze)))
+        font = gdi.CreateFontW(-size, width, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face)
+        made.append(font)
+        previous = gdi.SelectObject(hdc, font)
+        if first_font is None:
+            first_font = previous
+        got = ctypes.create_unicode_buffer(64)
+        gdi.GetTextFaceW(hdc, 64, got)
+        if got.value.lower() != face.lower():
+            sys.exit(f"GDI picked {got.value!r}, not {face!r}: check --face")
+        tm = TEXTMETRICW()
+        gdi.GetTextMetricsW(hdc, ctypes.byref(tm))
+        cell_h = tm.tmHeight + PAD * 2
+        bw, bh = W, cell_h
+        bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0)
+        bits = ctypes.c_void_p()
+        dib = gdi.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not dib:
+            sys.exit("GDI could not make the glyph bitmap")
+        made.append(dib)
+        first_bitmap = gdi.SelectObject(hdc, dib)
+        gdi.SetTextColor(hdc, 0x00FFFFFF)
+        gdi.SetBkMode(hdc, 1)
+        out = []
+        for code in chars:
+            abc = ABC()
+            if not gdi.GetCharABCWidthsW(hdc, code, code, ctypes.byref(abc)):
+                continue
+            a, b, c = abc.abcA, abc.abcB, abc.abcC
+            gw = (b if code != 32 else 1) + PAD * 2
+            ctypes.memset(bits, 0, bw * bh * 4)
+            if not gdi.TextOutW(hdc, PAD - a, PAD, chr(code), 1):
+                sys.exit(f"GDI could not draw U+{code:04X}")
+            gdi.GdiFlush()  # GDI may batch the draw: finish it before reading the DIB
+            buf = ctypes.string_at(bits, bw * bh * 4)
+            alpha = bytearray(gw * cell_h)
+            for y in range(cell_h):
+                for x in range(gw):
+                    i = (y * bw + x) * 4
+                    alpha[y * gw + x] = max(buf[i], buf[i + 1], buf[i + 2])
+            out.append((code, gw, cell_h, a - PAD, a + b + c, bytes(alpha)))
+        return tm.tmAscent, tm.tmDescent, tm.tmHeight + tm.tmExternalLeading, out
+    finally:
+        if first_bitmap:
+            gdi.SelectObject(hdc, first_bitmap)
+        if first_font:
+            gdi.SelectObject(hdc, first_font)
+        for obj in made:
+            gdi.DeleteObject(obj)
+        gdi.DeleteDC(hdc)
 
 
 def main() -> None:
@@ -344,12 +372,18 @@ def main() -> None:
         sys.exit(__doc__)
     if "--swf" in args and "--out" not in args:
         sys.exit("--swf needs --out: the game's glyphs never go in scripts/lib")
+    if "--icons" in args and "--swf" not in args:
+        sys.exit("--icons needs --swf: the game's icons never go in the shipped fallback atlas")
 
     def opt(name: str, default: str | None = None) -> str | None:
         return args[args.index(name) + 1] if name in args else default
 
     here = os.path.dirname(os.path.abspath(__file__))
     out_dir = os.path.abspath(opt("--out", os.path.join(here, "lib")) or "")
+    lib_dir = os.path.realpath(os.path.join(here, "lib"))
+    if "--swf" in args and os.path.normcase(os.path.realpath(out_dir)) == os.path.normcase(lib_dir):
+        sys.exit("--out may not be scripts/lib: the bundles collect it, and the game's "
+                 "pixels are never shipped")
     chars = list(range(FIRST, LAST + 1)) + [ord(c) for c in EXTRA]
     at = Atlas()
     shapes = add_shapes(at)
@@ -398,7 +432,7 @@ def main() -> None:
                 fonts.append(place_font(at, fname, size, asc, desc, line, bitmaps))
         label = f"{face} (Apache License 2.0; see docs/ui/kit.md)"
         tag = ""
-    used = at.y + at.row + 1
+    used = at.y + at.row  # rows 0 .. used-1 hold pixels
     height = 256
     while height < used:
         height *= 2

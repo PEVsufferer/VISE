@@ -92,7 +92,8 @@ How the two files are reached (GTA VI 1.0.2.1):
   built.
 - The game's own look-up finds no file in these archives by name, so VISE opens their files by
   place (the call the game's open makes once it has found a file) and takes the smallest Scaleform
-  movie (a file starting `GFX`, `CFX`, `FWS` or `CWS`): the Latin font library in the font archive,
+  uncompressed movie (a file starting `GFX` or `FWS`; packed `CFX` and `CWS` ones are skipped, as
+  VISE does not unpack them): the Latin font library in the font archive,
   the button movie in the other. The log lists what each place held:
   `game ui atlas: read gfxfontlib_efigs.gfx by its place in scaleform_fontlib.rpf (0: 5377451 GFX, ...)`.
 - If a file could not be read, `game_atlas` answers `nil, reason` and the log has one
@@ -107,11 +108,13 @@ vise.gameui.game_atlas() -> atlas | nil, reason
 - `nil, "building"` while it runs; call again on a later tick.
 - `atlas = { key, name, hash, width, height, fonts, shapes, icons }`: `fonts` is a list of
   `{ face, size, line, ascent, descent, pad, cap_top, cap, glyphs }` with `glyphs` flat, seven numbers
-  a glyph (`code, x, y, w, h, xoff, advance`); `shapes` and `icons` map names to `{ x, y, w, h }`.
+  a glyph (`code, x, y, w, h, xoff, advance`); `shapes` and `icons` map names to `{ x, y, w, h }`
+  arrays (`r[1]` is x, `r[4]` is h; there are no named fields).
   This is the same layout as `lib/ui_kit_font.luau`.
 - `nil, reason` when it cannot be built this session; the same answer comes back on every call. A
-  missing archive is asked for again every so often for a while, since the game opens some archives
-  only when it needs them.
+  missing archive (`"not_found"` from C) is asked for again every so often for a while, since the game
+  opens some archives only when it needs them: a call 10 seconds or more after a failed try tries
+  again, up to 60 tries (about ten minutes).
 - The atlas picture belongs to VISE: `picture_release` refuses it.
 - The pixels and tables are the same as `scripts/make-ui-kit-atlas.py --swf --icons` makes from the
   same files; `py -I scripts/test-swf-raster.py --atlas <fontlib> <icons>` checks that.
@@ -133,8 +136,15 @@ vise.gameui.texture_set_release(key) -> true | false, reason
 - VISE holds a set it asked for until `texture_set_release`, and gives back every hold when it
   unloads. A set the game had loaded already is not held: release then answers `false, "not_found"`.
 - At most 32 sets are held at once (`nil, "out_of_memory"` past that).
-- `texture_set` answers `nil, reason` and `texture_set_release` `false, reason`, with these
-  reasons: `"not_found"`: no set by that key. `"invalid_arg"`: a zero key, or a picture VISE added
-  (`picture_load`, the kit atlas). `"unavailable"`: called off the game thread.
-  `"not_supported"`: this game build's loader did not match what VISE checks for.
-  `"internal"`: a call into the game faulted; texture sets stay off until the game restarts.
+- A key that is not a non-zero 64-bit key (zero, negative, past 64 bits, text after the number)
+  gets `nil` (`texture_set`) or `false` (`texture_set_release`) and the reason
+  `"key must be a non-zero 64-bit key (number or 0x string)"`; nothing is asked of the game.
+- `texture_set` answers `nil, reason` with these reasons: `"not_found"`: no set by that key.
+  `"invalid_arg"`: a picture VISE added (`picture_load`, the kit atlas). `"unavailable"`: called off
+  the game thread, or VISE is unloading. `"not_supported"`: this game build's loader did not match
+  what VISE checks for. `"internal"`: a call into the game faulted; texture sets stay off until the
+  game restarts.
+- `texture_set_release` answers `false, reason`: `"not_found"`: this script holds no set by that key
+  (a picture VISE added included). `"unavailable"`: called off the game thread. `"internal"`: the
+  game call faulted, or was not made (the hold stays and is given back when VISE unloads).
+  When two scripts asked for one set, the game's hold goes back when the last of them releases it.

@@ -344,7 +344,7 @@ jobs:check(1)
 | `UI.bar(x, y, w, fraction, opts?)` | a meter, drawn now (call it from a `UI.hud` function) | `label`, `value`, `color`, `height`; returns its height |
 | `UI.timer(seconds, opts?)` | a countdown; its time turns pink near the end | `label`, `anchor` (`"top"`), `warn` (10 s), `on_done`; `:set(s)`, `:pause()`, `:resume()`, `.left` |
 | `UI.objective(text, opts?)` | a line on a dark band near the bottom; `**words**` in pink; fades out after its time | `time` (8 s, `math.huge` keeps it), `bottom`; `:set(text, time?)`, `:showing()` |
-| `UI.hold(action, label, opts?)` | "hold a button" in the hints' look, a pink bar filling while it is held | `time` (1 s), `on_done` (once a hold), `block` (keeps the game off the kit's menu buttons while it shows), `right_x`, `cap_top`; `.progress` |
+| `UI.hold(action, label, opts?)` | "hold a button" in the hints' look, a pink bar filling while it is held | `time` (1 s), `on_done` (once a hold), `block` (keeps the game off the kit's menu buttons while its button is held; not while it only shows), `right_x`, `cap_top`; `.progress` |
 
 | `UI.label(target, text, opts?)` | a label over a person or car (a handle) or a place (`{ x, y, z }`): a dark box, a pink diamond at the point | `distance` (the player's distance under the words, `.detail`), `max_distance`, `height` (1.1 m over a handle), `color`; `:set(fields)` |
 | `UI.subtitles(opts?)` | lines at the bottom, one after another, the speaker's name in pink; long lines wrap | `bottom`, `max_width` (1000); `:say(speaker?, text, time?)` (time: as long as it takes to read), `:current()`, `:clear()` |
@@ -406,7 +406,7 @@ says where each one is.
 - `py scripts/ui-kit-preview.py <script> <scene.txt> <out dir> --host <vise-offline-demo.exe>`
   runs a script in the offline host and renders PNGs of its frames, with a
   scene file of keys and waits (`key F5`, `wait 0.5`, `shot name`).
-- `luau_ecosystem_tests ui_kit` (in `ctest`) drives the screens with scripted
+- `vise_luau_ecosystem_tests ui_kit` (in `ctest`: `ctest -R '^vise\.offline\.luau_ecosystem_ui_kit$'`) drives the screens with scripted
   input (rows, saving, sub-pages, pages and tabs, cards, alerts, questions, the
   game's pieces through stand-ins, the pause look) and loads every `ui_kit_`
   example.

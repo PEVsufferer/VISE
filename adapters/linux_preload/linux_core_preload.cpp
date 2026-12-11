@@ -314,13 +314,16 @@ std::vector<DiscoveredLiveHandler> discover_live_pdata_natives(uint64_t image_ba
                     c.cursor.store(idx_cur, std::memory_order_relaxed);
 
                     const uint32_t begin_rva = c.table[idx].begin_address;
-                    if (begin_rva == 0u || begin_rva >= c.image_size)
+                    const uint32_t end_rva = c.table[idx].end_address;
+                    if (begin_rva == 0u || begin_rva >= c.image_size || end_rva <= begin_rva)
                         continue;
 
                     const uint8_t* entry_ptr = c.image_begin + begin_rva;
+                    const uint8_t* function_end =
+                        end_rva < c.image_size ? c.image_begin + end_rva : c.image_end;
                     uint64_t hash = 0u;
                     if (vise::linux_preload::extract_gta6_native_hash_from_stub(
-                            entry_ptr, c.image_begin, c.image_end, 0u, hash)) {
+                            entry_ptr, c.image_begin, c.image_end, 0u, hash, function_end)) {
                         c.out_buffer[out_cur++] = DiscoveredLiveHandler{
                             hash,
                             const_cast<uint8_t*>(entry_ptr),

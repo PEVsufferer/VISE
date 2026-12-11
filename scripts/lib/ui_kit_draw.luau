@@ -346,7 +346,8 @@ local function choose()
 end
 
 -- The overlay can only draw inside its own callback: pieces are collected each
--- tick and drawn by the callback. Needs Draw.hook_overlay() at script init.
+-- tick and drawn by the callback. HUD callbacks can only be added while the
+-- script loads, so this module hooks it when it is first required (below).
 function Draw.hook_overlay()
     if state.overlay_hooked or not (vise and vise.ui and vise.ui.on_hud) then
         return
@@ -983,7 +984,9 @@ local function cut_to(cs: { number }, fi: number, font: any, max_w: number, extr
     return out
 end
 
-local function wrap_lines(text: string, fi: number, font: any, max_w: number): { { number } }
+-- `track` is the tracking in font units: a gap after every letter but a line's last.
+local function wrap_lines(text: string, fi: number, font: any, max_w: number, track: number?): { { number } }
+    local t = track or 0
     local lines = {}
     for para in string.gmatch(text .. "\n", "(.-)\n") do
         local line: { number } = {}
@@ -991,17 +994,18 @@ local function wrap_lines(text: string, fi: number, font: any, max_w: number): {
         local space = advance(fi, font, 32)
         for word in string.gmatch(para, "%S+") do
             local wc = codes(word)
-            local ww = 0
+            local ww = t * math.max(0, #wc - 1)
             for _, code in ipairs(wc) do
                 ww += advance(fi, font, code)
             end
-            if #line > 0 and lw + space + ww > max_w then
+            -- a space between words adds its advance and the gaps either side of it
+            if #line > 0 and lw + space + 2 * t + ww > max_w then
                 table.insert(lines, line)
                 line, lw = {}, 0
             end
             if #line > 0 then
                 table.insert(line, 32)
-                lw += space
+                lw += space + 2 * t
             end
             for _, code in ipairs(wc) do
                 table.insert(line, code)
@@ -1053,7 +1057,7 @@ function Draw.text(text: string, x: number, y: number, opts: TextOpts?): (number
     end
     local lines: { { number } }
     if o.wrap ~= nil then
-        lines = wrap_lines(text, fi, font, o.wrap / scale)
+        lines = wrap_lines(text, fi, font, o.wrap / scale, (o.tracking or 0) / scale)
     else
         lines = { codes(text) }
         if o.max_width ~= nil then
@@ -1095,5 +1099,10 @@ end
 function Draw.count(): number
     return state.count
 end
+
+-- Hooked now, while the script that requires the kit is loading: later the
+-- overlay fallback could not be hooked. It draws nothing unless that
+-- fallback is chosen.
+Draw.hook_overlay()
 
 return Draw

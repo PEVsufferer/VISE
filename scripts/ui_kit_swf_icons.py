@@ -6,7 +6,8 @@ The icons are vector art: each export is a sprite that places a few shapes
 from the player's own game install; nothing from it is stored here.
 
     list_icons(path) -> {export name: character id}
-    bounds(path, name) -> (x0, y0, x1, y1) in twips
+    bounds(path, name, scale=None) -> (x0, y0, x1, y1) in twips (lines at
+        least a pixel wide when `scale` is given, as render draws them)
     render(path, name, scale, pad=2) -> (w, h, rgba bytearray)   scale = px per twip
 
 CLI:
@@ -20,7 +21,7 @@ import sys
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ui_kit_swf_font import _Bits, _coverage  # noqa: E402
+from ui_kit_swf_font import _Bits, _cache_key, _coverage  # noqa: E402
 
 _cache = {}
 
@@ -33,6 +34,8 @@ def _tags(d, p, end):
         if ln == 63:
             ln = struct.unpack_from("<I", d, p)[0]
             p += 4
+        if p + ln > end:
+            raise ValueError("a tag runs past its file or sprite")
         yield code, p, ln
         p += ln
         if code == 0:
@@ -177,9 +180,11 @@ def _shape3(d, p, end):
 
 
 def _load(path):
-    if path in _cache:
-        return _cache[path]
-    raw = open(path, "rb").read()
+    key = _cache_key(path)
+    if key in _cache:
+        return _cache[key]
+    with open(path, "rb") as f:
+        raw = f.read()
     sig = raw[:3]
     if sig in (b"CWS", b"CFX"):
         d = zlib.decompress(raw[8:])
@@ -199,6 +204,9 @@ def _load(path):
             for c2, q2, l2 in _tags(d, q + 4, q + ln):
                 if c2 == 1:
                     break
+                if c2 in (5, 28):  # RemoveObject (character, depth) / RemoveObject2 (depth)
+                    places.pop(struct.unpack_from("<H", d, q2 + (2 if c2 == 5 else 0))[0], None)
+                    continue
                 if c2 not in (26, 70):
                     continue
                 f = d[q2]
@@ -225,11 +233,11 @@ def _load(path):
             r = q + 2
             for _ in range(cnt):
                 cid = struct.unpack_from("<H", d, r)[0]
-                e = d.index(b"\0", r + 2)
+                e = d.index(b"\0", r + 2, q + ln)  # the name ends inside the tag
                 exports[d[r + 2:e].decode("latin1")] = cid
                 r = e + 1
-    _cache[path] = (shapes, sprites, exports)
-    return _cache[path]
+    _cache[key] = (shapes, sprites, exports)
+    return _cache[key]
 
 
 def list_icons(path):
@@ -250,6 +258,8 @@ def _items(path, cid, m, cx, out):
             if c2 is not None and cx is not None:
                 c2 = ([a * b // 256 for a, b in zip(cx[0], c2[0])],
                       [a * b // 256 + c for a, b, c in zip(cx[0], c2[1], cx[1])])
+                if any(abs(v) > 1 << 40 for v in c2[0] + c2[1]):
+                    raise ValueError("the icon's colour transforms grow too large")
             _items(path, it["char"], m2, c2 if c2 is not None else cx, out)
     return out
 
@@ -259,13 +269,15 @@ def _tx(m, p):
     return (p[0] * sx + p[1] * r1 + tx, p[0] * r0 + p[1] * sy + ty)
 
 
-def bounds(path, name):
+def bounds(path, name, scale=None):
     cid = list_icons(path)[name]
     xs, ys = [], []
     for runs, m, _ in _items(path, cid, (1, 0, 0, 1, 0, 0), None, []):
         k = math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
         for r in runs:
             hw = r["lines"][r["ln"] - 1][0] * k / 2 if r["ln"] else 0
+            if r["ln"] and scale:  # render draws a line at least a pixel wide
+                hw = max(hw, 0.5 / scale)
             for p in r["pts"]:
                 x, y = _tx(m, p)
                 xs += [x - hw, x + hw]
@@ -294,7 +306,7 @@ def _stroke(pts, hw):
 
 def render(path, name, scale, pad=2):
     """The icon at `scale` pixels per twip, as straight-alpha RGBA."""
-    x0, y0, x1, y1 = bounds(path, name)
+    x0, y0, x1, y1 = bounds(path, name, scale)
     w = int(math.ceil((x1 - x0) * scale)) + pad * 2
     h = int(math.ceil((y1 - y0) * scale)) + pad * 2
     ox, oy = pad - x0 * scale, pad - y0 * scale

@@ -27,7 +27,8 @@ struct GameArchiveCalls {
     int64_t (*size)(void* user, void* archive, int64_t handle) = nullptr;
     // Bytes read (0 at the end), < 0 on an error.
     int32_t (*read)(void* user, void* archive, int64_t handle, void* buffer, int32_t count) = nullptr;
-    void (*close)(void* user, void* archive, int64_t handle) = nullptr;
+    // False when the file could not be closed (the call faulted or was not made).
+    bool (*close)(void* user, void* archive, int64_t handle) = nullptr;
     // True while the game's archive table holds this archive (it is open);
     // optional.
     bool (*listed)(void* user, void* archive) = nullptr;
@@ -52,7 +53,11 @@ bool read_game_file(const GameArchiveCalls& calls,
                     std::string& reason,
                     uint64_t max_size = game_file_max_size);
 
-// Reads the smallest Scaleform movie (a file starting GFX, CFX, FWS or CWS)
+// The archive the game has open whose name is `archive` (its last path part,
+// ASCII case ignored), or nullptr.
+void* find_game_archive(const GameArchiveCalls& calls, std::string_view archive);
+
+// Reads the smallest uncompressed Scaleform movie (a file starting GFX or FWS)
 // among `archive`'s files, opening them by their place: for an archive whose
 // files the game won't give by name. `seen` lists each place for the log
 // ("2: 3000 GFX", "4: refused").

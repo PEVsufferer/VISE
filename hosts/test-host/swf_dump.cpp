@@ -19,20 +19,31 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
 
+// False for anything that is not a readable regular file (a folder included).
 bool read_file(const char* path, std::vector<uint8_t>& out)
 {
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
         return false;
-    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    return true;
+    try {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            return false;
+        out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        return !in.bad();
+    } catch (...) {
+        out.clear();
+        return false;
+    }
 }
 
 std::vector<uint32_t> parse_codes(const std::string& text)
@@ -219,7 +230,11 @@ int atlas_command(int argc, char** argv)
         std::printf("icon %s %u %u %u %u\n", r.name.c_str(), r.x, r.y, r.w, r.h);
     std::printf("%ux%u, %zu fonts, %zu glyphs, %zu shapes, %zu icons\n", atlas.width, atlas.height,
                 atlas.fonts.size(), glyphs, atlas.shapes.size(), atlas.icons.size());
-    return write_png(argv[4], atlas.width, atlas.height, atlas.rgba) ? 0 : 1;
+    if (!write_png(argv[4], atlas.width, atlas.height, atlas.rgba)) {
+        std::fprintf(stderr, "could not write %s (does its folder exist?)\n", argv[4]);
+        return 1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -235,6 +250,6 @@ int main(int argc, char** argv)
         return exports_command(argc, argv);
     if (command == "atlas")
         return atlas_command(argc, argv);
-    std::fprintf(stderr, "usage: vise_swf_dump font|icon|exports ...\n");
+    std::fprintf(stderr, "usage: vise_swf_dump font|icon|exports|atlas ...\n");
     return 2;
 }

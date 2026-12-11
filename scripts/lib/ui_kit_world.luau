@@ -74,6 +74,7 @@ function World.band(o: { [string]: any }): (any, any)
 end
 
 local list: { [string]: any }? = nil
+local list_token: { [string]: any }? = nil -- which World.list opening shows now
 local menu: any = nil
 
 local function natives(): boolean
@@ -96,13 +97,22 @@ function World.list(o: { [string]: any }): (any, any)
     if not ok then
         return false, why
     end
-    list = o
+    -- One list shows at a time: a handle acts only while its own opening shows,
+    -- so a stale one can't close or change a newer list.
+    local token = {}
+    list, list_token = o, token
     return {
         close = function()
+            if list_token ~= token then
+                return
+            end
             menu.close()
-            list = nil
+            list, list_token = nil, nil
         end,
         set_enabled = function(_self: any, row: number, on: boolean)
+            if list_token ~= token then
+                return false
+            end
             return menu.set_enabled(row, on)
         end,
     }
@@ -124,11 +134,11 @@ function World.tick()
         local o = list
         if o ~= nil and event == "picked" then
             if not o.stay_open then
-                list = nil
+                list, list_token = nil, nil
             end
             fire(o.on_select, row, (o.rows or {})[row or 0])
         elseif o ~= nil and event == "back" then
-            list = nil
+            list, list_token = nil, nil
             fire(o.on_back)
         elseif o ~= nil and event == "blocked" then
             fire(o.on_blocked, row)

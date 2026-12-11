@@ -100,8 +100,11 @@ def place(depth, char, tx, ty):
     return tag(26, bytes([0x06]) + struct.pack("<HH", depth, char) + m.bytes())
 
 
-def swf(name):
-    sprite = struct.pack("<HH", 2, 1) + place(1, 1, 100, 100) + place(2, 3, 100, 400) + tag(1, b"") + tag(0, b"")
+def swf(name, remove_line=False):
+    sprite = struct.pack("<HH", 2, 1) + place(1, 1, 100, 100) + place(2, 3, 100, 400)
+    if remove_line:  # RemoveObject2 at depth 2 before the frame shows
+        sprite += tag(28, struct.pack("<H", 2))
+    sprite += tag(1, b"") + tag(0, b"")
     export = struct.pack("<HH", 1, 2) + name.encode() + b"\0"
     body = rect(0, 2000, 0, 2000) + struct.pack("<HH", 0x1800, 1)
     body += square() + line() + tag(39, sprite) + tag(56, export) + tag(0, b"")
@@ -127,6 +130,13 @@ def main():
         assert at(14, 32)[2] == 255 and at(14, 32)[3] > 200, at(14, 32)  # on the line
         assert at(14, 26)[3] == 0, at(14, 26)                # between them
         assert at(0, 0)[3] == 0, at(0, 0)                    # outside
+        # At 0.01 px a twip the 40-twip line is drawn a pixel wide: bounds hold it.
+        assert icons.bounds(path, name, 0.01) == (50, 100, 350, 450), icons.bounds(path, name, 0.01)
+        # A part removed before the frame shows is not drawn; the changed file
+        # is read again, not taken from the cache.
+        with open(path, "wb") as f:
+            f.write(swf(name, remove_line=True))
+        assert icons.bounds(path, name) == (100, 100, 300, 300), icons.bounds(path, name)
     print("test-ui-kit-swf-icons: ok")
     return 0
 

@@ -81,6 +81,10 @@ def compare_fonts(exe, path):
                 if wg[:5] != gg[:5]:
                     problems.append("%s: glyph %r != %r" % (tag, gg[:5], wg[:5]))
                     continue
+                if len(gg[5]) != gg[1] * gg[2] or len(wg[5]) != wg[1] * wg[2]:
+                    problems.append("%s: glyph %d has %d alpha bytes, not %d"
+                                    % (tag, wg[0], len(gg[5]), gg[1] * gg[2]))
+                    continue
                 diff = max((abs(a - b) for a, b in zip(wg[5], gg[5])), default=0)
                 worst = max(worst, diff)
                 if diff > 0:
@@ -116,6 +120,9 @@ def compare_icons(exe, path):
         gw, gh, got = dump_icon(exe, path, export, scale, 1)
         if (w, h) != (gw, gh):
             problems.append("%s: %dx%d != %dx%d" % (name, gw, gh, w, h))
+            continue
+        if len(got) != gw * gh * 4 or len(want) != w * h * 4:
+            problems.append("%s: %d RGBA bytes, not %d" % (name, len(got), gw * gh * 4))
             continue
         diff = max((abs(a - b) for a, b in zip(want, got)), default=0)
         worst = max(worst, diff)

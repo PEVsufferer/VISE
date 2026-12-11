@@ -45,6 +45,7 @@ local home = UI.pause({
         UI.action("Settings", nil, { icon = "menu_settings" }),
     },
 })
+home:open() -- or UI.open_with(home, { key = "F5" }): a screen shows once opened
 ```
 
 ## A purple page with tabs
@@ -55,11 +56,12 @@ local home = UI.pause({
 local page = UI.page({ title = "Settings", tabs = {
     { name = "Display", rows = {
         UI.toggle("Subtitles", true, nil, { desc = "Show what people say at the bottom of the screen." }),
-        UI.slider("Brightness", { min = 0, max = 10, step = 1, value = 5 }, nil, { desc = "How bright the picture is." }),
+        UI.slider("Brightness", { min = 0, max = 10, step = 1, value = 5, desc = "How bright the picture is." }),
         UI.choice("Units", { "Metric", "Imperial" }, 1, nil, { desc = "Distances in metres or feet." }),
     } },
     { name = "Audio", rows = { UI.slider("Music", { min = 0, max = 10, step = 1, value = 7 }) } },
 } })
+page:open()
 ```
 
 ## An alert

@@ -55,23 +55,28 @@ function Extras.install(UI: any)
         function w.update(self: any, _dt: number): boolean
             local n = #self.items
             local dx, dy = 0, 0
-            if Input.held("right") then
-                dx += 1
-            end
-            if Input.held("left") then
-                dx -= 1
-            end
-            if Input.held("down") then
-                dy += 1
-            end
-            if Input.held("up") then
-                dy -= 1
-            end
-            if dx == 0 and dy == 0 and Input.state.test == nil and vise.input and vise.input.pad_axis then
+            -- the stick's own angle first: as a held direction it would only be one of four
+            local stick = false
+            if Input.state.test == nil and vise.input and vise.input.pad_axis then
                 local okx, lx = pcall(vise.input.pad_axis, "LX")
                 local oky, ly = pcall(vise.input.pad_axis, "LY")
                 if okx and oky and type(lx) == "number" and type(ly) == "number" and lx * lx + ly * ly > 0.25 then
                     dx, dy = lx, -ly
+                    stick = true
+                end
+            end
+            if not stick then -- the D-pad and arrow keys
+                if Input.held("right") then
+                    dx += 1
+                end
+                if Input.held("left") then
+                    dx -= 1
+                end
+                if Input.held("down") then
+                    dy += 1
+                end
+                if Input.held("up") then
+                    dy -= 1
                 end
             end
             if n > 0 and (dx ~= 0 or dy ~= 0) then
@@ -218,16 +223,36 @@ function Extras.install(UI: any)
                 end
             end
         end
+        -- keys held as it opens (the Enter that opened it) count only once let go
+        function kb._opened(self: any)
+            self.held_at_open = nil
+        end
         function kb.update(self: any, dt: number): boolean
             self.t += dt
             -- a real keyboard: its keys type, and the menu buttons rest a moment
             -- (Enter, Backspace, Space and F are menu buttons too)
             local inp = vise.input
             if inp ~= nil and inp.just_pressed ~= nil and inp.is_down ~= nil then
+                if self.held_at_open == nil then
+                    local held = {}
+                    for _, k in ipairs(TYPE_KEYS) do
+                        local okd, down = pcall(inp.is_down, k)
+                        if okd and down == true then
+                            held[k] = true
+                        end
+                    end
+                    self.held_at_open = held
+                end
                 for _, k in ipairs(TYPE_KEYS) do
                     local okd, down = pcall(inp.is_down, k)
                     if okd and down == true then
                         self.quiet = 0.3
+                    end
+                    if self.held_at_open[k] then
+                        if not (okd and down == true) then
+                            self.held_at_open[k] = nil -- let go: its next press counts
+                        end
+                        continue
                     end
                     local okp, hit = pcall(inp.just_pressed, k)
                     if okp and hit == true then

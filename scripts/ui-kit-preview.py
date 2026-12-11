@@ -137,12 +137,22 @@ local function __paused(): number
     return 0
 end
 local __last: { string }? = nil
+-- A picture key (its path) may hold spaces: spaces and % go as %XX, so it
+-- stays one field of the line; "-" is no key.
+local function __field(s)
+    if s == nil or s == "" then
+        return "-"
+    end
+    return (string.gsub(tostring(s), "[%%%s]", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
 local function __dump(tag)
     local list = __UI.draw.state.record
     local lines = table.create(#list)
     for _, p in ipairs(list) do
         table.insert(lines, string.format("UIK P %s %.1f %.1f %.1f %.1f %d %d %d %.3f %s %.5f %.5f %.5f %.5f %.1f",
-            p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], (p[10] == "" and "-" or p[10]),
+            p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], __field(p[10]),
             p[12], p[13], p[14], p[15], p[16]))
     end
     local same = __last ~= nil and #__last == #lines
@@ -260,8 +270,11 @@ def parse_scene(path: str):
             held[("pad:" if op == "pad" else "") + p[1].upper()] = 1
             advance(2)
         elif op == "hold":
-            held[p[1].upper()] = max(1, round(float(p[2]) * FPS))
-            advance(held[p[1].upper()] + 1)
+            # "hold pad:DPAD_DOWN 0.8" holds a pad button; the prefix stays lower case
+            name = p[1]
+            name = "pad:" + name[4:].upper() if name.lower().startswith("pad:") else name.upper()
+            held[name] = max(1, round(float(p[2]) * FPS))
+            advance(held[name] + 1)
         elif op == "shot":
             if not frames:
                 advance(1)
@@ -568,7 +581,10 @@ def main() -> None:
             cur = (name, cur[1], paused == "1")
             frames.append(cur)
         elif k == "P" and cur is not None:
-            cur[1].append(rest.split())
+            fields = rest.split()
+            if len(fields) > 9:  # the key: %XX back to the characters (__field)
+                fields[9] = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), fields[9])
+            cur[1].append(fields)
         elif k == "L":
             print("log:", rest)
     for line in lines:
