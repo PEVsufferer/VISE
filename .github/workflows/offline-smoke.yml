@@ -95,6 +95,7 @@ jobs:
           python3 scripts/export-vi-natives-patch.py --check
           python3 scripts/test-vise-manage.py
           python3 scripts/test-validate-luau.py
+          python3 scripts/test-ui-kit-swf-icons.py
           python3 scripts/validate-luau-scripts.py scripts/ --strict --check
           python3 scripts/check-repo-integrity.py
           python3 scripts/test-repo-integrity.py

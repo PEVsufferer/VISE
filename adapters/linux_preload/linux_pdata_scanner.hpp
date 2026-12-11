@@ -39,7 +39,7 @@ std::optional<PdataDirectoryInfo> parse_pe64_pdata_directory(
     std::span<const uint8_t> image_bytes) noexcept;
 
 // Inspects a GTA VI native handler stub starting at `entry` inside [image_begin, image_end):
-//   1. Locates `cmp dword ptr [rcx+10h], 0` (83 79 10 00) within the first 32 bytes.
+//   1. Locates `cmp dword ptr [rcx+10h], 0` (83 79 10 00) within the first 64 bytes.
 //   2. Follows `js short` (78 rel8) or `js near` (0F 88 rel32) to the hash-registration block.
 //   3. Extracts `mov r64, imm64` (48/49 B8..BF <u64>) within 24 bytes of the branch target.
 // When `expected_hash != 0`, succeeds only if the extracted hash equals `expected_hash`.

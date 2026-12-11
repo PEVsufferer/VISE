@@ -65,3 +65,8 @@ logs/
 *.temp
 Thumbs.db
 .DS_Store
+
+# Test-oracle output of scripts/make-ui-kit-atlas.py --swf holds the game's
+# glyphs: never committed, wherever --out points.
+ui_kit_atlas_game.png
+ui_kit_font_game.luau
