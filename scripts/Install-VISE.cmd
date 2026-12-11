@@ -1002,6 +1002,24 @@ function Invoke-InstallCore {
         $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder
         Write-Ok "Installed scripts/ ($scriptsCount file(s))"
 
+        # Clean up legacy pre-v0.4 active starter files that were moved into
+        # plugins/.disabled/ or scripts/examples/ so upgrades do not keep old hotkeys active.
+        $retiredDefaults = @(
+            @{ Active = 'plugins\hello.asi';        Moved = 'plugins\.disabled\hello.asi' }
+            @{ Active = 'scripts\vise_trainer.luau'; Moved = 'scripts\examples\vise_trainer.luau' }
+            @{ Active = 'scripts\reminder.luau';     Moved = 'scripts\examples\reminder.luau' }
+        )
+        foreach ($item in $retiredDefaults) {
+            $oldFile   = Join-Path $TargetDir $item.Active
+            $movedFile = Join-Path $TargetDir $item.Moved
+            if ([System.IO.File]::Exists($oldFile) -and [System.IO.File]::Exists($movedFile)) {
+                try {
+                    [System.IO.File]::Delete($oldFile)
+                    Write-Ok "Removed retired starter '$($item.Active)' (now in $($item.Moved))"
+                } catch {}
+            }
+        }
+
         $bundleToolsDir = Join-Path $BundleDir 'tools'
         if ([System.IO.Directory]::Exists($bundleToolsDir)) {
             $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder

@@ -41,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - New `vise.offline.luau_ecosystem_error_messages` CTest scenario.
 
 ### Fixed
+- **Menu toggle ignores `Alt+F4` (`plugins/vise-menu`):** Both the D3D11 and DX12 menu overlays now ignore the toggle key while `Alt` (`VK_MENU`) is held, so pressing `Alt+F4` to exit the game no longer flashes the trainer menu open on the final frame.
+- **Stale starter cleanup on Windows upgrade (`scripts/Install-VISE.cmd`):** Upgrading over an older VISE install automatically removes retired active copies of `plugins/hello.asi`, `scripts/vise_trainer.luau`, and `scripts/reminder.luau` now that those ship in `plugins/.disabled/` and `scripts/examples/`.
 - **Unloading `xinput1_4.dll` while VISE was still starting could freeze or crash the game:** the proxy could unmap itself under its own boot thread, or call `vise_core_shutdown()` under the loader lock while the core was booting, which never returns. The boot thread now holds a reference to the proxy until the boot is done.
 - **Shutting VISE down while the game was running could crash it:** a game thread still inside a hook returned into an unloaded `vise_core.dll` or a freed trampoline. The core now stays loaded once it has matched the game, and `InlineHook::uninstall()` no longer frees the trampoline.
 - **Runner fork auto-detection (`Install-VISE.cmd`, `vise-manage.py`):** Added `vodka.exe`, `minixs.exe`, `jaxe.exe`, `jaxe-cli.exe`, `larpcity.exe`, `larp-city.exe`, `larp-dilih.exe`, `dilih.exe`, `revictory.exe`, `gimzzy.exe`, `ditto.exe`, `xmem.exe`, `xmem-win.exe`, `vice.exe`, and `scarlett.exe` (plus `<fork>\bin\` auto-redirect and Linux runner names) so all community forks are detected cleanly during install and diagnostics.

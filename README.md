@@ -555,5 +555,12 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 - **ApolloVulpez** ([QuicksilverVI](https://github.com/ApolloVulpez/QuicksilverVI), MIT) — Binary-verified `1.0.2.1` physics integrator, contact solver, rotation-undo, collider speed-cap, and anim-timestep hooks powering VISE Menu's engine-native Fast Run.
 - **Dear ImGui** ([ocornut/imgui](https://github.com/ocornut/imgui), MIT) and **Luau** ([luau-lang/luau](https://github.com/luau-lang/luau), MIT) — Embedded UI rendering and sandboxed scripting runtimes.
 - **Community** — Join the official [VISE Fluxer Server](https://fluxer.gg/qVj9nZUv) for support, showcase scripts, and release updates.
-- **Support Development** — VISE is free and open source under MIT. Optional crypto donations: `USDT (BEP-20 / BNB Smart Chain)`: `0x27B959eFc6901b918d0Dd203A33DbeE77a98B44F`.
 - VISE is built strictly for **offline, single-player use** under the [MIT License](LICENSE). This repository contains no game binaries, assets, dumps, keys, or compatibility layers. You must own a legal copy of the game.
+
+---
+
+## Support Development
+
+VISE is free and open source under the MIT License. If you want to support ongoing development, optional crypto donations are welcome:
+
+- **USDT (BEP-20 / BNB Smart Chain):** `0x27B959eFc6901b918d0Dd203A33DbeE77a98B44F`

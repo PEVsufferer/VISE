@@ -120,8 +120,6 @@ struct Host {
         module.symbol<vise_luau_watch_directory_fn>("vise_luau_watch_directory");
     vise_luau_set_ui_bridge_fn set_ui_bridge =
         module.symbol<vise_luau_set_ui_bridge_fn>("vise_luau_set_ui_bridge");
-    vise_luau_set_gameui_bridge_fn set_gameui_bridge =
-        module.symbol<vise_luau_set_gameui_bridge_fn>("vise_luau_set_gameui_bridge");
     vise_luau_dispatch_ui_fn dispatch_ui =
         module.symbol<vise_luau_dispatch_ui_fn>("vise_luau_dispatch_ui");
     vise_luau_set_gameui_bridge_fn set_gameui_bridge =
