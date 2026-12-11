@@ -483,6 +483,12 @@ inline constexpr uint64_t gameui_prompt_end_registration_hash = 0x5DD527460855D9
 inline constexpr uint64_t gameui_prompt_is_just_pressed_hash = 0xE2C0533AD878339Eull;
 inline constexpr uint64_t gameui_prompt_delete_hash = 0xB2EC30A6FF121772ull;
 inline constexpr uint32_t gameui_prompt_control_action = 0x5181713Du; // INPUT_CONTEXT_A
+inline constexpr std::array<uint32_t, 4> gameui_group_control_actions = {
+    0x5181713Du, // INPUT_CONTEXT_A
+    0xE3BF959Bu, // INPUT_CONTEXT_X
+    0xD51B784Fu, // INPUT_CONTEXT_Y
+    0x3B24C470u, // INPUT_CONTEXT_B
+};
 
 // The title's 64-bit texture-dictionary key for a picture name: the low half
 // of MurmurHash3 x64-128 (seed 0, lowercased). Exposed for the test host's

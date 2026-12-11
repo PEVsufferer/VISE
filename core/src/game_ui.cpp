@@ -468,6 +468,7 @@ constexpr uint32_t phone_contacts_name = 0xC863AC9Eu;
 constexpr uint32_t phone_contacts_class = 0x3EE8D224u;
 constexpr uint32_t phone_contact_row_class = 0xAD18E33Au;
 constexpr uint32_t phone_contacts_main_screen = 0x16F3244Du;
+constexpr uint32_t phone_contacts_all_screen = 0xF462DF36u;
 constexpr uint32_t phone_standard_row = 0x8C36CF96u;
 
 constexpr uint32_t phone_event_peek_rva = 0x44D1130u;
@@ -1658,7 +1659,8 @@ vise_status_t prompt_create_impl(
     GameUiRuntime& runtime,
     const char* desc,
     bool track,
-    uint32_t* out_id) noexcept;
+    uint32_t* out_id,
+    uint32_t control_action = gameui_prompt_control_action) noexcept;
 vise_status_t prompt_pressed_raw(
     GameUiRuntime& runtime,
     uint32_t id,
@@ -1734,7 +1736,8 @@ vise_status_t post_notice_impl(
                 return VISE_ERR_INVALID_ARG;
             }
             uint32_t prompt_id = 0u;
-            if (prompt_create_impl(runtime, label.c_str(), false, &prompt_id) != VISE_OK) {
+            const uint32_t action = gameui_group_control_actions[i % gameui_group_control_actions.size()];
+            if (prompt_create_impl(runtime, label.c_str(), false, &prompt_id, action) != VISE_OK) {
                 delete_created_prompts(runtime, prompts);
                 return VISE_ERR_INTERNAL;
             }
@@ -1912,7 +1915,8 @@ vise_status_t prompt_create_impl(
     GameUiRuntime& runtime,
     const char* desc,
     bool track,
-    uint32_t* out_id) noexcept
+    uint32_t* out_id,
+    uint32_t control_action) noexcept
 {
     if (!out_id)
         return VISE_ERR_INVALID_ARG;
@@ -1948,7 +1952,7 @@ vise_status_t prompt_create_impl(
         return fail(VISE_ERR_INTERNAL);
     if (!invoke_prompt_int(runtime, gameui_prompt_set_control_action_hash,
                            static_cast<uint32_t>(handle),
-                           static_cast<int32_t>(gameui_prompt_control_action)))
+                           static_cast<int32_t>(control_action)))
         return fail(VISE_ERR_INTERNAL);
     if (!invoke_prompt_int(runtime, gameui_prompt_set_standard_mode_hash,
                            static_cast<uint32_t>(handle), 0))
@@ -2117,7 +2121,8 @@ vise_status_t group_show_impl(
             return VISE_ERR_INVALID_ARG;
         }
         uint32_t prompt_id = 0u;
-        if (prompt_create_impl(runtime, label.c_str(), false, &prompt_id) != VISE_OK) {
+        const uint32_t action = gameui_group_control_actions[i % gameui_group_control_actions.size()];
+        if (prompt_create_impl(runtime, label.c_str(), false, &prompt_id, action) != VISE_OK) {
             delete_created_prompts(runtime, prompts);
             return VISE_ERR_INTERNAL;
         }
@@ -5234,9 +5239,12 @@ vise_status_t phone_app_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
     return VISE_OK;
 }
 
-constexpr uint64_t contacts_main_list_field = 0x38u; // object header + VM field 0x30
+constexpr uint64_t contacts_main_list_field = 0x38u; // object header + VM field 0x30 (_contactsDataList)
+constexpr uint64_t contacts_all_list_field = 0x40u;  // object header + VM field 0x38 (_allContactsDataList)
+constexpr uint64_t contacts_item_source_field = 0x78u; // object header + VM field 0x70 (_itemSourceAllContactsList)
 constexpr uint64_t contacts_screen_field = 0x10u;
 constexpr uint64_t contacts_main_sheet_field = 0x80u;
+constexpr uint64_t contacts_all_sheet_field = 0x86u; // object header + VM field 0x7E (_actionSheetVisible)
 constexpr uint32_t contacts_max_rows = 512u;
 
 struct PhoneUiEvent {
@@ -5366,11 +5374,11 @@ bool read_phone_contacts_list(uint64_t object, PhoneContactList& list) noexcept
     uint32_t screen = 0u;
     uint8_t sheet_open = 0u;
     if (!object || !phone_read(object + contacts_screen_field, screen) ||
-        screen != phone_contacts_main_screen ||
-        !phone_read(object + contacts_main_sheet_field, sheet_open) || sheet_open != 0u)
+        screen != phone_contacts_all_screen ||
+        !phone_read(object + contacts_all_sheet_field, sheet_open) || sheet_open != 0u)
         return false;
 
-    list.field = object + contacts_main_list_field;
+    list.field = object + contacts_all_list_field;
     uint32_t length = 0u;
     uint32_t wrapper_flags = 0u;
     return phone_read(list.field, list.list) && list.list &&
@@ -5654,15 +5662,25 @@ void phone_contact_peek_checked(void* user)
         uint32_t screen = 0u;
         uint8_t sheet = 0u;
         phone_read(object + contacts_screen_field, screen);
-        phone_read(object + contacts_main_sheet_field, sheet);
+        phone_read(object + contacts_all_sheet_field, sheet);
         static std::atomic<uint64_t> last_state{0u};
         const uint64_t key = (static_cast<uint64_t>(screen) << 8u) | sheet;
         if (last_state.exchange(key) != key) {
-            char line[160] = {};
+            uint64_t all_list_ptr = 0u;
+            uint64_t item_src_ptr = 0u;
+            uint32_t all_count = 0u;
+            phone_read(object + contacts_all_list_field, all_list_ptr);
+            phone_read(object + contacts_item_source_field, item_src_ptr);
+            if (all_list_ptr)
+                phone_read(all_list_ptr + phone_list_count, all_count);
+            char line[220] = {};
             std::snprintf(line, sizeof(line),
-                          "game ui phone: contacts state obj=%p screen=0x%08X sheet=%u",
+                          "game ui phone: contacts state obj=%p screen=0x%08X sheet=%u all=%p(n=%u) src=%p",
                           reinterpret_cast<void*>(static_cast<uintptr_t>(object)),
-                          screen, static_cast<unsigned>(sheet));
+                          screen, static_cast<unsigned>(sheet),
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(all_list_ptr)),
+                          all_count,
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(item_src_ptr)));
             report(runtime, line);
         }
         return;
@@ -5678,7 +5696,17 @@ void phone_contact_peek_checked(void* user)
                                  });
     if (it == runtime.phone_contacts.end())
         return;
-    const auto row = phone_contact_row(list, event.index);
+    auto row = phone_contact_row(list, event.index);
+    if (row.id != it->id || row.label_hash != it->rendered_label_hash) {
+        row = {};
+        for (uint32_t i = 0u; i < list.count; ++i) {
+            const auto cand = phone_contact_row(list, i);
+            if (cand.object && cand.id == it->id && cand.label_hash == it->rendered_label_hash) {
+                row = cand;
+                break;
+            }
+        }
+    }
     if (row.id != it->id || row.label_hash != it->rendered_label_hash)
         return;
     if (it->pending_calls != UINT32_MAX)

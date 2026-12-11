@@ -237,26 +237,64 @@ void script_handler_probe_thunk(void* user)
     auto& probe = *static_cast<ScriptHandlerProbe*>(user);
 #if defined(_WIN64) && defined(_MSC_VER)
     const auto* tls_array = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58u));
-    if (!tls_array || tls_array[0] == 0u)
+    if (!tls_array)
         return;
-    const auto* const slot0 = reinterpret_cast<const uint8_t*>(tls_array[0]);
-    uintptr_t read_machine = 0u;
-    std::memcpy(&read_machine, slot0 + 0x1478u, sizeof(read_machine));
-    if (read_machine == 0u)
-        return;
-    const auto* const machine = reinterpret_cast<const uint8_t*>(read_machine);
-    uintptr_t read_record = 0u;
-    std::memcpy(&read_record, machine + 0x8u, sizeof(read_record));
-    if (read_record == 0u)
-        return;
-    const auto* const record = reinterpret_cast<const uint8_t*>(read_record);
-    uint32_t state = 0u;
-    std::memcpy(&state, record + 0x344u, sizeof(state));
-    if (state == 7u)
-        return;
-    uintptr_t read_handler = 0u;
-    std::memcpy(&read_handler, record + 0x378u, sizeof(read_handler));
-    probe.ready = read_handler != 0u;
+
+    const auto check_slot = [&](int32_t slot) -> bool {
+        if (slot < 0 || slot >= 128)
+            return false;
+        const uintptr_t entry_addr =
+            reinterpret_cast<uintptr_t>(tls_array) + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
+        if (!is_readable_addr(entry_addr, sizeof(uintptr_t)))
+            return false;
+        const uintptr_t block = tls_array[slot];
+        if (block < 0x10000u || !is_readable_addr(block + 0x1478u, sizeof(uintptr_t)))
+            return false;
+        uintptr_t read_machine = 0u;
+        std::memcpy(&read_machine, reinterpret_cast<const void*>(block + 0x1478u), sizeof(read_machine));
+        if (read_machine < 0x10000u || !is_readable_addr(read_machine, 0x10u))
+            return false;
+        if (g_script_bridge.image_base != 0u && g_script_bridge.image_size != 0u) {
+            uintptr_t vtbl = 0u;
+            std::memcpy(&vtbl, reinterpret_cast<const void*>(read_machine), sizeof(vtbl));
+            if (vtbl < g_script_bridge.image_base ||
+                vtbl >= g_script_bridge.image_base + g_script_bridge.image_size)
+                return false;
+        }
+        uintptr_t read_record = 0u;
+        std::memcpy(&read_record, reinterpret_cast<const void*>(read_machine + 0x8u), sizeof(read_record));
+        if (read_record < 0x10000u || !is_readable_addr(read_record + 0x344u, 0x3Cu))
+            return false;
+        uint32_t state = 0u;
+        std::memcpy(&state, reinterpret_cast<const void*>(read_record + 0x344u), sizeof(state));
+        if (state == 7u)
+            return false;
+        uintptr_t read_handler = 0u;
+        std::memcpy(&read_handler, reinterpret_cast<const void*>(read_record + 0x378u), sizeof(read_handler));
+        return read_handler != 0u;
+    };
+
+    // Prefer the game's actual PE _tls_index (RVA 0x06E08B2C on 1.0.2.1), then scan all
+    // Windows TLS slots since DLL-mapped Scarlett hosts do not place the game at slot 0.
+    constexpr uint32_t kGameTlsIndexRva = 0x06E08B2Cu;
+    if (g_script_bridge.image_base != 0u &&
+        kGameTlsIndexRva + sizeof(uint32_t) <= g_script_bridge.image_size &&
+        is_readable_addr(g_script_bridge.image_base + kGameTlsIndexRva, sizeof(uint32_t))) {
+        uint32_t tls_idx = 0u;
+        std::memcpy(&tls_idx,
+                    reinterpret_cast<const void*>(g_script_bridge.image_base + kGameTlsIndexRva),
+                    sizeof(tls_idx));
+        if (tls_idx < 128u && check_slot(static_cast<int32_t>(tls_idx))) {
+            probe.ready = true;
+            return;
+        }
+    }
+    for (int32_t slot = 0; slot < 128; ++slot) {
+        if (check_slot(slot)) {
+            probe.ready = true;
+            return;
+        }
+    }
 #else
     (void)probe;
 #endif

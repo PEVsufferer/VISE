@@ -1054,6 +1054,7 @@ bool test_group_prompts()
     CHECK(api->group_show(api->ctx, "Larp", choices, 2u, &id) == VISE_OK);
     CHECK(id >= 0x40000001u);
     CHECK(g_prompts.begin == 2);
+    CHECK(g_last_action == gameui_group_control_actions[1]);
     CHECK(g_fake.prompt_text == "Larp Pop the hood");
 
     int32_t choice = 0;
@@ -2157,8 +2158,8 @@ bool test_phone_contacts_bridge()
     };
     store(contacts, 0u, &contacts_class[0]);
     store(contacts_class, 0x18u, 0x3EE8D224u);
-    store(contacts, 0x10u, 0x16F3244Du);
-    store(contacts, 0x38u, &list[0]);
+    store(contacts, 0x10u, 0xF462DF36u);
+    store(contacts, 0x40u, &list[0]);
     store(list, 8u, &stock_array[0]);
     store(list, 0x10u, 1u);
     store(stock_array, 8u, 1u); // full so the first add must grow the VM array
