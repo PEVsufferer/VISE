@@ -6630,7 +6630,7 @@ bool verify_symbols(
         const auto& spec = specs[i];
         const std::size_t length = pattern_length(spec.pattern);
         const uint64_t end = static_cast<uint64_t>(spec.rva) + length;
-        if (length == 0u || length > 64u || end > image_size ||
+        if (length == 0u || length > 96u || end > image_size ||
             !pattern_matches(reinterpret_cast<const void*>(
                                  static_cast<uintptr_t>(image_base + spec.rva)),
                              spec.pattern)) {
@@ -8247,7 +8247,11 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
 {
     auto& original = *static_cast<std::atomic<void*>*>(context);
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
-    if (!runtime || !runtime->phone_contacts_ready.load(std::memory_order_acquire)) {
+    const bool contacts_ready =
+        runtime && runtime->phone_contacts_ready.load(std::memory_order_acquire);
+    const bool events_ready =
+        runtime && runtime->phone_events_ready.load(std::memory_order_acquire);
+    if (!runtime || (!contacts_ready && !events_ready)) {
         phone_forward(original, cell);
         return;
     }
@@ -8257,6 +8261,16 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
     const auto capture = invoke_guarded(read_phone_peek_args, &call);
     phone_forward(original, cell);
     if (capture.faulted || !call.record || !call.result)
+        return;
+    if (events_ready && !runtime->phone_disabled.load(std::memory_order_acquire)) {
+        uint64_t has_event = 0u;
+        if (phone_read(call.result, has_event) && has_event == 1u) {
+            PhoneEventCall ev_call{*runtime, reinterpret_cast<void*>(static_cast<uintptr_t>(call.record))};
+            phone_detour_report(*runtime, invoke_guarded(phone_event_checked, &ev_call),
+                                "game ui phone: handling a home event faulted");
+        }
+    }
+    if (!contacts_ready)
         return;
     std::lock_guard<std::mutex> guard(runtime->phone_mutex);
     if (runtime->next_phone_contact_id == GameUiRuntime::first_phone_contact_id)

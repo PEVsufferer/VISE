@@ -3579,8 +3579,8 @@ private:
             vise::core::InlineHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
             vise::core::InlineHook asset_override_hook{};
-            vise::core::NearHook picture_ready_hook{};
-            vise::core::NearHook picture_size_hook{};
+            vise::core::InlineHook picture_ready_hook{};
+            vise::core::InlineHook picture_size_hook{};
             vise::core::InlineHook pause_parse_hook{};
             vise::core::InlineHook pause_attach_hook{};
             vise::core::InlineHook pause_send_hook{};
@@ -3593,7 +3593,6 @@ private:
             vise::core::NearHook phone_cleared_hook{};
             vise::core::NearHook phone_text_hook{};
             vise::core::NearHook phone_contact_peek_hook{};
-            vise::core::NearHook phone_event_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -3755,9 +3754,9 @@ private:
                     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
                     0x53, 0x48, 0x83, 0xEC, 0x30, 0x4C, 0x8B, 0x79, 0x08,
                 };
-                constexpr std::array<uint8_t, 14> size_prologue = {
+                constexpr std::array<uint8_t, 15> size_prologue = {
                     0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7,
-                    0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85,
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2,
                 };
                 const auto at = [matched_base](uint32_t rva) {
                     return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
@@ -3770,10 +3769,10 @@ private:
                     asset_prologue, asset_prologue.size(), &hook_error, &originals.asset);
                 const bool ready_ok = asset_ok && picture_ready_hook.install(
                     at(0x13B8A20u), reinterpret_cast<void*>(&vise::core::game_ui_picture_ready),
-                    nullptr, ready_prologue, 6u, &hook_error, &originals.ready);
+                    ready_prologue, ready_prologue.size(), &hook_error, &originals.ready);
                 override_ok = ready_ok && picture_size_hook.install(
                     at(0x15BE960u), reinterpret_cast<void*>(&vise::core::game_ui_picture_size),
-                    nullptr, size_prologue, 5u, &hook_error, &originals.size);
+                    size_prologue, size_prologue.size(), &hook_error, &originals.size);
                 if (override_ok) {
                     log(VISE_LOG_INFO,
                         "game ui: picture asset override and image gates installed");
@@ -3904,40 +3903,27 @@ private:
                 }
             }
             vise::core::game_ui_set_phone_ready(g_game_ui, phone_ok);
-            bool phone_events_ok = false;
-            if (phone_ok && g_game_ui.phone_event_symbols_ok && text_hook_ok) {
-                constexpr std::array<uint8_t, 11> peek_prologue = {
-                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2, 0x74, 0x1D,
-                };
-                std::string hook_error;
-                phone_events_ok = phone_event_hook.install(
-                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x44D1130u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_event_peek),
-                    nullptr, peek_prologue, 6u, &hook_error,
-                    &vise::core::game_ui_phone_event_original());
-                if (!phone_events_ok)
-                    log(VISE_LOG_WARN, "game ui: phone event hook not installed: " + hook_error);
-            }
-            vise::core::game_ui_set_phone_events_ready(g_game_ui, phone_events_ok);
-            log(VISE_LOG_INFO,
-                std::string("game ui phone: ") +
-                    (g_game_ui.phone_ready ? "ready" : "unavailable"));
-            bool contacts_ok = false;
-            if (phone_ok && text_hook_ok && g_game_ui.phone_contact_symbols_ok) {
+            bool peek_hook_ok = false;
+            if (phone_ok && text_hook_ok &&
+                (g_game_ui.phone_contact_symbols_ok || g_game_ui.phone_event_symbols_ok)) {
                 constexpr std::array<uint8_t, 15> peek_prologue = {
                     0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
                     0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x35,
                 };
                 static std::atomic<void*> peek_trampoline{nullptr};
                 std::string hook_error;
-                contacts_ok = phone_contact_peek_hook.install(
+                peek_hook_ok = phone_contact_peek_hook.install(
                     reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x44CCBA0u)),
                     reinterpret_cast<void*>(&vise::core::game_ui_phone_peek_message),
                     &peek_trampoline, peek_prologue, 13u, &hook_error, &peek_trampoline);
-                if (!contacts_ok)
-                    log(VISE_LOG_WARN, "game ui: Contacts event hook not installed: " + hook_error);
+                if (!peek_hook_ok)
+                    log(VISE_LOG_WARN, "game ui: phone peek hook not installed: " + hook_error);
             }
-            vise::core::game_ui_set_phone_contacts_ready(g_game_ui, contacts_ok);
+            vise::core::game_ui_set_phone_events_ready(g_game_ui, peek_hook_ok);
+            vise::core::game_ui_set_phone_contacts_ready(g_game_ui, peek_hook_ok);
+            log(VISE_LOG_INFO,
+                std::string("game ui phone: ") +
+                    (g_game_ui.phone_ready ? "ready" : "unavailable"));
 
             log(VISE_LOG_INFO,
                 "game ui address table: hud verified=" + std::to_string(game_ui_hud_verified) +
