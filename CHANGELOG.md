@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`VISE::_GET_TEXT_LABEL` (the game's words for a label):** reads a text label's words as the game shows them, in the player's language (`"u32,buf,i32->i32"`: label, out buffer, its size), so a mod can show the game's own words instead of shipping translations. Words a mod set on the label with `VISE::_SET_TEXT_LABEL` are left out. Returns the length in bytes, 0 when the label is not loaded, is no plain text entry or does not fit. Runs under the same text-table lock as set and clear; offered with them when the profile has `hooks.text_labels`. New `get_reads_game_words` case in the text-labels test host; the Luau validator, stubs and `vise.d.luau` know the native; documented in `docs/luau-cookbook.md`.
+
 ### Fixed
 - **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
 

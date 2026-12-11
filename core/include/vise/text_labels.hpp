@@ -27,6 +27,11 @@
 //     replaces the words.
 //   vise.native.call("VISE::_CLEAR_TEXT_LABEL", "u32->b", label)
 //     puts the game's own words back; true when the label had words set.
+//   vise.native.call("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", label, out, size)
+//     writes the game's own words of the label (in the language the game
+//     shows, words set by a mod left out) into `out` with a NUL, and returns
+//     their length in bytes; 0 when the label is not loaded, is no plain text
+//     entry, or its words do not fit `size` (at most text_label_max bytes).
 // Words stay until a script clears them or the game exits, whichever script
 // set them: a script clears its own.
 
@@ -47,10 +52,13 @@ namespace vise::core {
 
 inline constexpr uint64_t text_label_set_native_hash = 0x5649534554584C31ull;   // "VISETXL1"
 inline constexpr uint64_t text_label_clear_native_hash = 0x5649534554584C30ull; // "VISETXL0"
+inline constexpr uint64_t text_label_get_native_hash = 0x5649534554584C47ull;   // "VISETXLG"
 inline constexpr const char* text_label_set_native_name = "VISE::_SET_TEXT_LABEL";
 inline constexpr const char* text_label_clear_native_name = "VISE::_CLEAR_TEXT_LABEL";
+inline constexpr const char* text_label_get_native_name = "VISE::_GET_TEXT_LABEL";
 inline constexpr uint32_t text_label_set_native_args = 2u;
 inline constexpr uint32_t text_label_clear_native_args = 1u;
+inline constexpr uint32_t text_label_get_native_args = 3u;
 inline constexpr std::size_t text_label_max = 255u;              // bytes, without the NUL
 inline constexpr std::size_t text_label_store_cap = 64u * 1024u; // bytes of words ever kept
 inline constexpr std::size_t text_label_max_overrides = 64u;     // labels with words set at once
@@ -145,6 +153,7 @@ struct TextLabelsNative {
 
 vise_status_t text_label_set_native(void* user, NativeCallContext& ctx) noexcept;
 vise_status_t text_label_clear_native(void* user, NativeCallContext& ctx) noexcept;
+vise_status_t text_label_get_native(void* user, NativeCallContext& ctx) noexcept;
 
 // Points labels back at their words after the game reloads its tables, and
 // drops labels that are gone. Does nothing until text_label_keep_every has

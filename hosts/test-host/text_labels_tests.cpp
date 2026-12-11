@@ -168,6 +168,52 @@ Result clear_label(TextLabelsNative& native, uint32_t label)
     return result;
 }
 
+bool shown(const Result& result);
+
+// The length the get native returned (-1: none) and the words it wrote.
+struct GetResult {
+    vise_status_t status = VISE_OK;
+    int length = -1;
+    std::string words;
+};
+
+GetResult get_label(TextLabelsNative& native, uint32_t label, int32_t size)
+{
+    char out[300] = {'x'};
+    NativeCallContext ctx;
+    ctx.push_u64(label);
+    ctx.push_ptr(out);
+    ctx.push_i32(size);
+    GetResult result{text_label_get_native(&native, ctx)};
+    if (ctx.return_count > 0u) {
+        result.length = static_cast<int>(ctx.returns[0]);
+        result.words = out;
+    }
+    return result;
+}
+
+bool test_get_reads_game_words()
+{
+    reset_fake();
+    TextLabelsNative native;
+    make_native(native);
+    GetResult got = get_label(native, taunt, 64);
+    CHECK(got.status == VISE_OK && got.length == 5 && got.words == "Taunt");
+    CHECK(shown(set_label(native, taunt, "Hello")));
+    got = get_label(native, taunt, 64);
+    CHECK(got.length == 5 && got.words == "Taunt");
+    CHECK(words_of(taunt) == "Hello");
+    got = get_label(native, taunt, 5);
+    CHECK(got.status == VISE_OK && got.length == 0 && got.words.empty());
+    got = get_label(native, 0xDEADBEEFu, 64);
+    CHECK(got.status == VISE_OK && got.length == 0);
+    got = get_label(native, taunt, 0);
+    CHECK(got.status == VISE_ERR_INVALID_ARG);
+    CHECK(g_fake.lock_depth == 0);
+    CHECK(g_fake.faults.empty());
+    return true;
+}
+
 bool shown(const Result& result)
 {
     return result.status == VISE_OK && result.value == 1;
@@ -731,6 +777,7 @@ int main()
         {"wide_hash_refused", test_wide_hash_refused},
         {"invalid_utf8_refused", test_invalid_utf8_refused},
         {"full_override_slots_preserve_word_store", test_full_override_slots_preserve_word_store},
+        {"get_reads_game_words", test_get_reads_game_words},
     };
     int failed = 0;
     for (const auto& test : tests) {
