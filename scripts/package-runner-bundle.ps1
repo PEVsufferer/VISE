@@ -247,6 +247,16 @@ if ($includeLuauBool) {
             IsPeX64    = $false
         })
     }
+    # Preserve the script-relative paths used by GameUI.picture_load and GameUI.sound.
+    foreach ($asset in @('game_ui_quadrants.png', 'game_ui_demo/icon.png', 'game_ui_demo/wallpaper.png',
+                         'game_ui_demo/wallpaper_blurred.png', 'game_ui_demo/click.wav')) {
+        $items.Add([PSCustomObject]@{
+            RelPath    = "scripts/examples/$asset"
+            SourcePath = Join-Path $examplesDir $asset
+            Bytes      = $null
+            IsPeX64    = $false
+        })
+    }
     # Pictures the UI kit examples show; they sit beside the examples, as the examples expect.
     $examplePicturesDir = Join-Path $examplesDir 'ui_kit_examples'
     if (Test-Path -LiteralPath $examplePicturesDir -PathType Container) {

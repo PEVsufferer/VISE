@@ -8,6 +8,8 @@
 --
 -- Assets used by the image/sound actions:
 --   scripts/examples/game_ui_demo/icon.png
+--   scripts/examples/game_ui_demo/wallpaper.png
+--   scripts/examples/game_ui_demo/wallpaper_blurred.png
 --   scripts/examples/game_ui_demo/click.wav
 
 local GameUI = require("game_ui")

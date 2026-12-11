@@ -62,7 +62,7 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.
 - A plugin or script in `.disabled/` stays disabled; its disabled copy is updated.
 - Upgrading with the Windows proxy switched off updates `xinput1_4.dll.off` in place. The proxy stays off until you run `toggle --on`. The doctor checks disabled copies against their original manifest entries.
-- The CLI installs the UI kit atlas from `scripts/lib/` and example PNGs from `scripts/examples/ui_kit_examples/`. Edited pictures get the same protection as edited scripts.
+- The CLI installs the UI kit atlas from `scripts/lib/`, UI kit example PNGs, and the GameUI demo images and sound under `scripts/examples/`. Edited pictures get the same protection as edited scripts.
 
 #### Bundle integrity and recovery
 

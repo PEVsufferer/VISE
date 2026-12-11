@@ -405,6 +405,12 @@ for example_file in "${EXAMPLE_FILES[@]}"; do
     copy_data "$example_file" "scripts/examples/${base_name}"
 done
 
+# Preserve the script-relative paths used by GameUI.picture_load and GameUI.sound.
+for asset in game_ui_quadrants.png game_ui_demo/icon.png game_ui_demo/wallpaper.png \
+             game_ui_demo/wallpaper_blurred.png game_ui_demo/click.wav; do
+    copy_data "$EXAMPLES_DIR/$asset" "scripts/examples/$asset"
+done
+
 if [ "${#EXAMPLE_PICTURE_FILES[@]}" -gt 0 ]; then
     for picture_file in "${EXAMPLE_PICTURE_FILES[@]}"; do
         base_name="$(basename "$picture_file")"

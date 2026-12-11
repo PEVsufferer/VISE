@@ -152,5 +152,8 @@ jobs:
           runner="$verify_dir/test-runner"
           python3 "$bundle_root/tools/vise-manage.py" install --target "$runner" --bundle "$archive" --platform linux
           test -x "$runner/libvise_core.so"
+          for asset in game_ui_quadrants.png game_ui_demo/{icon.png,wallpaper.png,wallpaper_blurred.png,click.wav}; do
+            cmp "scripts/examples/$asset" "$runner/scripts/examples/$asset"
+          done
           cmp "$runner/scripts/lib/ui_kit_atlas.png" "$bundle_root/scripts/lib/ui_kit_atlas.png"
           cmp "$runner/scripts/examples/ui_kit_examples/banner.png" "$bundle_root/scripts/examples/ui_kit_examples/banner.png"

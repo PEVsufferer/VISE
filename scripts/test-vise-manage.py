@@ -2898,6 +2898,40 @@ class ViseManageTests(unittest.TestCase):
             spec.loader.exec_module(mod)
         return mod
 
+    @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "Windows runner packager needs pwsh")
+    def test_packaged_windows_examples_keep_their_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (
+                "core/Release/vise_core.dll", "adapters/xinput1_4/Release/xinput1_4.dll",
+                "plugins/hello-asi/Release/hello.asi", "plugins/luau/Release/vise-luau.asi",
+                "plugins/vise-menu/Release/vise-menu.asi", "plugins/vise-mnk/Release/vise-mnk.asi",
+                "plugins/vise-vfs/Release/vise-vfs.asi",
+            ):
+                binary = root / name
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+
+            package = subprocess.run(
+                ["pwsh", "-NoProfile", "-File", str(SCRIPT_DIR / "package-runner-bundle.ps1"),
+                 "-BuildDir", str(root), "-OutDir", str(root / "dist"), "-Config", "Release"],
+                capture_output=True, text=True, errors="replace", timeout=120,
+            )
+            self.assertEqual(package.returncode, 0, package.stdout + package.stderr)
+            archive, = (root / "dist").glob("*.zip")
+            target = root / "runner"
+            install = run_cli("install", "--bundle", str(archive), "--target", str(target), "--json")
+            self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+            with zipfile.ZipFile(archive) as bundle:
+                payloads = [e for e in bundle.infolist() if not e.is_dir()]
+                self.assertEqual(json.loads(install.stdout)["verified_checksums"], len(payloads) - 1)
+            for asset in ("lib/ui_kit_atlas.png", "examples/ui_kit_examples/banner.png",
+                          "examples/game_ui_quadrants.png", "examples/game_ui_demo/icon.png",
+                          "examples/game_ui_demo/wallpaper.png", "examples/game_ui_demo/wallpaper_blurred.png",
+                          "examples/game_ui_demo/click.wav"):
+                with self.subTest(asset=asset):
+                    self.assertEqual((target / "scripts" / asset).read_bytes(), (SCRIPT_DIR / asset).read_bytes())
+
     def test_install_checks_raw_bundle_before_planning_or_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

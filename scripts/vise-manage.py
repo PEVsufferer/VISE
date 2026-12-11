@@ -1639,6 +1639,14 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
 
     if low.startswith("profiles/") and rel.count("/") == 1 and low.endswith(".json"):
         return True
+    if low in (
+        "scripts/examples/game_ui_quadrants.png",
+        "scripts/examples/game_ui_demo/icon.png",
+        "scripts/examples/game_ui_demo/wallpaper.png",
+        "scripts/examples/game_ui_demo/wallpaper_blurred.png",
+        "scripts/examples/game_ui_demo/click.wav",
+    ):
+        return True
     if low.endswith(".png") and low.rpartition("/")[0] in ("scripts/lib", "scripts/examples/ui_kit_examples"):
         return True
     if low.startswith("scripts/") and low.endswith(".luau") and "/.disabled/" not in low:
