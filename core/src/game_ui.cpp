@@ -4597,7 +4597,7 @@ struct PhoneGrid {
 template <typename T>
 bool phone_read(uint64_t address, T& value) noexcept
 {
-    if (!address)
+    if (address < 0x10000ull || address >= 0x0000800000000000ull)
         return false;
     std::memcpy(&value, reinterpret_cast<void*>(static_cast<uintptr_t>(address)),
                 sizeof(value));
@@ -4607,7 +4607,7 @@ bool phone_read(uint64_t address, T& value) noexcept
 template <typename T>
 bool phone_write(uint64_t address, T value) noexcept
 {
-    if (!address)
+    if (address < 0x10000ull || address >= 0x0000800000000000ull)
         return false;
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), &value,
                 sizeof(value));
@@ -5310,7 +5310,8 @@ void resolve_phone_contacts(void* user)
             if (!phone_read(entry + 8u, binding) || !binding ||
                 !phone_read(binding + 0x4C0u, handle) ||
                 (handle & 0x8000000Fu) != 0x80000002u ||
-                !phone_read(binding + 0x4C4u, owner) || owner != state.thread ||
+                !phone_read(binding + 0x4C4u, owner) ||
+                (state.thread != 0u && owner != state.thread) ||
                 !phone_read(binding + 0x4C8u, class_id) || class_id != phone_contacts_class)
                 return;
             const uint64_t object = reinterpret_cast<uint64_t>(game.phone_resolve_ui_handle(handle));
@@ -5335,13 +5336,18 @@ uint64_t phone_contacts_object(GameUiRuntime& runtime, uint32_t thread) noexcept
             phone_read(klass + 0x18u, class_id) && class_id == phone_contacts_class)
             return direct;
     }
-    if (!runtime.game.phone_resolve_ui_handle || !thread || !phone_take_lock(runtime, true))
+    const bool mocked_thread =
+        runtime.game.phone_vm_thread_id && runtime.game.phone_vm_thread_id != &phone_vm_thread_id;
+    if (!runtime.game.phone_resolve_ui_handle || (mocked_thread && !thread) ||
+        !phone_take_lock(runtime, true))
         return 0u;
     PhoneContactRoot root{&runtime, thread};
     const auto fault = invoke_guarded(resolve_phone_contacts, &root);
     const bool unlocked = phone_take_lock(runtime, false);
     if (fault.faulted)
         disable_phone(runtime, "game ui phone: resolving the Contacts binding faulted");
+    if (!fault.faulted && unlocked && root.object != 0u)
+        runtime.phone_contacts_obj.store(root.object, std::memory_order_release);
     return fault.faulted || !unlocked ? 0u : root.object;
 }
 
@@ -5555,8 +5561,18 @@ void update_phone_contacts(GameUiRuntime& runtime, uint32_t thread, PhoneContact
             return;
         }
         if (index == list.count) {
-            if (source.object)
+            if (source.object) {
                 append_phone_contact(runtime, thread, list, source, entry);
+            } else {
+                static std::atomic<uint32_t> last_empty{0xFFFFFFFFu};
+                if (last_empty.exchange(list.count) != list.count) {
+                    char line[140] = {};
+                    std::snprintf(line, sizeof(line),
+                                  "game ui phone: contacts list count=%u room=%u has no stock row template",
+                                  list.count, list.room);
+                    report(runtime, line);
+                }
+            }
             return;
         }
         if (!ours)
@@ -5631,9 +5647,26 @@ void phone_contact_peek_checked(void* user)
             ? runtime.game.phone_vm_thread_id()
             : 0u;
     const auto object = phone_contacts_object(runtime, thread);
-    PhoneContactList list{};
-    if (!read_phone_contacts_list(object, list))
+    if (object == 0u)
         return;
+    PhoneContactList list{};
+    if (!read_phone_contacts_list(object, list)) {
+        uint32_t screen = 0u;
+        uint8_t sheet = 0u;
+        phone_read(object + contacts_screen_field, screen);
+        phone_read(object + contacts_main_sheet_field, sheet);
+        static std::atomic<uint64_t> last_state{0u};
+        const uint64_t key = (static_cast<uint64_t>(screen) << 8u) | sheet;
+        if (last_state.exchange(key) != key) {
+            char line[160] = {};
+            std::snprintf(line, sizeof(line),
+                          "game ui phone: contacts state obj=%p screen=0x%08X sheet=%u",
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(object)),
+                          screen, static_cast<unsigned>(sheet));
+            report(runtime, line);
+        }
+        return;
+    }
     if (!has_event) {
         update_phone_contacts(runtime, thread, list);
         return;
@@ -5892,6 +5925,12 @@ vise_status_t VISE_CALL api_phone_contact_add(
     it->picture_key = picture_key;
     it->active = true;
     *out_id = it->id;
+    {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line), "game ui phone: contact registered id=0x%08X name=%s",
+                      it->id, name_text.c_str());
+        report(runtime, line);
+    }
     return VISE_OK;
 }
 
@@ -8212,7 +8251,16 @@ void phone_detour_report(GameUiRuntime& runtime, const FaultReport& fault,
                          const char* what) noexcept
 {
     if (fault.faulted) {
-        disable_phone(runtime, what);
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "%s (ip=%p mod=%s+0x%llX addr=%p access=%u)",
+                      what,
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(fault.fault_ip)),
+                      fault.module_name[0] ? fault.module_name.data() : "?",
+                      static_cast<unsigned long long>(fault.module_rva),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(fault.fault_addr)),
+                      fault.access_type);
+        disable_phone(runtime, line);
         return;
     }
 }
