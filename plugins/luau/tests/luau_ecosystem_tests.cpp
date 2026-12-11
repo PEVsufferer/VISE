@@ -6970,6 +6970,164 @@ bool error_messages_tests()
     return true;
 }
 
+bool phone_contacts_tests()
+{
+    struct Contacts {
+        std::array<bool, 2> live{};
+        uint32_t called = 0u;
+        bool supported = false;
+    } contacts;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &contacts;
+    bridge.status = [](void* ctx, const char** out) -> vise_status_t {
+        *out = static_cast<Contacts*>(ctx)->supported
+            ? "phone_contacts=ready"
+            : "phone_contacts=not_supported";
+        return VISE_OK;
+    };
+    bridge.phone_contact_add = [](void* ctx, uint32_t id, const char* name, const char* subtitle,
+                                  uint64_t picture, uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<Contacts*>(ctx);
+        if (!state.supported)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (std::strcmp(name, "Handler") == 0 &&
+            (std::strcmp(subtitle, "Contracts") != 0 || picture != 0x1234u))
+            return VISE_ERR_INVALID_ARG;
+        if (id != 0u) {
+            if (id > state.live.size() || !state.live[id - 1u])
+                return VISE_ERR_NOT_FOUND;
+            *out = id;
+            return VISE_OK;
+        }
+        for (std::size_t i = 0u; i < state.live.size(); ++i) {
+            if (state.live[i])
+                continue;
+            state.live[i] = true;
+            *out = static_cast<uint32_t>(i + 1u);
+            return VISE_OK;
+        }
+        return VISE_ERR_OUT_OF_MEMORY;
+    };
+    bridge.phone_contact_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& state = *static_cast<Contacts*>(ctx);
+        if (id == 0u || id > state.live.size() || !state.live[id - 1u])
+            return VISE_ERR_NOT_FOUND;
+        state.live[id - 1u] = false;
+        if (state.called == id)
+            state.called = 0u;
+        return VISE_OK;
+    };
+    bridge.phone_contact_poll = [](void* ctx, uint32_t id, uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<Contacts*>(ctx);
+        *out = state.called == id ? id : 0u;
+        if (*out != 0u)
+            state.called = 0u;
+        return VISE_OK;
+    };
+
+    {
+        auto legacy = bridge;
+        legacy.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_contact_add));
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&legacy) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local id, err = vise.gameui.phone_contact_add("Handler")
+            assert(id == false and err == "not_supported")
+            local called, why = vise.gameui.phone_contact_poll(1)
+            assert(called == false and why == "not_supported")
+            vise.log("LEGACY_CONTACTS_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "LEGACY_CONTACTS_OK"));
+        host.plugin.stop();
+    }
+
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("phone-contacts");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        std::string source;
+        const auto path = std::string(name) + ".luau";
+        CHECK(read_file_text(lib / path, source));
+        CHECK(dir.write(("lib/" + path).c_str(), source));
+    }
+    CHECK(dir.write("contacts.luau", R"lua(
+        local GameUI = require("game_ui")
+        local registered: number? = nil
+        local phase = 0
+        local called = 0
+        vise.on_tick(function()
+            phase += 1
+            GameUI.update()
+            if phase == 1 then
+                assert(GameUI.capabilities.phone_contacts == false)
+                local id, err = GameUI.phone.contact({ name = "Handler" })
+                assert(id == nil and err == "not_supported")
+                vise.log("CONTACTS_UNSUPPORTED")
+            elseif phase == 2 then
+                assert(GameUI.capabilities.phone_contacts == "native")
+                local id = assert(GameUI.phone.contact({
+                    name = "Handler", subtitle = "Contracts", picture = "0x1234",
+                    on_call = function()
+                        called = -1
+                    end,
+                }))
+                registered = id
+                assert(GameUI.phone.contact({
+                    id = id, name = "Updated", on_call = function(value)
+                        called = value
+                    end,
+                }) == id)
+                local other = assert(GameUI.phone.contact({ name = "Dispatcher" }))
+                local extra, why = GameUI.phone.contact({ name = "Capacity" })
+                assert(extra == nil and why == "out_of_memory")
+                assert(GameUI.phone.remove("contact", other))
+                local bad, err = vise.gameui.phone_contact_add("bad\0name")
+                assert(bad == false and err == "invalid_arg")
+                vise.log("CONTACTS_REGISTERED")
+            elseif phase == 3 then
+                assert(called == registered)
+                assert(vise.gameui.phone_contact_poll(registered) == 0)
+                GameUI.close_all()
+                assert(vise.gameui.phone_contact_poll(registered) == false)
+                vise.log("CONTACTS_CLOSED")
+            elseif phase == 4 then
+                assert(type(vise.gameui.phone_contact_add("Unload")) == "number")
+                vise.log("CONTACTS_UNLOAD_READY")
+            end
+        end)
+    )lua"));
+
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge != nullptr);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int i = 0; i < 4 && !has_info(host.logs, "CONTACTS_UNSUPPORTED"); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_UNSUPPORTED"));
+    contacts.supported = true;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_REGISTERED"));
+    CHECK(contacts.live[0] && !contacts.live[1]);
+    contacts.called = 1u;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_CLOSED"));
+    CHECK(!contacts.live[0] && !contacts.live[1]);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_UNLOAD_READY"));
+    CHECK(contacts.live[0]);
+    host.plugin.stop();
+    CHECK(!contacts.live[0] && !contacts.live[1]);
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    return true;
+}
+
 bool phone_canvas_tests()
 {
     struct MockUi {
@@ -7469,12 +7627,14 @@ int main(int argc, char** argv)
         return error_messages_tests() ? 0 : 1;
     if (scenario == "phone_canvas")
         return phone_canvas_tests() ? 0 : 1;
+    if (scenario == "phone_contacts")
+        return phone_contacts_tests() ? 0 : 1;
     if (scenario == "ui_kit")
         return ui_kit_tests() ? 0 : 1;
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

@@ -836,6 +836,7 @@ public:
 
     ~Script() noexcept
     {
+        release_phone_contacts();
         release_owned_canvases();
         if (event_bus_)
             event_bus_->unsubscribe_owner(this);
@@ -853,6 +854,7 @@ public:
     void tick(double dt);
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
+    void release_phone_contacts() noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -1006,6 +1008,9 @@ private:
     static int gameui_page_poll(lua_State*);
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
+    static int gameui_phone_contact_add(lua_State*);
+    static int gameui_phone_contact_remove(lua_State*);
+    static int gameui_phone_contact_poll(lua_State*);
     static int gameui_phone_reminder_add(lua_State*);
     static int gameui_phone_message_send(lua_State*);
     static int gameui_phone_feed_post(lua_State*);
@@ -1079,6 +1084,7 @@ private:
     int clip_stack_depth_ = 0;
     int clip_stack_floor_ = 0;
     std::vector<uint32_t> owned_canvases_;
+    std::vector<uint32_t> owned_phone_contacts_;
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
@@ -1463,6 +1469,12 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "page_update");
     lua_pushcfunction(vm, gameui_page_poll, "vise.gameui.page_poll");
     lua_setfield(vm, -2, "page_poll");
+    lua_pushcfunction(vm, gameui_phone_contact_add, "vise.gameui.phone_contact_add");
+    lua_setfield(vm, -2, "phone_contact_add");
+    lua_pushcfunction(vm, gameui_phone_contact_remove, "vise.gameui.phone_contact_remove");
+    lua_setfield(vm, -2, "phone_contact_remove");
+    lua_pushcfunction(vm, gameui_phone_contact_poll, "vise.gameui.phone_contact_poll");
+    lua_setfield(vm, -2, "phone_contact_poll");
 
     lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
@@ -3123,6 +3135,7 @@ void Script::unload(UnloadReason reason)
         lua_unref(vm, fn_ref);
     }
     unload_handler_count_ = 0;
+    release_phone_contacts();
     release_texture_sets();
 
     // The cleanup is done, but the VM lives until every script leaving in this pass has
@@ -3528,6 +3541,16 @@ struct Runtime {
         for (auto& entry : watched) {
             if (entry.second.active)
                 entry.second.active->release_owned_canvases();
+        }
+    }
+
+    void release_all_phone_contacts() noexcept
+    {
+        if (active)
+            active->release_phone_contacts();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_phone_contacts();
         }
     }
 
@@ -4535,6 +4558,120 @@ int Script::gameui_phone_app_remove(lua_State* vm)
     return push_gameui_ok(vm, bridge->phone_app_remove(bridge->ctx, id));
 }
 
+bool gameui_contacts_present(const vise_gameui_api_v1& bridge) noexcept
+{
+    return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, phone_contact_poll),
+                             sizeof(bridge.phone_contact_poll)) &&
+           bridge.phone_contact_add && bridge.phone_contact_remove && bridge.phone_contact_poll;
+}
+
+bool read_gameui_contact_id(lua_State* vm, int index, uint32_t& id)
+{
+    uint64_t value = 0u;
+    if (lua_type(vm, index) != LUA_TNUMBER || !read_gameui_u64(vm, index, value) ||
+        value == 0u || value > (std::numeric_limits<uint32_t>::max)())
+        return false;
+    id = static_cast<uint32_t>(value);
+    return true;
+}
+
+int Script::gameui_phone_contact_add(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_contacts_present(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t requested_id = 0u;
+    uint64_t picture = 0u;
+    if ((!lua_isnoneornil(vm, 4) && !read_gameui_contact_id(vm, 4, requested_id)) ||
+        !read_gameui_u64(vm, 3, picture) || lua_type(vm, 1) != LUA_TSTRING ||
+        (!lua_isnoneornil(vm, 2) && lua_type(vm, 2) != LUA_TSTRING))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    std::size_t name_size = 0u;
+    std::size_t subtitle_size = 0u;
+    const char* name = lua_tolstring(vm, 1, &name_size);
+    const bool has_subtitle = lua_type(vm, 2) == LUA_TSTRING;
+    const char* subtitle = has_subtitle ? lua_tolstring(vm, 2, &subtitle_size) : "";
+    if (std::memchr(name, '\0', name_size) || std::memchr(subtitle, '\0', subtitle_size))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    auto& owned = script(vm).owned_phone_contacts_;
+    if (requested_id != 0u &&
+        std::find(owned.begin(), owned.end(), requested_id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    uint32_t id = 0u;
+    if (requested_id == 0u) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_UNAVAILABLE);
+        }
+    }
+    const auto status = bridge->phone_contact_add(
+        bridge->ctx, requested_id, name, subtitle, picture, &id);
+    if (status == VISE_OK && requested_id == 0u)
+        owned.push_back(id);
+    return push_gameui_id(vm, status, id);
+}
+
+int Script::gameui_phone_contact_remove(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_contacts_present(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_contact_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& owned = script(vm).owned_phone_contacts_;
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    const auto status = bridge->phone_contact_remove(bridge->ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
+}
+
+int Script::gameui_phone_contact_poll(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_contacts_present(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_contact_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_phone_contacts_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    uint32_t called_id = 0u;
+    const auto status = bridge->phone_contact_poll(bridge->ctx, id, &called_id);
+    return push_gameui_id(vm, status, called_id);
+}
+
+void Script::release_phone_contacts() noexcept
+{
+    if (owned_phone_contacts_.empty() || !vm_)
+        return;
+    const auto* bridge = gameui_bridge(vm_.get());
+    if (bridge && gameui_contacts_present(*bridge)) {
+        for (const auto id : owned_phone_contacts_)
+            (void)bridge->phone_contact_remove(bridge->ctx, id);
+    }
+    owned_phone_contacts_.clear();
+}
+
 int Script::gameui_phone_reminder_add(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -5162,6 +5299,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->shutting_down = true;
         runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
+        runtime->release_all_phone_contacts();
         runtime->gameui.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
     }
@@ -5245,6 +5383,8 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
             bridge->version != VISE_GAMEUI_API_VERSION || !bridge->ctx)
             return VISE_ERR_ABI_MISMATCH;
     }
+    if (runtime->gameui.load(std::memory_order_acquire) != bridge)
+        runtime->release_all_phone_contacts();
     runtime->gameui.store(bridge, std::memory_order_release);
     return VISE_OK;
 }

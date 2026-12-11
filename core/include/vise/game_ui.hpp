@@ -324,6 +324,20 @@ typedef struct vise_gameui_api_v1 {
         float y,
         float w,
         float h);
+
+    /* Contacts. Pass id = 0 to register, or an existing id to update.
+     * subtitle may be NULL and picture_key may be 0. Poll consumes one call
+     * event for id and writes id, or 0 when there is no event. The current
+     * build returns NOT_SUPPORTED until the dial path is verified. */
+    vise_status_t (VISE_CALL* phone_contact_add)(
+        void* ctx,
+        uint32_t id,
+        const char* name,
+        const char* subtitle,
+        uint64_t picture_key,
+        uint32_t* out_id);
+    vise_status_t (VISE_CALL* phone_contact_remove)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* phone_contact_poll)(void* ctx, uint32_t id, uint32_t* out_called_id);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

@@ -89,6 +89,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | Own page in the title UI (`page`, `close_page`) | - | **Native** | 3 |
 | Own Scaleform movie (`movie`, `close_movie`) | - | **Native** | 3 |
 | Phone apps/grid (`phone.app`, `phone.open`) | - | **Native** | 6 |
+| Phone Contacts (`phone.contact`) | - | Unavailable in 1.0.2.1 | 6 |
 | Phone reminders (`phone.reminder`) | - | **Native** | 6 |
 | WhatUp/messages (`phone.message`) | - | **Native** | 6 |
 | Social feed/posts (`phone.post`) | - | **Native** | 6 |
@@ -109,7 +110,7 @@ not installed) and `capabilities.hint` is `"luau"`; with it, `capabilities.notic
 is `"native"` while `capabilities.hint` stays `"luau"`. That is deliberate: the
 hint box is not the tip/toast/banner/big/card/choice family and the native table
 has no hint kind. The detailed capability keys are
-`notice_kinds`, `phone_apps`, `phone_reminders`, `phone_messages`, `phone_feed`,
+`notice_kinds`, `phone_apps`, `phone_contacts`, `phone_reminders`, `phone_messages`, `phone_feed`,
 `phone_wallpaper`, `phone_pictures`, `pause_rows`, `settings_rows` and
 `radio_stations`. `capabilities.map` is `"luau"` while the blip natives are
 available and `false` otherwise.
@@ -270,6 +271,7 @@ falls back to the hint box, the same as `GameUI.hint`.
 
 ```luau
 GameUI.phone.app(opts) -> id?, err?
+GameUI.phone.contact(opts) -> id?, err?
 GameUI.phone.open(app) -> boolean, err?
 GameUI.phone.reminder(opts) -> id?, err?
 GameUI.phone.message(opts) -> id?, err?
@@ -279,8 +281,25 @@ GameUI.phone.picture(opts) -> id?, err?
 GameUI.phone.remove(kind, id) -> boolean, err?
 ```
 
-`kind` for `remove` is `"app"`, `"reminder"`, `"message"`, `"post"` or
-`"picture"`. Option shapes are in the provider contract below.
+`kind` for `remove` is `"app"`, `"contact"`, `"reminder"`, `"message"`,
+`"post"` or `"picture"`. Option shapes are in the provider contract below.
+
+The Contacts API is present for compatibility. The game bridge reports
+`capabilities.phone_contacts = false` in 1.0.2.1 and registration returns
+`nil, "not_supported"` when the bridge is loaded. The current native evidence
+covers the visible row layout and the script's separate contact lookup. Safe
+insertion and interception of a custom call still need verification.
+[Phone Contacts findings](re-deep/phone-contacts-1.0.2.1.md)
+
+A provider that supports Contacts returns a numeric id from
+`GameUI.phone.contact({ name, subtitle?, picture?, on_call? })`. Pass that id
+as `opts.id` when updating the registration. `picture` is a picture key.
+`GameUI.update()` polls active registrations and invokes `on_call(id)` once
+per consumed event. `GameUI.phone.remove("contact", id)` and
+`GameUI.close_all()` release registrations. Raw Luau callers can use
+`vise.gameui.phone_contact_add(name, subtitle?, picture?, id?)`,
+`vise.gameui.phone_contact_remove(id)` and `vise.gameui.phone_contact_poll(id)`.
+The raw poll returns the called id or `0` while idle.
 
 ### Pause and Settings (bridge-only)
 
@@ -454,13 +473,14 @@ error text.
 | `movie_play(opts)` | `{ name, x?, y?, w?, h?, on_close? }` | `id, err?` |
 | `movie_close(id)` | movie id | `bool, err?` |
 | `phone_app(opts)` | `{ id, label, icon?, on_select? }` | `id, err?` |
+| `phone_contact(opts)` | `{ id?, name, subtitle?, picture?, on_call? }` | `id, err?` |
 | `phone_open(app)` | app id | `bool, err?` |
 | `phone_reminder(opts)` | `{ title, body, icon?, due? }` | `id, err?` |
 | `phone_message(opts)` | `{ conversation, sender, body, picture? }` | `id, err?` |
 | `phone_post(opts)` | `{ author, body, picture? }` | `id, err?` |
 | `phone_wallpaper(opts)` | `{ path }` or a path string | `bool, err?` |
 | `phone_picture(opts)` | `{ path, name? }` | `id, err?` |
-| `phone_remove(kind, id)` | `kind` is `app`, `reminder`, `message`, `post` or `picture` | `bool, err?` |
+| `phone_remove(kind, id)` | `kind` is `app`, `contact`, `reminder`, `message`, `post` or `picture` | `bool, err?` |
 | `pause_row(opts)` | `{ text, on_select?, enabled?, section? }` | `id, err?` |
 | `pause_remove(id)` | row id | `bool, err?` |
 | `settings_row(opts)` | `{ section, label, kind = toggle/choice/slider, value?, on_change? }` | `id, err?` |
