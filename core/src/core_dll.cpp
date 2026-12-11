@@ -13,6 +13,7 @@
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
 #include <vise/gps_route.hpp>
+#include <vise/cash.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/process_scanner.hpp>
@@ -3057,6 +3058,7 @@ private:
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::GpsRouteNative gps_route_state{};
+            vise::core::CashNative cash_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
@@ -3615,6 +3617,25 @@ private:
             } else {
                 log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) +
                                        " not offered");
+            }
+
+            // VISE::_ADD_CASH: 1.0.2.1 only, its inventory code checked byte for byte.
+            if (matched_profile->build == "1.0.2.1" &&
+                !native_registry.contains(vise::core::cash_native_hash)) {
+                if (const char* refused = vise::core::resolve_cash(
+                        static_cast<uintptr_t>(matched_base), cash_state.game)) {
+                    log(VISE_LOG_WARN, std::string(vise::core::cash_native_name) +
+                                           " not offered: " + refused);
+                } else {
+                    cash_state.notify_field = &vise::core::game_ui_notify_field;
+                    cash_state.log = [](bool warn, const char* line) {
+                        log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                    };
+                    if (native_registry.register_native(vise::core::cash_native_hash,
+                                                        &vise::core::cash_native, &cash_state,
+                                                        vise::core::cash_native_name) == VISE_OK)
+                        log(VISE_LOG_INFO, std::string(vise::core::cash_native_name) + " ready");
+                }
             }
 
             log(VISE_LOG_INFO,

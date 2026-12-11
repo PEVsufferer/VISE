@@ -8621,6 +8621,15 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
     }
 }
 
+bool game_ui_notify_field(uint64_t field) noexcept
+{
+    GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+    if (!runtime || !runtime->phone_ready.load(std::memory_order_acquire) ||
+        runtime->phone_disabled.load(std::memory_order_acquire))
+        return false;
+    return phone_notify_field(*runtime, field);
+}
+
 void game_ui_phone_hook_install(
     void* register_original,
     void* unregister_original,

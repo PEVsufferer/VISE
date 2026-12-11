@@ -321,6 +321,7 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
     "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
+    "VISE::_ADD_CASH": "u32,i64->i64",
 }
 
 # `buf` arguments a native writes into: these take a buffer, never a `str` in its place.
@@ -346,6 +347,7 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
     "0X5649534547505331": "VISE::_START_GPS_ROUTE",
+    "0X5649534543415331": "VISE::_ADD_CASH",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.
