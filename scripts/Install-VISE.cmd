@@ -257,7 +257,18 @@ function Copy-FileLiteral {
     if (-not [string]::IsNullOrWhiteSpace($parent)) {
         Ensure-Directory -DirPath $parent
     }
-    [System.IO.File]::Copy($Source, $Destination, $Overwrite)
+    if (-not $Overwrite -or -not [System.IO.File]::Exists($Destination)) {
+        [System.IO.File]::Copy($Source, $Destination, $Overwrite)
+        return
+    }
+    # Copy next to the destination first, so a failed write never leaves it half-written.
+    $temp = "$Destination.vise-tmp-$PID"
+    try {
+        [System.IO.File]::Copy($Source, $temp, $true)
+        [System.IO.File]::Replace($temp, $Destination, [NullString]::Value)
+    } finally {
+        if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+    }
 }
 
 function Sanitize-UserPath {
@@ -363,6 +374,58 @@ function Get-FileSha256Lower {
     } finally {
         $sha.Dispose()
     }
+}
+
+# What the last install wrote: its file list and the SHA-256 of each file (absent in older manifests).
+function Read-InstallRecord {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    $record = @{ Found = $false; Files = @(); Hashes = @{} }
+    $path = Join-Path $Dir $MANIFEST_NAME
+    if (-not [System.IO.File]::Exists($path)) { return $record }
+    try {
+        $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        if ($data.PSObject.Properties['installed_files']) {
+            $record.Files = @($data.installed_files | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ -replace '\\', '/' })
+        }
+        if ($data.PSObject.Properties['file_hashes']) {
+            foreach ($prop in $data.file_hashes.PSObject.Properties) { $record.Hashes[$prop.Name] = [string]$prop.Value }
+        }
+        $record.Found = $true
+    } catch {
+        Write-Warn "Could not parse $MANIFEST_NAME; falling back to standard VISE file list."
+    }
+    return $record
+}
+
+# Where a file lives now: a plugin or script the user moved into .disabled/ stays there.
+function Resolve-DisabledRel {
+    param(
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [Parameter(Mandatory = $true)][string]$Rel
+    )
+    if ($Rel -match '^(plugins|scripts)/([^/]+)$') {
+        $disabled = "$($Matches[1])/.disabled/$($Matches[2])"
+        if ([System.IO.File]::Exists((Join-Path $Dir $disabled)) -and -not [System.IO.File]::Exists((Join-Path $Dir $Rel))) {
+            return $disabled
+        }
+    }
+    return $Rel
+}
+
+# Copies a file to <name>.pre-vise.bak[-N], never replacing a different earlier backup. Returns the backup name.
+function Backup-PreVise {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $base = "$LiteralPath.pre-vise.bak"
+    $hash = Get-FileSha256Lower -LiteralPath $LiteralPath
+    $candidate = $base
+    $n = 2
+    while ([System.IO.File]::Exists($candidate)) {
+        if ((Get-FileSha256Lower -LiteralPath $candidate) -ceq $hash) { return (Split-Path -Leaf $candidate) }
+        $candidate = "$base-$n"
+        $n++
+    }
+    Copy-FileLiteral -Source $LiteralPath -Destination $candidate -Overwrite $false
+    return (Split-Path -Leaf $candidate)
 }
 
 function Get-RunningRunners {
@@ -870,6 +933,8 @@ function Copy-DirectoryRecursiveTracked {
         [Parameter(Mandatory = $true)][string]$RelRoot,
         [Parameter(Mandatory = $true)][System.Collections.Generic.List[string]]$TrackedFiles,
         [Parameter(Mandatory = $true)][bool]$SameFolder,
+        [Parameter(Mandatory = $true)][hashtable]$OldHashes,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
         [string[]]$PreserveIfExists = @()
     )
     $normSrc = Normalize-DirPath $SourceDir
@@ -889,13 +954,34 @@ function Copy-DirectoryRecursiveTracked {
     foreach ($f in $files) {
         $relInside = $f.FullName.Substring($normSrc.Length).TrimStart('\', '/')
         $relTarget = ($RelRoot + '/' + ($relInside -replace '\\', '/'))
-        $destFile  = Join-Path $DestRoot ($relTarget -replace '/', '\')
+        $destRel   = Resolve-DisabledRel -Dir $DestRoot -Rel $relTarget
+        $destFile  = Join-Path $DestRoot ($destRel -replace '/', '\')
         if ($preserveSet.Contains($relTarget) -and [System.IO.File]::Exists($destFile)) {
             Write-Info "Preserved existing $relTarget"
             continue
         }
-        if (-not $SameFolder) {
+        $srcHash = Get-FileSha256Lower -LiteralPath $f.FullName
+        $oldHash = $OldHashes[$relTarget]
+        if ($SameFolder) {
+            # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
+            $NewHashes[$relTarget] = if ($oldHash) { $oldHash } else { $srcHash }
+        } else {
+            if ($relTarget -like 'scripts/*' -and [System.IO.File]::Exists($destFile)) {
+                $current = Get-FileSha256Lower -LiteralPath $destFile
+                if ($current -cne $srcHash) {
+                    if (-not $oldHash) {
+                        $bak = Backup-PreVise -LiteralPath $destFile
+                        Write-Info "Backed up $destRel to $bak"
+                    } elseif ($current -cne $oldHash) {
+                        Write-Warn "Kept your edited $destRel (delete it and reinstall to get the new version)"
+                        $NewHashes[$relTarget] = $oldHash
+                        $TrackedFiles.Add($relTarget)
+                        continue
+                    }
+                }
+            }
             Copy-FileLiteral -Source $f.FullName -Destination $destFile -Overwrite $true
+            $NewHashes[$relTarget] = $srcHash
         }
         $TrackedFiles.Add($relTarget)
         $count++
@@ -935,18 +1021,20 @@ function Invoke-InstallCore {
     $iniStatus = 'created'
 
     try {
-        # 1. Backup a pre-existing non-VISE xinput1_4.dll ONCE (NEVER overwrite existing backup!).
+        $record = Read-InstallRecord -Dir $TargetDir
+        $newHashes = [ordered]@{}
+
+        # 1. Back up any xinput1_4.dll VISE did not write (NEVER overwrite an existing backup!).
         $srcXinput    = Join-Path $BundleDir 'xinput1_4.dll'
         $targetXinput = Join-Path $TargetDir 'xinput1_4.dll'
         $xinputBak    = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
-        if (-not $sameFolder -and [System.IO.File]::Exists($targetXinput) -and -not [System.IO.File]::Exists($xinputBak)) {
-            if (-not (Test-HasViseInstalled -Dir $TargetDir)) {
-                $srcHash = Get-FileSha256Lower -LiteralPath $srcXinput
-                $dstHash = Get-FileSha256Lower -LiteralPath $targetXinput
-                if ($srcHash -cne $dstHash) {
-                    Copy-FileLiteral -Source $targetXinput -Destination $xinputBak -Overwrite $false
-                    Write-Info 'Backed up pre-existing xinput1_4.dll to xinput1_4.dll.pre-vise.bak'
-                }
+        if (-not $sameFolder -and [System.IO.File]::Exists($targetXinput)) {
+            $current = Get-FileSha256Lower -LiteralPath $targetXinput
+            $oldHash = $record.Hashes['xinput1_4.dll']
+            $foreign = (-not (Test-HasViseInstalled -Dir $TargetDir)) -or ($oldHash -and $current -cne $oldHash)
+            if ($foreign -and $current -cne (Get-FileSha256Lower -LiteralPath $srcXinput)) {
+                $bak = Backup-PreVise -LiteralPath $targetXinput
+                Write-Info "Backed up pre-existing xinput1_4.dll to $bak"
             }
         }
         $hasXinputBackup = [System.IO.File]::Exists($xinputBak)
@@ -959,6 +1047,7 @@ function Invoke-InstallCore {
                 Copy-FileLiteral -Source $src -Destination $dst -Overwrite $true
             }
             $trackedFiles.Add($dll)
+            $newHashes[$dll] = Get-FileSha256Lower -LiteralPath $src
             Write-Ok "Installed $dll"
         }
 
@@ -993,13 +1082,13 @@ function Invoke-InstallCore {
         $trackedFiles.Add('vise.ini')
 
         # 4. Copy profiles/, plugins/ (preserving user plugin configs), scripts/ (preserving user scripts), tools/.
-        $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder
+        $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
         Write-Ok "Installed profiles/ ($profilesCount file(s))"
 
-        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -PreserveIfExists $PRESERVED_PLUGIN_FILES
+        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -PreserveIfExists $PRESERVED_PLUGIN_FILES
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
 
-        $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder
+        $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
         Write-Ok "Installed scripts/ ($scriptsCount file(s))"
 
         # Clean up legacy pre-v0.4 active starter files that were moved into
@@ -1012,8 +1101,23 @@ function Invoke-InstallCore {
         foreach ($item in $retiredDefaults) {
             $oldFile   = Join-Path $TargetDir $item.Active
             $movedFile = Join-Path $TargetDir $item.Moved
-            if ([System.IO.File]::Exists($oldFile) -and [System.IO.File]::Exists($movedFile)) {
+            $activeRel = $item.Active -replace '\\', '/'
+            # A manifest that does not list the active path means the user put the file there.
+            $userAdded = $record.Found -and ($record.Files -notcontains $activeRel)
+            if (-not $userAdded -and [System.IO.File]::Exists($oldFile) -and [System.IO.File]::Exists($movedFile)) {
                 try {
+                    if ($activeRel -like 'scripts/*') {
+                        $current = Get-FileSha256Lower -LiteralPath $oldFile
+                        $oldHash = $record.Hashes[$activeRel]
+                        if ($oldHash -and $current -cne $oldHash) {
+                            Write-Warn "Kept your edited $($item.Active)"
+                            continue
+                        }
+                        if (-not $oldHash -and $current -cne (Get-FileSha256Lower -LiteralPath $movedFile)) {
+                            $bak = Backup-PreVise -LiteralPath $oldFile
+                            Write-Info "Backed up $($item.Active) to $bak"
+                        }
+                    }
                     [System.IO.File]::Delete($oldFile)
                     Write-Ok "Removed retired starter '$($item.Active)' (now in $($item.Moved))"
                 } catch {}
@@ -1022,7 +1126,7 @@ function Invoke-InstallCore {
 
         $bundleToolsDir = Join-Path $BundleDir 'tools'
         if ([System.IO.Directory]::Exists($bundleToolsDir)) {
-            $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder
+            $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
             Write-Ok "Installed tools/ ($toolsCount file(s))"
         }
 
@@ -1034,7 +1138,7 @@ function Invoke-InstallCore {
 
         $bundleModsDir = Join-Path $BundleDir 'mods'
         if ([System.IO.Directory]::Exists($bundleModsDir)) {
-            $null = Copy-DirectoryRecursiveTracked -SourceDir $bundleModsDir -DestRoot $TargetDir -RelRoot 'mods' -TrackedFiles $trackedFiles -SameFolder $sameFolder
+            $null = Copy-DirectoryRecursiveTracked -SourceDir $bundleModsDir -DestRoot $TargetDir -RelRoot 'mods' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
         }
 
         $dstModsReadme   = Join-Path $modsDir 'README.txt'
@@ -1058,6 +1162,7 @@ function Invoke-InstallCore {
             runner_exes               = @($RunnerExes)
             backed_up_existing_xinput = $hasXinputBackup
             installed_files           = $uniqueTracked
+            file_hashes               = $newHashes
         }
         $manifestPath = Join-Path $TargetDir $MANIFEST_NAME
         $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
@@ -1129,19 +1234,9 @@ function Invoke-UninstallCore {
     $manifestPath = Join-Path $TargetDir $MANIFEST_NAME
     $filesToRemove = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
-    if ([System.IO.File]::Exists($manifestPath)) {
-        try {
-            $mData = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-            if ($null -ne $mData.installed_files) {
-                foreach ($rf in @($mData.installed_files)) {
-                    if (-not [string]::IsNullOrWhiteSpace($rf)) {
-                        [void]$filesToRemove.Add(($rf -replace '\\', '/'))
-                    }
-                }
-            }
-        } catch {
-            Write-Warn "Could not parse $MANIFEST_NAME; falling back to standard VISE file list."
-        }
+    $record = Read-InstallRecord -Dir $TargetDir
+    foreach ($rf in $record.Files) {
+        [void]$filesToRemove.Add($rf)
     }
 
     # Standard VISE files (covers manual/Ignition installs too; never includes runner exes, SDL3.dll, or user mods/saves).
@@ -1194,15 +1289,42 @@ function Invoke-UninstallCore {
 
     # Filter to files that actually exist in TargetDir AND never delete .exe, SDL3.dll, or traversal paths.
     $existingTargets = [System.Collections.Generic.List[string]]::new()
+    $keptEdited = [System.Collections.Generic.List[string]]::new()
+    $keepProxy = $false
     foreach ($rel in @($filesToRemove | Sort-Object)) {
         $normRel = $rel -replace '\\', '/'
         if ($normRel -match '\.\.' -or [System.IO.Path]::IsPathRooted($normRel)) { continue }
         if ($normRel -match '\.exe$') { continue }
         if ($protectedSet.Contains($normRel)) { continue }
-        $full = Join-Path $TargetDir ($normRel -replace '/', '\')
-        if ([System.IO.File]::Exists($full)) {
-            $existingTargets.Add($normRel)
+        $liveRel = Resolve-DisabledRel -Dir $TargetDir -Rel $normRel
+        $full = Join-Path $TargetDir ($liveRel -replace '/', '\')
+        if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
+        $recorded = $record.Hashes[$normRel]
+        if ($normRel -like 'scripts/*') {
+            # Delete a script only if it is still what VISE shipped: the recorded hash, or without
+            # one the copy in this bundle.
+            $shipped = @($recorded)
+            if (-not $recorded -and $TargetDir -ine $BundleDir) {
+                $leaf = Split-Path -Leaf $normRel
+                $shipped = @(@((Join-Path $BundleDir $normRel), (Join-Path $BundleDir "scripts\examples\$leaf")) |
+                    Where-Object { [System.IO.File]::Exists($_) } |
+                    ForEach-Object { Get-FileSha256Lower -LiteralPath $_ })
+            }
+            if ($shipped -notcontains (Get-FileSha256Lower -LiteralPath $full)) {
+                $keptEdited.Add($liveRel)
+                continue
+            }
         }
+        if ($normRel -ieq 'xinput1_4.dll' -and $recorded) {
+            $current = Get-FileSha256Lower -LiteralPath $full
+            $bundled = Join-Path $BundleDir 'xinput1_4.dll'
+            if ($current -cne $recorded -and
+                -not ([System.IO.File]::Exists($bundled) -and $current -ceq (Get-FileSha256Lower -LiteralPath $bundled))) {
+                $keepProxy = $true
+                continue
+            }
+        }
+        $existingTargets.Add($liveRel)
     }
     $hasManifest = [System.IO.File]::Exists($manifestPath)
     $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
@@ -1220,7 +1342,12 @@ function Invoke-UninstallCore {
     foreach ($rel in $existingTargets) {
         Write-Host "    - $rel" -ForegroundColor DarkGray
     }
-    if ($hasBackup) {
+    if ($keptEdited.Count -gt 0) {
+        Write-Host "  Scripts you changed will be kept: $($keptEdited -join ', ')" -ForegroundColor Cyan
+    }
+    if ($keepProxy) {
+        Write-Warn 'xinput1_4.dll is not the one VISE installed, so it will be kept.'
+    } elseif ($hasBackup) {
         Write-Host '  Backup to restore: xinput1_4.dll.pre-vise.bak -> xinput1_4.dll' -ForegroundColor Cyan
     }
     Write-Host ''
@@ -1247,9 +1374,9 @@ function Invoke-UninstallCore {
             [System.IO.File]::Delete($manifestPath)
         }
 
-        # Always restore pre-existing non-VISE xinput1_4.dll if backup exists!
+        # Restore the pre-existing non-VISE xinput1_4.dll, unless another one has since taken its place.
         $targetXinput = Join-Path $TargetDir 'xinput1_4.dll'
-        if ([System.IO.File]::Exists($xinputBak)) {
+        if (-not $keepProxy -and [System.IO.File]::Exists($xinputBak)) {
             if ([System.IO.File]::Exists($targetXinput)) {
                 [System.IO.File]::Delete($targetXinput)
             }

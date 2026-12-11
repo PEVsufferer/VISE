@@ -31,6 +31,9 @@ jobs:
         run: cmake --build build --config ${{ matrix.config }} --parallel 4
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --no-tests=error
+      - name: Test Install-VISE.cmd upgrade and uninstall
+        if: matrix.config == 'Release'
+        run: python scripts/test-install-vise-cmd.py
       - name: Package and verify offline Luau
         if: matrix.config == 'Release'
         shell: pwsh
