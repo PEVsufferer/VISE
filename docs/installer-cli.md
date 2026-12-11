@@ -58,7 +58,10 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - `--platform`: Defaults to `auto` (inferred from target runner files, bundle contents, then host OS).
 - `--dry-run`: Prints planned actions (`CREATE`, `UPDATE`, `KEEP`, `UNCHANGED`) without writing to disk.
 - `--force-config`: Overwrites an existing `vise.ini` while keeping `enable_overlay = false`. A `vise.ini` that differs from the new one is first copied to `vise.ini.bak-<YYYYmmdd-HHMMSS>`, and the install summary prints its path (`vise_ini_backup` in `--json`).
-- On Windows, if an unknown pre-existing `xinput1_4.dll` is detected on a fresh install, it is safely backed up to `xinput1_4.dll.pre-vise.bak`.
+- On Windows, an `xinput1_4.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `xinput1_4.dll.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.
+- A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.
+- A plugin or script in `.disabled/` stays disabled; its disabled copy is updated.
+- Each file is written to a temporary file and then moved into place, so a failed write leaves the old file whole.
 
 ### 2. `doctor` — Comprehensive Runner Diagnostics
 

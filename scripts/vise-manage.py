@@ -1666,6 +1666,52 @@ def _vise_ini_backup(target_dir: Path, data: Optional[bytes] = None) -> Path:
         counter += 1
 
 
+def _atomic_write(dest: Path, data: bytes) -> None:
+    """Write through a temp file in the same folder, so dest is never left half-written."""
+    tmp = dest.with_name(f".{dest.name}.vise-tmp-{os.getpid()}")
+    try:
+        with open(tmp, "xb") as fh:
+            fh.write(data)
+        if os.name != "nt" and dest.is_file():
+            shutil.copymode(dest, tmp)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _read_installed_hashes(manifest_path: Path) -> Dict[str, str]:
+    """path -> sha256 that the previous install wrote; empty if there is no readable manifest."""
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return {str(e["path"]): str(e["sha256"]).lower() for e in data["files"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _install_rel(target_dir: Path, rel: str) -> str:
+    """Where rel belongs: a plugin or script the user disabled is updated in .disabled/."""
+    folder, _, name = rel.partition("/")
+    if folder in ("plugins", "scripts") and name and "/" not in name:
+        disabled = f"{folder}/.disabled/{name}"
+        if (target_dir / disabled).is_file() and not (target_dir / rel).exists():
+            return disabled
+    return rel
+
+
+def _pre_vise_backup_path(target_dir: Path, source: Path, data: bytes) -> Path:
+    """<source>.pre-vise.bak[-N]: the first name that is free or already holds data."""
+    base = source.with_name(f"{source.name}.pre-vise.bak")
+    candidate = base
+    counter = 2
+    while True:
+        ensure_safe_write_target(target_dir, candidate)
+        if not candidate.exists() or (candidate.is_file() and candidate.read_bytes() == data):
+            return candidate
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     target_dir = Path(args.target).resolve()
     if target_dir.exists() and not target_dir.is_dir():
@@ -1755,43 +1801,56 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
         selected["vise.ini"] = safe_ini_bytes
 
-    # Guard pre-existing non-VISE xinput1_4.dll on fresh Windows installs
-    backup_xinput = False
-    if platform == "windows" and "xinput1_4.dll" in selected:
-        dest_xinput = target_dir / "xinput1_4.dll"
-        has_vise_markers = (
-            (target_dir / "vise_core.dll").is_file()
-            or (target_dir / MANIFEST_FILE_NAME).is_file()
-            or (target_dir / ".vise-stage-manifest.json").is_file()
-        )
-        if dest_xinput.is_file() and not has_vise_markers:
-            if sha256_file(dest_xinput) != sha256_bytes(selected["xinput1_4.dll"]):
-                backup_xinput = True
-                actions.append(
-                    {
-                        "action": "backup",
-                        "path": "xinput1_4.dll",
-                        "detail": "pre-existing non-VISE xinput1_4.dll -> xinput1_4.dll.pre-vise.bak",
-                    }
-                )
+    has_vise_markers = (
+        (target_dir / "vise_core.dll").is_file()
+        or (target_dir / MANIFEST_FILE_NAME).is_file()
+        or (target_dir / ".vise-stage-manifest.json").is_file()
+    )
+    installed = _read_installed_hashes(target_dir / MANIFEST_FILE_NAME)
+    destinations: Dict[str, str] = {}
+    kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
+    backups: List[Tuple[Path, Path]] = []
 
     for rel, payload in sorted(selected.items()):
         if rel == "vise.ini":
             continue
-        dest = ensure_safe_write_target(target_dir, target_dir / rel)
-        if dest.is_file():
-            if sha256_file(dest) == sha256_bytes(payload):
-                actions.append({"action": "unchanged", "path": rel, "detail": "already up to date"})
-            else:
-                actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes"})
-        else:
+        dest_rel = destinations[rel] = _install_rel(target_dir, rel)
+        dest = ensure_safe_write_target(target_dir, target_dir / dest_rel)
+        note = ", stays disabled" if dest_rel != rel else ""
+        if not dest.is_file():
             actions.append({"action": "create", "path": rel, "detail": f"{len(payload)} bytes"})
+            continue
+        current = sha256_file(dest)
+        if current == sha256_bytes(payload):
+            actions.append({"action": "unchanged", "path": rel, "detail": f"already up to date{note}"})
+            continue
+        is_script = rel.lower().startswith("scripts/")
+        changed_since_install = rel in installed and current != installed[rel]
+        if is_script and changed_since_install:
+            kept[rel] = installed[rel]
+            actions.append(
+                {
+                    "action": "keep",
+                    "path": rel,
+                    "detail": f"edited since install{note}; delete it and reinstall to get the new version",
+                }
+            )
+            continue
+        # A script of unknown origin, or an xinput1_4.dll VISE did not write, may be the user's only copy.
+        foreign_proxy = (
+            platform == "windows"
+            and rel == "xinput1_4.dll"
+            and (not has_vise_markers or changed_since_install)
+        )
+        if foreign_proxy or (is_script and rel not in installed):
+            backup = _pre_vise_backup_path(target_dir, dest, dest.read_bytes())
+            backups.append((dest, backup))
+            actions.append(
+                {"action": "backup", "path": rel, "detail": f"existing {dest.name} -> {backup.name}"}
+            )
+        actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes{note}"})
 
-    # Validate backup, manifest, and standard subdir paths before any filesystem mutation (also catches in --dry-run)
-    if backup_xinput:
-        bak_path = ensure_safe_write_target(target_dir, target_dir / "xinput1_4.dll.pre-vise.bak")
-    else:
-        bak_path = target_dir / "xinput1_4.dll.pre-vise.bak"
+    # Validate manifest and standard subdir paths before any filesystem mutation (also catches in --dry-run)
     manifest_path = ensure_safe_write_target(target_dir, target_dir / MANIFEST_FILE_NAME)
     standard_subdirs = [
         ensure_safe_write_target(target_dir, target_dir / sub)
@@ -1800,18 +1859,21 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     if not args.dry_run:
         target_dir.mkdir(parents=True, exist_ok=True)
-        if backup_xinput:
-            if not bak_path.exists():
-                shutil.copy2(target_dir / "xinput1_4.dll", bak_path)
+        for source, backup in backups:
+            if not backup.exists():
+                shutil.copy2(source, backup)
         if ini_backup_bytes is not None:
             ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
 
         manifest_files: List[Dict[str, str]] = []
         for rel, payload in sorted(selected.items()):
-            dest = ensure_safe_write_target(target_dir, target_dir / rel)
+            if rel in kept:
+                manifest_files.append({"path": rel, "sha256": kept[rel]})
+                continue
+            dest = ensure_safe_write_target(target_dir, target_dir / destinations.get(rel, rel))
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(payload)
+            _atomic_write(dest, payload)
             if platform == "linux" and (rel == "libvise_core.so" or rel.endswith(".so")):
                 try:
                     os.chmod(dest, 0o755)
@@ -1828,9 +1890,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             "platform": platform,
             "files": manifest_files,
         }
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-        )
+        _atomic_write(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
     result = {
         "schema": "vise.install.v1",
@@ -3696,7 +3756,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     "manifest.modified",
                     "warn",
                     f"Install manifest reports {len(modified_files)} modified file(s): {', '.join(modified_files)}",
-                    "Verify intentional edits or re-run 'vise-manage install' to restore original files.",
+                    "Verify intentional edits. To restore a file, delete it and re-run 'vise-manage install'.",
                 )
             if not missing_files and not modified_files:
                 add_check(
