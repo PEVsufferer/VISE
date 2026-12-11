@@ -3631,6 +3631,7 @@ private:
             vise::core::NearHook phone_cleared_hook{};
             vise::core::NearHook phone_text_hook{};
             vise::core::NearHook phone_contact_peek_hook{};
+            vise::core::InlineHook phone_item_source_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -3959,6 +3960,26 @@ private:
             }
             vise::core::game_ui_set_phone_events_ready(g_game_ui, peek_hook_ok);
             vise::core::game_ui_set_phone_contacts_ready(g_game_ui, peek_hook_ok);
+            bool item_source_hook_ok = false;
+            if (phone_ok && peek_hook_ok && g_game_ui.phone_item_source_symbols_ok) {
+                constexpr std::array<uint8_t, 18> item_source_prologue = {
+                    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x00,
+                    0x00, 0x00, 0x83, 0xB9, 0x38, 0x01, 0x00, 0x00, 0x00,
+                };
+                std::string hook_error;
+                item_source_hook_ok = phone_item_source_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x023039C0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_item_source_request),
+                    item_source_prologue, item_source_prologue.size(), &hook_error,
+                    &vise::core::game_ui_phone_item_source_original());
+                if (item_source_hook_ok) {
+                    log(VISE_LOG_INFO, "game ui: phone item source hook installed");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "game ui: phone item source hook not installed: " + hook_error);
+                }
+            }
+            vise::core::game_ui_set_phone_item_source_ready(g_game_ui, item_source_hook_ok);
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));

@@ -149,6 +149,16 @@ struct GameUiGame {
     const uint64_t* phone_young_base = nullptr;
     const uint64_t* phone_old_base = nullptr;
     const uint64_t* phone_cards = nullptr;
+    void (*phone_item_source_bind)(
+        void* src_plus_8,
+        uint32_t global_index,
+        uint32_t slot_index,
+        uint32_t list_index,
+        uint32_t prefab_type) = nullptr;
+    void (*phone_item_source_reset)(
+        void* src_plus_8,
+        uint32_t new_count,
+        int32_t scroll_mode) = nullptr;
 
     // Game texture sets (see GameTextureSetCalls).
     GameTextureSetCalls texture_sets{};
@@ -286,7 +296,13 @@ struct GameUiRuntime {
         bool active = false;
     };
     bool phone_contact_symbols_ok = false;
+    bool phone_item_source_symbols_ok = false;
     std::atomic<bool> phone_contacts_ready{false};
+    std::atomic<bool> phone_item_source_ready{false};
+    std::atomic<uint64_t> phone_contacts_item_source_base{0u};
+    std::atomic<uint32_t> phone_contacts_stock_count{0u};
+    std::atomic<uint32_t> phone_contacts_total_count{0u};
+    std::atomic<uint32_t> phone_contacts_row_prefab{0u};
     std::array<PhoneContact, 8> phone_contacts{};
     static constexpr uint32_t first_phone_contact_id = 0x56430001u;
     static constexpr uint32_t phone_contact_id_count = 0xFFFFu;
@@ -556,8 +572,10 @@ void game_ui_phone_hook_install(
     void* text_original) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+void game_ui_set_phone_item_source_ready(GameUiRuntime& runtime, bool hook_installed) noexcept;
 void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 std::atomic<void*>& game_ui_phone_event_original() noexcept;
+std::atomic<void*>& game_ui_phone_item_source_original() noexcept;
 void game_ui_page_events_reset() noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
@@ -605,6 +623,8 @@ extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void* context)
 extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void* context) noexcept;
 extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept;
 extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* event) noexcept;
+extern "C" void VISE_CALL game_ui_phone_item_source_request(
+    void* base, uint32_t start, uint32_t end) noexcept;
 
 } // namespace vise::core
 

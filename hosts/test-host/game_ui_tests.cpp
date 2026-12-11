@@ -2278,6 +2278,207 @@ bool test_phone_contacts_bridge()
     return true;
 }
 
+struct FakeItemSourceState {
+    uint8_t* base = nullptr;
+    uint8_t* slots = nullptr;
+    uint32_t reset_calls = 0u;
+    void* last_reset_src = nullptr;
+    uint32_t last_reset_count = 0u;
+    int32_t last_reset_mode = -99;
+    uint32_t orig_request_calls = 0u;
+    uint32_t last_orig_start = 0u;
+    uint32_t last_orig_end = 0u;
+    uint32_t bind_calls = 0u;
+    void* last_bind_src = nullptr;
+    uint32_t last_bind_global = 0u;
+    uint32_t last_bind_slot = 0u;
+    uint32_t last_bind_list = 0u;
+    uint32_t last_bind_prefab = 0u;
+};
+
+FakeItemSourceState g_item_source;
+
+void fake_item_source_orig_request(void* base, uint32_t start, uint32_t end)
+{
+    ++g_item_source.orig_request_calls;
+    g_item_source.last_orig_start = start;
+    g_item_source.last_orig_end = end;
+    if (base == g_item_source.base && g_item_source.slots && start < end) {
+        const uint64_t fake_path = 0x100000ull;
+        const uint32_t prefab = 0x12345678u;
+        std::memcpy(g_item_source.slots + 0x18u, &fake_path, sizeof(fake_path));
+        std::memcpy(g_item_source.slots + 0x20u, &prefab, sizeof(prefab));
+    }
+}
+
+void fake_item_source_bind(
+    void* src_plus_8,
+    uint32_t global_index,
+    uint32_t slot_index,
+    uint32_t list_index,
+    uint32_t prefab_type)
+{
+    ++g_item_source.bind_calls;
+    g_item_source.last_bind_src = src_plus_8;
+    g_item_source.last_bind_global = global_index;
+    g_item_source.last_bind_slot = slot_index;
+    g_item_source.last_bind_list = list_index;
+    g_item_source.last_bind_prefab = prefab_type;
+}
+
+void fake_item_source_reset(void* src_plus_8, uint32_t new_count, int32_t scroll_mode)
+{
+    ++g_item_source.reset_calls;
+    g_item_source.last_reset_src = src_plus_8;
+    g_item_source.last_reset_count = new_count;
+    g_item_source.last_reset_mode = scroll_mode;
+    auto* const base = static_cast<uint8_t*>(src_plus_8) + 8u;
+    const uint32_t zero = 0u;
+    std::memcpy(base + 0x118u, &zero, sizeof(zero));
+    std::memcpy(base + 0x11Cu, &new_count, sizeof(new_count));
+    std::memcpy(base + 0x128u, &new_count, sizeof(new_count));
+    game_ui_phone_item_source_request(base, 0u, new_count);
+}
+
+bool test_phone_contacts_item_source_sync()
+{
+    reset_fake();
+    g_item_source = {};
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    runtime.phone_item_source_symbols_ok = true;
+    runtime.game.phone_item_source_bind = &fake_item_source_bind;
+    runtime.game.phone_item_source_reset = &fake_item_source_reset;
+    game_ui_phone_item_source_original().store(
+        reinterpret_cast<void*>(&fake_item_source_orig_request), std::memory_order_release);
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+    game_ui_set_phone_item_source_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t contacts[0x98]{};
+    alignas(8) uint8_t contacts_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t stock_array[0x68]{};
+    alignas(8) uint8_t wrapper[0x20]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t row[0x28]{};
+    alignas(8) uint8_t row_class[0x80]{};
+    alignas(8) uint8_t item_source[0x240]{};
+    alignas(8) uint8_t slots[4 * 0x30]{};
+    const auto store = [](uint8_t* base, std::size_t offset, auto value) {
+        std::memcpy(base + offset, &value, sizeof(value));
+    };
+
+    store(contacts, 0u, &contacts_class[0]);
+    store(contacts_class, 0x18u, 0x3EE8D224u);
+    store(contacts, 0x10u, 0xF462DF36u);
+    store(contacts, 0x40u, &list[0]);
+    store(contacts, 0x78u, &item_source[0]);
+    store(list, 8u, &stock_array[0]);
+    store(list, 0x10u, 1u);
+    store(stock_array, 8u, 1u);
+    store(stock_array, 0xCu, 8u);
+    store(stock_array, 0x20u, &wrapper_class[0]);
+    store(stock_array, 0x28u, &wrapper[0]);
+    store(wrapper, 0u, &wrapper_class[0]);
+    store(wrapper, 8u, &row[0]);
+    store(wrapper, 0x10u, uint64_t{0x56});
+    store(row, 0u, &row_class[0]);
+    store(row_class, 0x18u, 0xAD18E33Au);
+    store(row, 8u, 42u);
+    store(row, 0xCu, 0x8C36CF96u);
+    store(row, 0x18u, uint64_t{123});
+
+    store(item_source, 0x08u, runtime.image_base + 0x06625680ull);
+    store(item_source, 0x10u, runtime.image_base + 0x066256B0ull);
+    uint8_t* const base = item_source + 0x10u;
+    g_item_source.base = base;
+    g_item_source.slots = slots;
+    store(base, 0x104u, 4u);
+    store(base, 0x108u, &slots[0]);
+    store(base, 0x118u, 0u);
+    store(base, 0x11Cu, 1u);
+    store(base, 0x124u, int32_t{0});
+    store(base, 0x128u, 1u);
+    store(slots, 0x18u, uint64_t{0x100000ull});
+    store(slots, 0x20u, uint32_t{0x12345678u});
+
+    runtime.phone_contacts_obj.store(reinterpret_cast<uint64_t>(contacts),
+                                     std::memory_order_release);
+    const uint64_t young = 1u, old = 1u, cards = 1u;
+    runtime.game.phone_young_base = &young;
+    runtime.game.phone_old_base = &old;
+    runtime.game.phone_cards = &cards;
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = 0u;
+    })};
+    uint32_t event[6]{};
+    const auto tick_peek = [&]() {
+        uint64_t args[]{0xC44A10D7u, reinterpret_cast<uint64_t>(&event)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+    };
+
+    uint32_t id = 0u;
+    CHECK(api->phone_contact_add(api->ctx, 0u, "The Broker", nullptr, 0u, &id) == VISE_OK);
+    tick_peek();
+
+    CHECK(g_item_source.reset_calls == 1u);
+    CHECK(g_item_source.last_reset_src == item_source + 8u);
+    CHECK(g_item_source.last_reset_count == 2u);
+    CHECK(g_item_source.last_reset_mode == 0);
+    CHECK(g_item_source.orig_request_calls == 1u);
+    CHECK(g_item_source.last_orig_start == 0u);
+    CHECK(g_item_source.last_orig_end == 1u);
+    CHECK(g_item_source.bind_calls == 1u);
+    CHECK(g_item_source.last_bind_src == item_source + 8u);
+    CHECK(g_item_source.last_bind_global == 1u);
+    CHECK(g_item_source.last_bind_slot == 1u);
+    CHECK(g_item_source.last_bind_list == 1u);
+    CHECK(g_item_source.last_bind_prefab == 0x12345678u);
+
+    // A second tick with total_count already synced must not reset again.
+    tick_peek();
+    CHECK(g_item_source.reset_calls == 1u);
+
+    // Scrolling so window_start=1 skips the stock delegate and binds slot 0.
+    store(base, 0x118u, 1u);
+    store(base, 0x11Cu, 2u);
+    game_ui_phone_item_source_request(base, 1u, 2u);
+    CHECK(g_item_source.orig_request_calls == 1u);
+    CHECK(g_item_source.bind_calls == 2u);
+    CHECK(g_item_source.last_bind_global == 1u);
+    CHECK(g_item_source.last_bind_slot == 0u);
+    CHECK(g_item_source.last_bind_list == 1u);
+
+    // Removing the contact shrinks the item source back to 1.
+    CHECK(api->phone_contact_remove(api->ctx, id) == VISE_OK);
+    tick_peek();
+    CHECK(g_item_source.reset_calls == 2u);
+    CHECK(g_item_source.last_reset_count == 1u);
+    CHECK(g_item_source.orig_request_calls == 2u);
+    CHECK(g_item_source.last_orig_end == 1u);
+    CHECK(g_item_source.bind_calls == 2u);
+
+    game_ui_phone_item_source_original().store(nullptr, std::memory_order_release);
+    game_ui_set_phone_item_source_ready(runtime, false);
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
 bool test_pause_settings_validation()
 {
     reset_fake();
@@ -3482,7 +3683,7 @@ int main()
         !test_texture_sets_go_back_on_the_game_thread() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
-        !test_phone_contacts_bridge() ||
+        !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() ||
         !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||

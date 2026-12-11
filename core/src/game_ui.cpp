@@ -471,6 +471,28 @@ constexpr uint32_t phone_contacts_main_screen = 0x16F3244Du;
 constexpr uint32_t phone_contacts_all_screen = 0xF462DF36u;
 constexpr uint32_t phone_standard_row = 0x8C36CF96u;
 
+constexpr uint32_t phone_item_source_request_rva = 0x023039C0u;
+constexpr uint32_t phone_item_source_bind_rva = 0x0230E230u;
+constexpr uint32_t phone_item_source_reset_rva = 0x0230E4C0u;
+constexpr uint32_t phone_item_source_vtable0_rva = 0x06625680u;
+constexpr uint32_t phone_item_source_vtable1_rva = 0x066256B0u;
+constexpr uint32_t phone_item_source_vtable2_rva = 0x066256E0u;
+
+constexpr SymbolSpec phone_item_source_symbols[] = {
+    {"phone.item_source_request", phone_item_source_request_rva,
+     "56 57 55 53 48 81 EC F8 00 00 00 83 B9 38 01 00 00 00"},
+    {"phone.item_source_bind", phone_item_source_bind_rva,
+     "41 57 41 56 41 54 56 57 55 53 48 81 EC 10 01 00 00"},
+    {"phone.item_source_reset", phone_item_source_reset_rva,
+     "41 57 41 56 56 57 55 53 48 83 EC 28 8B A9 20 01 00 00"},
+};
+
+constexpr DataPointerCheck phone_item_source_data_checks[] = {
+    {phone_item_source_vtable0_rva, 0x00u, 0x02301960u},
+    {phone_item_source_vtable1_rva, 0x20u, phone_item_source_request_rva},
+    {phone_item_source_vtable2_rva, 0x28u, 0x01CF33B0u},
+};
+
 constexpr uint32_t phone_event_peek_rva = 0x44D1130u;
 constexpr SymbolSpec phone_event_symbols[] = {
     {"phone.event_read", phone_event_peek_rva, "56 57 48 83 EC 28 48 85 D2 74 1D"},
@@ -4384,6 +4406,9 @@ void phone_unregister_checked(void* user)
     const uint64_t contacts = call.runtime->phone_contacts_obj.load(std::memory_order_acquire);
     if (contacts != 0u && args[0] == contacts) {
         call.runtime->phone_contacts_obj.store(0u, std::memory_order_release);
+        call.runtime->phone_contacts_item_source_base.store(0u, std::memory_order_release);
+        call.runtime->phone_contacts_stock_count.store(0u, std::memory_order_release);
+        call.runtime->phone_contacts_total_count.store(0u, std::memory_order_release);
         return;
     }
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
@@ -5247,6 +5272,18 @@ constexpr uint64_t contacts_main_sheet_field = 0x80u;
 constexpr uint64_t contacts_all_sheet_field = 0x86u; // object header + VM field 0x7E (_actionSheetVisible)
 constexpr uint32_t contacts_max_rows = 512u;
 
+// IUiItemSourceBase offsets (base = IUiItemSourceNative VM object + 0x10).
+constexpr uint64_t item_source_slot_count_off = 0x104u;
+constexpr uint64_t item_source_slots_off = 0x108u;
+constexpr uint64_t item_source_window_start_off = 0x118u;
+constexpr uint64_t item_source_window_end_off = 0x11Cu;
+constexpr uint64_t item_source_selected_off = 0x124u;
+constexpr uint64_t item_source_total_count_off = 0x128u;
+constexpr uint64_t item_source_slot_stride = 0x30u;
+constexpr uint64_t item_source_slot_path_off = 0x18u;
+constexpr uint64_t item_source_slot_prefab_off = 0x20u;
+constexpr uint32_t item_source_max_slots = 256u;
+
 struct PhoneUiEvent {
     uint32_t type;
     uint32_t index;
@@ -5517,6 +5554,8 @@ void append_phone_contact(GameUiRuntime& runtime, uint32_t thread, PhoneContactL
     runtime.published_phone_contacts[entry.id - GameUiRuntime::first_phone_contact_id] = true;
     phone_write(list.list + phone_list_count, index + 1u);
     phone_write(list.list + phone_list_changes, list.changes + 1u);
+    list.count = index + 1u;
+    ++list.changes;
     (void)phone_notify_appended(runtime, list.field);
     char line[140] = {};
     std::snprintf(line, sizeof(line), "game ui phone: contact added id=0x%08X count=%u",
@@ -5538,7 +5577,132 @@ void remove_phone_contact(GameUiRuntime& runtime, PhoneContactList& list, uint32
     phone_write(list.storage + phone_array_length, count);
     phone_write(list.list + phone_list_count, count);
     phone_write(list.list + phone_list_changes, list.changes + 1u);
+    list.count = count;
+    ++list.changes;
     (void)phone_notify_removed(runtime, list.field, index);
+}
+
+void clear_contacts_item_source_state(GameUiRuntime& runtime) noexcept
+{
+    runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
+    runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);
+    runtime.phone_contacts_total_count.store(0u, std::memory_order_release);
+}
+
+uint64_t resolve_contacts_item_source(GameUiRuntime& runtime, uint64_t object) noexcept
+{
+    if (!object || runtime.image_base == 0u)
+        return 0u;
+    uint64_t raw = 0u;
+    if (!phone_read(object + contacts_item_source_field, raw) || raw == 0u)
+        return 0u;
+    const uint64_t expected_vt0 = runtime.image_base + phone_item_source_vtable0_rva;
+    const uint64_t expected_vt1 = runtime.image_base + phone_item_source_vtable1_rva;
+    const auto matches = [expected_vt0, expected_vt1](uint64_t candidate) noexcept -> bool {
+        uint64_t vt0 = 0u;
+        uint64_t vt1 = 0u;
+        return phone_read(candidate + 0x08u, vt0) && vt0 == expected_vt0 &&
+               phone_read(candidate + 0x10u, vt1) && vt1 == expected_vt1;
+    };
+    if (matches(raw))
+        return raw + 0x10u;
+    uint64_t inner = 0u;
+    if (phone_read(raw + 0x08u, inner) && inner != 0u && matches(inner))
+        return inner + 0x10u;
+
+    static std::atomic<uint64_t> last_mismatch{0u};
+    if (last_mismatch.exchange(raw) != raw) {
+        uint64_t w0 = 0u;
+        uint64_t w1 = 0u;
+        uint64_t w2 = 0u;
+        phone_read(raw + 0x00u, w0);
+        phone_read(raw + 0x08u, w1);
+        phone_read(raw + 0x10u, w2);
+        char line[220] = {};
+        std::snprintf(line, sizeof(line),
+                      "game ui phone: item source vtable mismatch raw=%p w0=%p w1=%p w2=%p",
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(raw)),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(w0)),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(w1)),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(w2)));
+        report(runtime, line);
+    }
+    return 0u;
+}
+
+uint32_t cache_item_source_prefab(GameUiRuntime& runtime, uint64_t base, uint32_t max_scan) noexcept
+{
+    uint32_t slot_count = 0u;
+    uint64_t slots = 0u;
+    if (phone_read(base + item_source_slot_count_off, slot_count) &&
+        phone_read(base + item_source_slots_off, slots) && slots != 0u &&
+        slot_count > 0u && slot_count <= item_source_max_slots) {
+        const uint32_t limit = std::min(slot_count, max_scan);
+        for (uint32_t i = 0u; i < limit; ++i) {
+            const uint64_t slot = slots + static_cast<uint64_t>(i) * item_source_slot_stride;
+            uint64_t path_ptr = 0u;
+            uint32_t prefab = 0u;
+            if (phone_read(slot + item_source_slot_path_off, path_ptr) && path_ptr != 0u &&
+                phone_read(slot + item_source_slot_prefab_off, prefab) && prefab != 0u) {
+                runtime.phone_contacts_row_prefab.store(prefab, std::memory_order_release);
+                return prefab;
+            }
+        }
+    }
+    return runtime.phone_contacts_row_prefab.load(std::memory_order_acquire);
+}
+
+struct PendingItemSourceReset {
+    uint64_t src_plus_8 = 0u;
+    uint32_t new_count = 0u;
+    int32_t scroll_mode = -1;
+};
+
+void sync_contacts_item_source(
+    GameUiRuntime& runtime,
+    uint64_t object,
+    const PhoneContactList& list,
+    PendingItemSourceReset& out_reset) noexcept
+{
+    if (!runtime.phone_item_source_ready.load(std::memory_order_acquire) ||
+        !runtime.game.phone_item_source_reset)
+        return;
+
+    uint32_t stock_count = list.count;
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        const auto row = phone_contact_row(list, i);
+        if (row.object &&
+            row.id - GameUiRuntime::first_phone_contact_id < GameUiRuntime::phone_contact_id_count) {
+            stock_count = i;
+            break;
+        }
+    }
+    const uint64_t base = resolve_contacts_item_source(runtime, object);
+    if (base == 0u) {
+        clear_contacts_item_source_state(runtime);
+        return;
+    }
+
+    const uint32_t prefab = cache_item_source_prefab(runtime, base, std::max(stock_count, 1u));
+    runtime.phone_contacts_stock_count.store(stock_count, std::memory_order_release);
+    runtime.phone_contacts_total_count.store(list.count, std::memory_order_release);
+    runtime.phone_contacts_item_source_base.store(base, std::memory_order_release);
+
+    uint32_t cur_total = 0u;
+    if (!phone_read(base + item_source_total_count_off, cur_total) || cur_total == list.count)
+        return;
+
+    int32_t cur_selected = -1;
+    (void)phone_read(base + item_source_selected_off, cur_selected);
+    const int32_t scroll_mode =
+        (cur_selected >= 0 && cur_selected < static_cast<int32_t>(list.count)) ? cur_selected : -1;
+    out_reset = {base - 8u, list.count, scroll_mode};
+    char line[200] = {};
+    std::snprintf(line, sizeof(line),
+                  "game ui phone: item source sync base=%p cur=%u want=%u stock=%u prefab=0x%08X sel=%d",
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(base)),
+                  cur_total, list.count, stock_count, prefab, scroll_mode);
+    report(runtime, line);
 }
 
 void update_phone_contacts(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list)
@@ -5613,6 +5777,7 @@ struct PhoneContactPeek {
     void* cell;
     uint64_t record = 0u;
     uint64_t result = 0u;
+    PendingItemSourceReset pending_reset{};
 };
 
 void read_phone_peek_args(void* user)
@@ -5663,6 +5828,8 @@ void phone_contact_peek_checked(void* user)
         uint8_t sheet = 0u;
         phone_read(object + contacts_screen_field, screen);
         phone_read(object + contacts_all_sheet_field, sheet);
+        if (screen != phone_contacts_all_screen)
+            clear_contacts_item_source_state(runtime);
         static std::atomic<uint64_t> last_state{0u};
         const uint64_t key = (static_cast<uint64_t>(screen) << 8u) | sheet;
         if (last_state.exchange(key) != key) {
@@ -5687,6 +5854,10 @@ void phone_contact_peek_checked(void* user)
     }
     if (!has_event) {
         update_phone_contacts(runtime, thread, list);
+        const auto live_object = phone_contacts_object(runtime, thread);
+        PhoneContactList synced_list{};
+        if (live_object && read_phone_contacts_list(live_object, synced_list))
+            sync_contacts_item_source(runtime, live_object, synced_list, call.pending_reset);
         return;
     }
 
@@ -5711,6 +5882,10 @@ void phone_contact_peek_checked(void* user)
         return;
     if (it->pending_calls != UINT32_MAX)
         ++it->pending_calls;
+    char line[140] = {};
+    std::snprintf(line, sizeof(line), "game ui phone: contact selected id=0x%08X index=%u",
+                  it->id, event.index);
+    report(runtime, line);
 }
 
 // ---------------------------------------------------------------------------
@@ -7517,6 +7692,16 @@ void fill_phone_contact_symbols(uint64_t image_base, GameUiGame& game) noexcept
         reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(image_base + phone_cards_rva));
 }
 
+void fill_phone_item_source_symbols(uint64_t image_base, GameUiGame& game) noexcept
+{
+    game.phone_item_source_bind =
+        reinterpret_cast<void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>(
+            static_cast<uintptr_t>(image_base + phone_item_source_bind_rva));
+    game.phone_item_source_reset =
+        reinterpret_cast<void (*)(void*, uint32_t, int32_t)>(
+            static_cast<uintptr_t>(image_base + phone_item_source_reset_rva));
+}
+
 } // namespace
 
 uint64_t game_ui_picture_key(std::string_view name) noexcept
@@ -8265,6 +8450,7 @@ std::atomic<void*> g_phone_field_original{nullptr};
 std::atomic<void*> g_phone_cleared_original{nullptr};
 std::atomic<void*> g_phone_text_original{nullptr};
 std::atomic<void*> g_phone_event_original{nullptr};
+std::atomic<void*> g_phone_item_source_original{nullptr};
 
 using PhoneHandlerFn = void (*)(void*);
 
@@ -8382,11 +8568,39 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
     }
     if (!contacts_ready)
         return;
-    std::lock_guard<std::mutex> guard(runtime->phone_mutex);
-    if (runtime->next_phone_contact_id == GameUiRuntime::first_phone_contact_id)
-        return;
-    phone_detour_report(*runtime, invoke_guarded(phone_contact_peek_checked, &call),
-                        "game ui phone: the Contacts event bridge faulted");
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        if (runtime->next_phone_contact_id == GameUiRuntime::first_phone_contact_id)
+            return;
+        phone_detour_report(*runtime, invoke_guarded(phone_contact_peek_checked, &call),
+                            "game ui phone: the Contacts event bridge faulted");
+    }
+    if (call.pending_reset.src_plus_8 != 0u &&
+        !runtime->phone_disabled.load(std::memory_order_acquire) &&
+        runtime->game.phone_item_source_reset) {
+        thread_local bool in_item_source_reset = false;
+        if (!in_item_source_reset) {
+            struct ResetGuard {
+                bool& flag;
+                explicit ResetGuard(bool& f) noexcept : flag(f) { flag = true; }
+                ~ResetGuard() noexcept { flag = false; }
+            } reset_guard(in_item_source_reset);
+            struct ItemSourceResetCall {
+                void (*fn)(void*, uint32_t, int32_t);
+                PendingItemSourceReset reset;
+            } reset_call{runtime->game.phone_item_source_reset, call.pending_reset};
+            phone_detour_report(
+                *runtime,
+                invoke_guarded(
+                    [](void* user) {
+                        const auto& c = *static_cast<const ItemSourceResetCall*>(user);
+                        c.fn(reinterpret_cast<void*>(static_cast<uintptr_t>(c.reset.src_plus_8)),
+                             c.reset.new_count, c.reset.scroll_mode);
+                    },
+                    &reset_call),
+                "game ui phone: syncing the Contacts item source faulted");
+        }
+    }
 }
 
 void game_ui_phone_hook_install(
@@ -8409,6 +8623,10 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
+    runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
+    runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);
+    runtime.phone_contacts_total_count.store(0u, std::memory_order_release);
+    runtime.phone_contacts_row_prefab.store(0u, std::memory_order_release);
     runtime.phone_fill_active.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
@@ -8424,6 +8642,117 @@ void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_install
     runtime.phone_contacts_ready.store(runtime.phone_contact_symbols_ok && hooks_installed,
                                        std::memory_order_release);
     refresh_game_ui_status(runtime);
+}
+
+std::atomic<void*>& game_ui_phone_item_source_original() noexcept
+{
+    return g_phone_item_source_original;
+}
+
+void game_ui_set_phone_item_source_ready(GameUiRuntime& runtime, bool hook_installed) noexcept
+{
+    runtime.phone_item_source_ready.store(
+        runtime.phone_contacts_ready.load(std::memory_order_acquire) &&
+            runtime.phone_item_source_symbols_ok && hook_installed,
+        std::memory_order_release);
+    clear_contacts_item_source_state(runtime);
+    runtime.phone_contacts_row_prefab.store(0u, std::memory_order_release);
+    refresh_game_ui_status(runtime);
+}
+
+namespace {
+
+struct PhoneItemSourceBindCall {
+    GameUiRuntime* runtime = nullptr;
+    uint64_t base = 0u;
+    uint32_t start = 0u;
+    uint32_t end = 0u;
+    uint32_t stock_count = 0u;
+    uint32_t total_count = 0u;
+};
+
+void phone_item_source_bind_checked(void* user)
+{
+    const auto& call = *static_cast<const PhoneItemSourceBindCall*>(user);
+    GameUiRuntime& runtime = *call.runtime;
+    uint32_t slot_count = 0u;
+    uint64_t slots = 0u;
+    uint32_t window_start = 0u;
+    uint32_t live_total = 0u;
+    if (!phone_read(call.base + item_source_slot_count_off, slot_count) ||
+        !phone_read(call.base + item_source_slots_off, slots) ||
+        !phone_read(call.base + item_source_window_start_off, window_start) ||
+        !phone_read(call.base + item_source_total_count_off, live_total) ||
+        slots == 0u || slot_count == 0u || slot_count > item_source_max_slots)
+        return;
+
+    const uint32_t prefab = cache_item_source_prefab(runtime, call.base, std::max(call.stock_count, 1u));
+    const uint32_t custom_start = std::max(call.start, call.stock_count);
+    const uint32_t custom_end = std::min(std::min(call.end, call.total_count), live_total);
+    if (prefab == 0u || custom_start >= custom_end)
+        return;
+
+    uint32_t bound = 0u;
+    void* const src_plus_8 = reinterpret_cast<void*>(static_cast<uintptr_t>(call.base - 8u));
+    for (uint32_t idx = custom_start; idx < custom_end; ++idx) {
+        if (idx < window_start)
+            continue;
+        const uint32_t slot_idx = idx - window_start;
+        if (slot_idx >= slot_count)
+            break;
+        runtime.game.phone_item_source_bind(src_plus_8, idx, slot_idx, idx, prefab);
+        ++bound;
+    }
+
+    static std::atomic<uint64_t> last_log{0u};
+    const uint64_t log_key = (static_cast<uint64_t>(custom_start) << 48u) |
+                             (static_cast<uint64_t>(custom_end) << 32u) |
+                             (static_cast<uint64_t>(window_start) << 16u) |
+                             static_cast<uint64_t>(bound);
+    if (bound != 0u && last_log.exchange(log_key) != log_key) {
+        char line[180] = {};
+        std::snprintf(line, sizeof(line),
+                      "game ui phone: item source bound range=[%u,%u) window_start=%u slots=%u "
+                      "prefab=0x%08X bound=%u",
+                      custom_start, custom_end, window_start, slot_count, prefab, bound);
+        report(runtime, line);
+    }
+}
+
+} // namespace
+
+extern "C" void VISE_CALL game_ui_phone_item_source_request(
+    void* base, uint32_t start, uint32_t end) noexcept
+{
+    using RequestFn = void (*)(void*, uint32_t, uint32_t);
+    const auto original = reinterpret_cast<RequestFn>(
+        g_phone_item_source_original.load(std::memory_order_acquire));
+    GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+    const uint64_t base_addr = reinterpret_cast<uint64_t>(base);
+    if (!runtime || !base ||
+        !runtime->phone_item_source_ready.load(std::memory_order_acquire) ||
+        runtime->phone_disabled.load(std::memory_order_acquire) ||
+        base_addr != runtime->phone_contacts_item_source_base.load(std::memory_order_acquire)) {
+        if (original)
+            original(base, start, end);
+        return;
+    }
+
+    const uint32_t stock_count = runtime->phone_contacts_stock_count.load(std::memory_order_acquire);
+    const uint32_t total_count = runtime->phone_contacts_total_count.load(std::memory_order_acquire);
+    if (stock_count == 0u || total_count <= stock_count || !runtime->game.phone_item_source_bind) {
+        if (original)
+            original(base, start, end);
+        return;
+    }
+
+    const uint32_t stock_end = std::min(end, stock_count);
+    if (original && start < stock_end)
+        original(base, start, stock_end);
+
+    PhoneItemSourceBindCall bind_call{runtime, base_addr, start, end, stock_count, total_count};
+    phone_detour_report(*runtime, invoke_guarded(phone_item_source_bind_checked, &bind_call),
+                        "game ui phone: binding custom contact rows faulted");
 }
 
 std::atomic<void*>& game_ui_phone_event_original() noexcept
@@ -9138,13 +9467,19 @@ bool init_game_ui(
     runtime.settings_ready.store(false, std::memory_order_release);
     runtime.phone_symbols_ok = false;
     runtime.phone_contact_symbols_ok = false;
+    runtime.phone_item_source_symbols_ok = false;
     runtime.phone_event_symbols_ok = false;
     runtime.phone_ready.store(false, std::memory_order_release);
     runtime.phone_contacts_ready.store(false, std::memory_order_release);
+    runtime.phone_item_source_ready.store(false, std::memory_order_release);
     runtime.phone_events_ready.store(false, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
+    runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
+    runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);
+    runtime.phone_contacts_total_count.store(0u, std::memory_order_release);
+    runtime.phone_contacts_row_prefab.store(0u, std::memory_order_release);
     runtime.phone_wallpaper.store(0u, std::memory_order_release);
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
@@ -9339,6 +9674,17 @@ bool init_game_ui(
                        image_size, contacts_verified, contacts_missing);
     if (runtime.phone_contact_symbols_ok)
         fill_phone_contact_symbols(image_base, runtime.game);
+
+    uint32_t item_source_verified = 0u;
+    uint32_t item_source_missing = 0u;
+    runtime.phone_item_source_symbols_ok =
+        runtime.phone_contact_symbols_ok &&
+        verify_symbols(phone_item_source_symbols, std::size(phone_item_source_symbols), image_base,
+                       image_size, item_source_verified, item_source_missing) &&
+        verify_data_checks(phone_item_source_data_checks, std::size(phone_item_source_data_checks),
+                           image_base, image_size);
+    if (runtime.phone_item_source_symbols_ok)
+        fill_phone_item_source_symbols(image_base, runtime.game);
 
     uint32_t event_verified = 0u;
     uint32_t event_missing = 0u;
