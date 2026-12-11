@@ -12,6 +12,7 @@
 #include <vise/native_registry.hpp>
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
+#include <vise/gps_route.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/process_scanner.hpp>
@@ -3010,6 +3011,7 @@ private:
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
+            vise::core::GpsRouteNative gps_route_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
@@ -3553,6 +3555,21 @@ private:
                     log(VISE_LOG_WARN, std::string(vise::core::objective_show_native_name) +
                                            " not offered: " + refused);
                 }
+            }
+
+            if (matched_profile->build == "1.0.2.1" &&
+                native_registry.contains(vise::core::gps_route_init_params_hash) &&
+                native_registry.contains(vise::core::gps_route_start_hash) &&
+                !native_registry.contains(vise::core::gps_route_native_hash)) {
+                gps_route_state.natives = &native_registry;
+                if (native_registry.register_native(vise::core::gps_route_native_hash,
+                                                    &vise::core::gps_route_native,
+                                                    &gps_route_state,
+                                                    vise::core::gps_route_native_name) == VISE_OK)
+                    log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) + " ready");
+            } else {
+                log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) +
+                                       " not offered");
             }
 
             log(VISE_LOG_INFO,

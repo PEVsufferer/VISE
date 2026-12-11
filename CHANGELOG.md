@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`VISE::_START_GPS_ROUTE` (a route like a mission's):** draws a route in one of the game's GPS slots, in a HUD colour of the mod's choice (a mission's pink is `COLOR_OBJECTIVE`), to a point or an entity, without the player's waypoint (`"i32,u32,u32,v3,h->i32"`: slot, colour, flags, point, entity). `PATH::_START_SCRIPTED_GPS_ROUTE` wants a script struct holding a typed target object, which Luau cannot build, so VISE builds both through `PATH::_INIT_SCRIPTED_GPS_ROUTE_PARAMS` and hands them over; the game copies the target while it starts the route. Offered on `1.0.2.1` when both PATH natives are in the native map. New `vise.offline.core.gps_route` CTest; the Luau validator, stubs and `vise.d.luau` know the native; documented in [`docs/gps-route.md`](docs/gps-route.md).
+
 ### Fixed
 - **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
 
