@@ -1508,6 +1508,8 @@ local function refresh_capabilities()
     c.sound = if api_function(vise.audio, "play") ~= nil then "luau" else false
     c.phone_apps = if has_provider("phone_app") then "native" else false
     c.phone_contacts = if has_provider("phone_contact") then "native" else false
+    c.phone_dial = false
+    c.phone_call = false
     c.phone_reminders = if has_provider("phone_reminder") then "native" else false
     c.phone_messages = if has_provider("phone_message") then "native" else false
     c.phone_feed = if has_provider("phone_post") then "native" else false

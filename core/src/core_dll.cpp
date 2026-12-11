@@ -3590,6 +3590,7 @@ private:
             vise::core::NearHook phone_field_hook{};
             vise::core::NearHook phone_cleared_hook{};
             vise::core::NearHook phone_text_hook{};
+            vise::core::NearHook phone_contact_peek_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -3893,6 +3894,22 @@ private:
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));
+            bool contacts_ok = false;
+            if (phone_ok && text_hook_ok && g_game_ui.phone_contact_symbols_ok) {
+                constexpr std::array<uint8_t, 15> peek_prologue = {
+                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
+                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x35,
+                };
+                static std::atomic<void*> peek_trampoline{nullptr};
+                std::string hook_error;
+                contacts_ok = phone_contact_peek_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x44CCBA0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_peek_message),
+                    &peek_trampoline, peek_prologue, 13u, &hook_error, &peek_trampoline);
+                if (!contacts_ok)
+                    log(VISE_LOG_WARN, "game ui: Contacts event hook not installed: " + hook_error);
+            }
+            vise::core::game_ui_set_phone_contacts_ready(g_game_ui, contacts_ok);
 
             log(VISE_LOG_INFO,
                 "game ui address table: hud verified=" + std::to_string(game_ui_hud_verified) +

@@ -94,6 +94,9 @@ struct Fake {
     uint32_t phone_removed_index = 0u;
     std::array<uint8_t, 8u * 0x40u> phone_pool{};
     uint32_t phone_pool_used = 0u;
+    uint8_t* phone_bound_object = nullptr;
+    uint8_t* phone_grown_array = nullptr;
+    bool phone_peek_has_event = false;
 };
 
 Fake g_fake;
@@ -2085,6 +2088,164 @@ bool test_phone_contacts_unverified()
     return true;
 }
 
+bool test_phone_contacts_bridge()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t contacts[0x98]{};
+    alignas(8) uint8_t contacts_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t stock_array[0x30]{};
+    alignas(8) uint8_t grown_array[0x68]{};
+    alignas(8) uint8_t wrapper[0x20]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t row[0x28]{};
+    alignas(8) uint8_t row_class[0x80]{};
+    alignas(8) uint8_t registry[0x10]{};
+    alignas(8) uint8_t group[0x190]{};
+    alignas(8) uint8_t binding[0x4D0]{};
+    const auto store = [](uint8_t* base, std::size_t offset, auto value) {
+        std::memcpy(base + offset, &value, sizeof(value));
+    };
+    const auto read32 = [](const uint8_t* base, std::size_t offset) {
+        uint32_t value = 0u;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    const auto read_ptr = [](const uint8_t* base, std::size_t offset) {
+        uint8_t* value = nullptr;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    store(contacts, 0u, &contacts_class[0]);
+    store(contacts_class, 0x18u, 0x3EE8D224u);
+    store(contacts, 0x10u, 0x16F3244Du);
+    store(contacts, 0x38u, &list[0]);
+    store(list, 8u, &stock_array[0]);
+    store(list, 0x10u, 1u);
+    store(stock_array, 8u, 1u); // full so the first add must grow the VM array
+    store(stock_array, 0xCu, 1u);
+    store(stock_array, 0x20u, &wrapper_class[0]);
+    store(stock_array, 0x28u, &wrapper[0]);
+    store(wrapper, 0u, &wrapper_class[0]);
+    store(wrapper, 8u, &row[0]);
+    store(wrapper, 0x10u, uint64_t{0x56});
+    store(row, 0u, &row_class[0]);
+    store(row_class, 0x18u, 0xAD18E33Au);
+    store(row, 8u, 42u);
+    store(row, 0xCu, 0x8C36CF96u);
+    store(row, 0x18u, uint64_t{123});
+
+    store(registry, 0u, 1u);
+    store(registry, 8u, &group[0]);
+    std::memset(group, 0x80, 16u);
+    group[0] = 0x20u;
+    store(group, 0x10u, 0xC863AC9Eu);
+    store(group, 0x18u, &binding[0]);
+    store(binding, 0x4C0u, 0x80000002u);
+    store(binding, 0x4C4u, 10u);
+    store(binding, 0x4C8u, 0x3EE8D224u);
+    g_fake.phone_bound_object = contacts;
+    g_fake.phone_grown_array = grown_array;
+    runtime.game.phone_binding_registry = registry;
+    runtime.game.phone_vm_thread_id = []() -> uint32_t { return 10u; };
+    runtime.game.phone_resolve_ui_handle = [](uint32_t handle) -> void* {
+        return handle == 0x80000002u ? g_fake.phone_bound_object : nullptr;
+    };
+    runtime.game.phone_new_array = [](uint32_t length, uint32_t room, void* klass) -> void* {
+        auto* array = g_fake.phone_grown_array;
+        if (!array || room > 8u)
+            return nullptr;
+        std::memcpy(array + 8u, &length, sizeof(length));
+        std::memcpy(array + 0xCu, &room, sizeof(room));
+        std::memcpy(array + 0x20u, &klass, sizeof(klass));
+        return array;
+    };
+    // The fake objects reside outside both GC windows.
+    const uint64_t young = 1u, old = 1u, cards = 1u;
+    runtime.game.phone_young_base = &young;
+    runtime.game.phone_old_base = &old;
+    runtime.game.phone_cards = &cards;
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = g_fake.phone_peek_has_event ? 1u : 0u;
+    })};
+    constexpr uint32_t select = 0xB841988Cu;
+    struct Event {
+        uint32_t type;
+        uint32_t index;
+        uint32_t hash;
+        uint32_t unused;
+        uint64_t extra;
+    };
+    const auto peek = [&](bool has_event, Event& event, uint32_t channel = 0xC44A10D7u) {
+        g_fake.phone_peek_has_event = has_event;
+        uint64_t args[]{channel, reinterpret_cast<uint64_t>(&event)};
+        PeekCell cell{args, args}; // the return overwrites the original channel
+        game_ui_phone_peek_message(&cell, &original);
+        return args[0];
+    };
+
+    uint32_t id = 0u;
+    uint32_t called = 0u;
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK);
+    CHECK(std::string_view(status).find("phone_contacts=ready") != std::string_view::npos);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 412u, &id) == VISE_OK);
+    CHECK(id != 0u);
+    Event event{};
+    CHECK(peek(false, event, 1u) == 0u && read32(list, 0x10u) == 1u);
+    store(binding, 0x4C4u, 11u);
+    CHECK(peek(false, event) == 0u && read32(list, 0x10u) == 1u);
+    store(binding, 0x4C4u, 10u);
+    CHECK(peek(false, event) == 0u && read32(list, 0x10u) == 2u);
+    CHECK(g_fake.phone_appended_calls == 1 && read_ptr(list, 8u) == grown_array);
+    CHECK(read_ptr(grown_array, 0x28u) == wrapper && read32(row, 8u) == 42u);
+    auto* custom_row = read_ptr(read_ptr(grown_array, 0x30u), 8u);
+    CHECK(read32(custom_row, 8u) == id && read32(custom_row, 0x18u) == 412u);
+
+    event = Event{select, 0u, 42u, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select);
+    event = Event{select, 1u, 0x6273D2EDu, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select);
+    event = Event{select, 1u, id, 0u, 0u};
+    CHECK(peek(true, event, 1u) == 1u && event.type == select);
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == id);
+    CHECK(api->phone_contact_poll(api->ctx, id, &called) == VISE_OK && called == id);
+    CHECK(api->phone_contact_poll(api->ctx, id, &called) == VISE_OK && called == 0u);
+
+    uint32_t updated = 0u;
+    CHECK(api->phone_contact_add(api->ctx, id, "Dispatcher", nullptr, 0u, &updated) == VISE_OK);
+    CHECK(updated == id && peek(false, event) == 0u);
+    CHECK(read32(custom_row, 0x10u) == game_ui_text_add("Dispatcher"));
+    CHECK(read32(custom_row, 0x18u) == 123u && g_fake.phone_appended_calls == 1);
+    CHECK(api->phone_contact_remove(api->ctx, id) == VISE_OK);
+    CHECK(api->phone_contact_poll(api->ctx, id, &called) == VISE_ERR_NOT_FOUND && called == 0u);
+    CHECK(peek(false, event) == 0u && read32(list, 0x10u) == 1u);
+    CHECK(g_fake.phone_removed_calls == 1 && g_fake.phone_removed_index == 1u);
+    CHECK(read_ptr(grown_array, 0x30u) == nullptr);
+    event = Event{select, 1u, id, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u);
+
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
 bool test_pause_settings_validation()
 {
     reset_fake();
@@ -3242,6 +3403,7 @@ int main()
         !test_texture_sets_go_back_on_the_game_thread() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
+        !test_phone_contacts_bridge() ||
         !test_phone_wallpaper() ||
         !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||

@@ -6974,6 +6974,7 @@ bool phone_contacts_tests()
 {
     struct Contacts {
         std::array<bool, 2> live{};
+        std::array<uint32_t, 2> polls{};
         uint32_t called = 0u;
         bool supported = false;
     } contacts;
@@ -7022,6 +7023,9 @@ bool phone_contacts_tests()
     };
     bridge.phone_contact_poll = [](void* ctx, uint32_t id, uint32_t* out) -> vise_status_t {
         auto& state = *static_cast<Contacts*>(ctx);
+        if (id == 0u || id > state.live.size() || !state.live[id - 1u])
+            return VISE_ERR_NOT_FOUND;
+        ++state.polls[id - 1u];
         *out = state.called == id ? id : 0u;
         if (*out != 0u)
             state.called = 0u;
@@ -7067,6 +7071,8 @@ bool phone_contacts_tests()
             GameUI.update()
             if phase == 1 then
                 assert(GameUI.capabilities.phone_contacts == false)
+                assert(GameUI.capabilities.phone_dial == false)
+                assert(GameUI.capabilities.phone_call == false)
                 local id, err = GameUI.phone.contact({ name = "Handler" })
                 assert(id == nil and err == "not_supported")
                 vise.log("CONTACTS_UNSUPPORTED")
@@ -7087,6 +7093,7 @@ bool phone_contacts_tests()
                 local other = assert(GameUI.phone.contact({ name = "Dispatcher" }))
                 local extra, why = GameUI.phone.contact({ name = "Capacity" })
                 assert(extra == nil and why == "out_of_memory")
+                GameUI.update()
                 assert(GameUI.phone.remove("contact", other))
                 local bad, err = vise.gameui.phone_contact_add("bad\0name")
                 assert(bad == false and err == "invalid_arg")
@@ -7115,6 +7122,7 @@ bool phone_contacts_tests()
     CHECK(host.core.dispatch(0.016) == VISE_OK);
     CHECK(has_info(host.logs, "CONTACTS_REGISTERED"));
     CHECK(contacts.live[0] && !contacts.live[1]);
+    CHECK(contacts.polls[1] == 1u);
     contacts.called = 1u;
     CHECK(host.core.dispatch(0.016) == VISE_OK);
     CHECK(has_info(host.logs, "CONTACTS_CLOSED"));

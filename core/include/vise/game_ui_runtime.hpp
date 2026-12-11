@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -144,6 +145,12 @@ struct GameUiGame {
     void (*phone_new)(void** out, void* klass) = nullptr;
     void (*phone_array_store)(void* array, uint32_t index, void* value) = nullptr;
     void* (*phone_new_array)(uint32_t length, uint32_t room, void* klass) = nullptr;
+    void* (*phone_resolve_ui_handle)(uint32_t handle) = nullptr;
+    uint32_t (*phone_vm_thread_id)() = nullptr;
+    const void* phone_binding_registry = nullptr;
+    const uint64_t* phone_young_base = nullptr;
+    const uint64_t* phone_old_base = nullptr;
+    const uint64_t* phone_cards = nullptr;
 
     // Game texture sets (see GameTextureSetCalls).
     GameTextureSetCalls texture_sets{};
@@ -261,6 +268,21 @@ struct GameUiRuntime {
     std::mutex phone_mutex; // guards the fields below
     std::array<PhoneApp, 8> phone_apps{};
     uint32_t next_phone_app_id = 0x4C415001u;
+    struct PhoneContact {
+        uint32_t id = 0u;
+        uint32_t label_hash = 0u;
+        uint32_t rendered_label_hash = 0u;
+        uint64_t picture_key = 0u;
+        uint32_t pending_calls = 0u;
+        bool active = false;
+    };
+    bool phone_contact_symbols_ok = false;
+    std::atomic<bool> phone_contacts_ready{false};
+    std::array<PhoneContact, 8> phone_contacts{};
+    static constexpr uint32_t first_phone_contact_id = 0x56430001u;
+    static constexpr uint32_t phone_contact_id_count = 0xFFFFu;
+    uint32_t next_phone_contact_id = first_phone_contact_id;
+    std::bitset<phone_contact_id_count> published_phone_contacts;
 
     struct NoticeEntry {
         uint32_t id = 0u;
@@ -522,6 +544,7 @@ void game_ui_phone_hook_install(
     void* cleared_original,
     void* text_original) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 void game_ui_page_events_reset() noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
@@ -560,6 +583,7 @@ extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void* cont
 extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void* context) noexcept;
 extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void* context) noexcept;
 extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void* context) noexcept;
+extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept;
 
 } // namespace vise::core
 

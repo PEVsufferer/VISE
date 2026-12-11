@@ -326,9 +326,10 @@ typedef struct vise_gameui_api_v1 {
         float h);
 
     /* Contacts. Pass id = 0 to register, or an existing id to update.
-     * subtitle may be NULL and picture_key may be 0. Poll consumes one call
-     * event for id and writes id, or 0 when there is no event. The current
-     * build returns NOT_SUPPORTED until the dial path is verified. */
+     * subtitle may be NULL. The phone's main list renders the name and portrait.
+     * A zero picture_key uses a stock portrait. Accepting a custom row queues
+     * its callback directly. Poll consumes one event and writes id, or 0 when
+     * there is no event. Changes are applied by the phone script. */
     vise_status_t (VISE_CALL* phone_contact_add)(
         void* ctx,
         uint32_t id,

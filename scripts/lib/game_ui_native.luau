@@ -383,9 +383,9 @@ local function build(g: NativeTable): any
         end
         if next(state.contacts) ~= nil then
             for id, entry in pairs(table.clone(state.contacts)) do
-                if state.contacts[id] == entry and entry.on_call ~= nil then
+                if state.contacts[id] == entry then
                     local called, err = call(g.phone_contact_poll, id)
-                    if called == id then
+                    if called == id and entry.on_call ~= nil then
                         pcall(entry.on_call, id)
                     elseif err == "not_found" then
                         state.contacts[id] = nil
