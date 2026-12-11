@@ -2042,6 +2042,49 @@ bool test_phone_validation()
     return true;
 }
 
+bool test_phone_contacts_unverified()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, phone_contact_poll) +
+                       sizeof(api->phone_contact_poll));
+
+    uint32_t id = 42u;
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 0u, &id) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "", nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_add(api->ctx, 0u, nullptr, nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", "bad\ntag", 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    const std::string long_name(256u, 'x');
+    CHECK(api->phone_contact_add(api->ctx, 0u, long_name.c_str(), nullptr, 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 0u, nullptr) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_remove(api->ctx, 0u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_remove(api->ctx, 42u) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_contact_poll(api->ctx, 42u, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_poll(api->ctx, 0u, &id) == VISE_ERR_INVALID_ARG && id == 0u);
+
+    // The installed home-grid bridge and a live phone do not enable Contacts.
+    runtime.phone_symbols_ok = true;
+    runtime.phone_ready.store(true);
+    runtime.phone_home.store(1u);
+    id = 42u;
+    CHECK(api->phone_contact_add(api->ctx, 42u, "Handler", "Work", 123u, &id) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    id = 42u;
+    CHECK(api->phone_contact_poll(api->ctx, 42u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
+    CHECK(g_fake.phone_notify_calls == 0);
+    CHECK(g_fake.phone_appended_calls == 0);
+    CHECK(g_fake.phone_removed_calls == 0);
+    return true;
+}
+
 bool test_pause_settings_validation()
 {
     reset_fake();
@@ -3198,7 +3241,8 @@ int main()
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
         !test_texture_sets_go_back_on_the_game_thread() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_page() ||
-        !test_radio() || !test_phone_validation() || !test_phone_wallpaper() ||
+        !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
+        !test_phone_wallpaper() ||
         !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||

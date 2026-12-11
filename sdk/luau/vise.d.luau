@@ -7589,6 +7589,10 @@ type ViseGameUiApi = {
     -- Ask the game to load one of its own texture sets: true once loaded, false while loading.
     texture_set: (key: ViseGameUiKey) -> (boolean?, string?),
     texture_set_release: (key: ViseGameUiKey) -> (boolean, string?),
+    -- Contacts are unavailable until the title's dial path verifies.
+    phone_contact_add: (name: string, subtitle: string?, picture_key: ViseGameUiKey?, id: number?) -> (number | boolean, string?),
+    phone_contact_remove: (id: number) -> (boolean, string?),
+    phone_contact_poll: (id: number) -> (number | boolean, string?),
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,

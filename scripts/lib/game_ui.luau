@@ -722,6 +722,16 @@ function phone.app(opts: { [string]: any }): (number?, string?)
     return provider_id("phone_app", { opts })
 end
 
+function phone.contact(opts: {
+    id: number?,
+    name: string,
+    subtitle: string?,
+    picture: (number | string)?,
+    on_call: ((number) -> ())?,
+}): (number?, string?)
+    return provider_id("phone_contact", { opts })
+end
+
 function phone.open(app: string): (boolean, string?)
     return provider_bool("phone_open", { app })
 end
@@ -1497,6 +1507,7 @@ local function refresh_capabilities()
     c.image = if api_function(vise.ui, "draw_image") ~= nil then "luau" else false
     c.sound = if api_function(vise.audio, "play") ~= nil then "luau" else false
     c.phone_apps = if has_provider("phone_app") then "native" else false
+    c.phone_contacts = if has_provider("phone_contact") then "native" else false
     c.phone_reminders = if has_provider("phone_reminder") then "native" else false
     c.phone_messages = if has_provider("phone_message") then "native" else false
     c.phone_feed = if has_provider("phone_post") then "native" else false

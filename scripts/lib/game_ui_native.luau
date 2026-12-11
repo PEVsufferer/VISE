@@ -45,7 +45,10 @@ local states: any = setmetatable({}, { __mode = "k" })
 local function state_for(g: NativeTable): any
     local state = states[g]
     if state == nil then
-        state = { groups = {}, pages = {}, next_id = 0, settings_rows = {}, settings_sections = {} }
+        state = {
+            groups = {}, pages = {}, next_id = 0, contacts = {},
+            settings_rows = {}, settings_sections = {},
+        }
         states[g] = state
     end
     return state
@@ -378,6 +381,18 @@ local function build(g: NativeTable): any
                 call(g.page_close, entry.handle)
             end
         end
+        if next(state.contacts) ~= nil then
+            for id, entry in pairs(table.clone(state.contacts)) do
+                if state.contacts[id] == entry and entry.on_call ~= nil then
+                    local called, err = call(g.phone_contact_poll, id)
+                    if called == id then
+                        pcall(entry.on_call, id)
+                    elseif err == "not_found" then
+                        state.contacts[id] = nil
+                    end
+                end
+            end
+        end
     end
 
     function provider.close_all()
@@ -393,6 +408,10 @@ local function build(g: NativeTable): any
         for id, entry in pairs(state.pages) do
             state.pages[id] = nil
             pcall(g.page_close, entry.handle)
+        end
+        for id, entry in pairs(state.contacts) do
+            entry.on_call = nil
+            provider.phone_remove("contact", id)
         end
         for id in pairs(state.settings_rows) do
             state.settings_rows[id] = nil
@@ -493,6 +512,30 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the app"
         end
+        return id, nil
+    end
+
+    local contacts_present = type(g.phone_contact_add) == "function"
+        and type(g.phone_contact_remove) == "function" and type(g.phone_contact_poll) == "function"
+
+    function provider.phone_contact(opts: any): (any, any)
+        if not contacts_present then
+            return nil, "native phone contacts are unavailable"
+        end
+        if type(opts) ~= "table" or type(opts.name) ~= "string" then
+            return nil, "contact needs a name"
+        end
+        if opts.subtitle ~= nil and type(opts.subtitle) ~= "string" then
+            return nil, "subtitle is not a string"
+        end
+        if opts.on_call ~= nil and type(opts.on_call) ~= "function" then
+            return nil, "on_call is not a function"
+        end
+        local id, err = call(g.phone_contact_add, opts.name, opts.subtitle, opts.picture, opts.id)
+        if type(id) ~= "number" or id == 0 then
+            return nil, err or "the native bridge refused the contact"
+        end
+        state.contacts[id] = { on_call = opts.on_call }
         return id, nil
     end
 
@@ -603,6 +646,19 @@ local function build(g: NativeTable): any
             local ok, err = call(g.phone.app_remove, id)
             if ok == false then
                 return false, err or "the native bridge refused the app removal"
+            end
+            return true, nil
+        end
+        if kind == "contact" then
+            if not contacts_present then
+                return false, "native phone contacts are unavailable"
+            end
+            local ok, err = call(g.phone_contact_remove, id)
+            if ok == true or err == "not_found" then
+                state.contacts[id] = nil
+            end
+            if ok ~= true then
+                return false, err or "the native bridge refused the contact removal"
             end
             return true, nil
         end
@@ -768,12 +824,13 @@ local function build(g: NativeTable): any
     function provider.capabilities(): any
         local status = call(g.status)
         if type(status) ~= "string" then
-            return nil
+            return { phone_contacts = false }
         end
         local function has(token: string): boolean
             return string.find(status, token, 1, true) ~= nil
         end
         local c: any = {}
+        c.phone_contacts = if contacts_present and has("phone_contacts=ready") then "native" else false
         if has("hud=ready") then
             c.notice = "native"
             c.notice_kinds = "native"

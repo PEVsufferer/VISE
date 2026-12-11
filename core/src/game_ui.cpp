@@ -1352,7 +1352,8 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
         "hud=%s (types 0,1,3,4,6,7,8,11,12; verified %u of %u); "
         "prompt=%s (verified %u of %u); groups=prompts; "
         "pictures=%s (verified %u of %u, override=%s); pages=%s (verified %u of %u); "
-        "radio=%s (verified %u of %u); phone=%s (verified %u of %u); %s",
+        "radio=%s (verified %u of %u); phone=%s (verified %u of %u); "
+        "phone_contacts=not_supported; %s",
         runtime.hud_ready ? "ready" : "unavailable", runtime.status_hud_verified,
         static_cast<unsigned>(hud_symbol_count),
         runtime.prompt_ready ? "ready" : "unavailable", runtime.status_prompt_verified,
@@ -5173,6 +5174,36 @@ vise_status_t VISE_CALL api_phone_app_remove(void* ctx, uint32_t id) noexcept
     return runtime ? phone_app_remove_impl(*runtime, id) : VISE_ERR_INVALID_ARG;
 }
 
+vise_status_t VISE_CALL api_phone_contact_add(
+    void* ctx, uint32_t, const char* name, const char* subtitle, uint64_t,
+    uint32_t* out_id) noexcept
+{
+    if (!out_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_id = 0u;
+    std::string name_text;
+    std::string subtitle_text;
+    if (!ctx || !read_text(name, name_text) || name_text.empty() ||
+        !read_text(subtitle, subtitle_text))
+        return VISE_ERR_INVALID_ARG;
+    // A visible row needs a corresponding callable record in the phone script.
+    return VISE_ERR_NOT_SUPPORTED;
+}
+
+vise_status_t VISE_CALL api_phone_contact_remove(void* ctx, uint32_t id) noexcept
+{
+    return ctx && id != 0u ? VISE_ERR_NOT_SUPPORTED : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_phone_contact_poll(
+    void* ctx, uint32_t id, uint32_t* out_called_id) noexcept
+{
+    if (!out_called_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_called_id = 0u;
+    return ctx && id != 0u ? VISE_ERR_NOT_SUPPORTED : VISE_ERR_INVALID_ARG;
+}
+
 vise_status_t VISE_CALL api_phone_reminder_add(
     void* ctx, const char* title, const char* body, uint32_t* out_id) noexcept
 {
@@ -8171,6 +8202,9 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_is_open = &api_phone_is_open;
     api.phone_screen_rect = &api_phone_screen_rect;
     api.phone_set_screen_rect = &api_phone_set_screen_rect;
+    api.phone_contact_add = &api_phone_contact_add;
+    api.phone_contact_remove = &api_phone_contact_remove;
+    api.phone_contact_poll = &api_phone_contact_poll;
     return &api;
 }
 
