@@ -459,6 +459,10 @@ function Backup-PreVise {
         $n++
     }
     Copy-FileLiteral -Source $LiteralPath -Destination $candidate -Overwrite $false
+    if ((Get-FileSha256Lower -LiteralPath $candidate) -cne $hash -or
+        (Get-FileSha256Lower -LiteralPath $LiteralPath) -cne $hash) {
+        throw "File changed while backing up $LiteralPath"
+    }
     return (Split-Path -Leaf $candidate)
 }
 
@@ -1000,10 +1004,11 @@ function Copy-DirectoryRecursiveTracked {
             # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
             $NewHashes[$relTarget] = if ($oldHash) { $oldHash } else { $srcHash }
         } else {
-            if ($relTarget -like 'scripts/*' -and [System.IO.File]::Exists($destFile)) {
+            $plugin = $relTarget -like 'plugins/*.asi'
+            if (($plugin -or $relTarget -like 'scripts/*') -and [System.IO.File]::Exists($destFile)) {
                 $current = Get-FileSha256Lower -LiteralPath $destFile
                 if ($current -cne $srcHash) {
-                    if (-not $oldHash) {
+                    if (-not $oldHash -or ($plugin -and $current -cne $oldHash)) {
                         $bak = Backup-PreVise -LiteralPath $destFile
                         Write-Info "Backed up $destRel to $bak"
                     } elseif ($current -cne $oldHash) {
@@ -1059,18 +1064,17 @@ function Invoke-InstallCore {
         $record = Read-InstallRecord -Dir $TargetDir
         $newHashes = [ordered]@{}
 
-        # 1. Back up any xinput1_4.dll VISE did not write (NEVER overwrite an existing backup!).
-        $srcXinput    = Join-Path $BundleDir 'xinput1_4.dll'
-        $proxyRel = Resolve-DisabledRel -Dir $TargetDir -Rel 'xinput1_4.dll'
-        $targetXinput = Join-Path $TargetDir $proxyRel
-        $xinputBak    = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
-        if (-not $sameFolder -and [System.IO.File]::Exists($targetXinput)) {
-            $current = Get-FileSha256Lower -LiteralPath $targetXinput
-            $oldHash = $record.Hashes['xinput1_4.dll']
-            $foreign = -not $oldHash -or $current -cne $oldHash
-            if ($foreign -and $current -cne (Get-FileSha256Lower -LiteralPath $srcXinput)) {
-                $bak = Backup-PreVise -LiteralPath $targetXinput
-                Write-Info "Backed up pre-existing $proxyRel to $bak"
+        # 1. Preserve third-party proxies and local core builds before replacing either DLL.
+        $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
+        foreach ($dll in @('xinput1_4.dll', 'vise_core.dll')) {
+            $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
+            $dst = Join-Path $TargetDir $liveDll
+            if ($sameFolder -or -not [System.IO.File]::Exists($dst)) { continue }
+            $current = Get-FileSha256Lower -LiteralPath $dst
+            if ($current -cne $record.Hashes[$dll] -and
+                $current -cne (Get-FileSha256Lower -LiteralPath (Join-Path $BundleDir $dll))) {
+                $bak = Backup-PreVise -LiteralPath $dst
+                Write-Info "Backed up pre-existing $liveDll to $bak"
             }
         }
         $hasXinputBackup = [System.IO.File]::Exists($xinputBak)
@@ -1346,13 +1350,15 @@ function Invoke-UninstallCore {
             $keptEdited.Add($liveRel)
             continue
         }
-        if ($normRel -like 'scripts/*') {
-            # Delete a script only if it is still what VISE shipped: the recorded hash, or without
-            # one the copy in this bundle.
+        if ($normRel -like 'scripts/*' -or $normRel -like 'plugins/*.asi' -or $normRel -ieq 'vise_core.dll') {
+            # Remove only recorded or byte-identical bundled files. A matching
+            # basename alone does not establish that VISE installed a plugin.
             $shipped = @($recorded)
             if (-not $recorded -and $TargetDir -ine $BundleDir) {
                 $leaf = Split-Path -Leaf $normRel
-                $shipped = @(@((Join-Path $BundleDir $normRel), (Join-Path $BundleDir "scripts\examples\$leaf")) |
+                $sources = @((Join-Path $BundleDir $normRel))
+                if ($normRel -like 'scripts/*') { $sources += Join-Path $BundleDir "scripts\examples\$leaf" }
+                $shipped = @($sources |
                     Where-Object { [System.IO.File]::Exists($_) } |
                     ForEach-Object { Get-FileSha256Lower -LiteralPath $_ })
             }

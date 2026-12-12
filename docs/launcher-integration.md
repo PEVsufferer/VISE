@@ -201,6 +201,7 @@ If a launcher passes a top-level runner or launcher folder instead of the exact 
 - Backs up a non-VISE `xinput1_4.dll` to `xinput1_4.dll.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name holds a different file, and never overwrites an existing backup. `/uninstall` restores `.pre-vise.bak`, unless the current `xinput1_4.dll` is no longer the one VISE installed, in which case it is kept.
 - Keeps scripts you edited, on upgrade and on `/uninstall`. A script that differs from the bundle and has no install record is copied to `<name>.pre-vise.bak` before an upgrade replaces it.
 - Leaves plugins and scripts in `.disabled/` disabled, and updates them there.
+- Backs up differing local builds of `vise_core.dll` and bundled `.asi` plugins beside the binaries before replacing them. Uninstall keeps locally changed binaries and leaves `.pre-vise.bak` copies available for manual recovery.
 - Preserves existing `vise.ini`, `vise.ini.bak`, `plugins/vise-menu-settings.json`, `plugins/vise-mnk.ini`, custom mods, and custom scripts. Uninstall removes `vise.ini` only when its hash still matches a default the installer created. Older manifests without a config hash leave the file in place.
 - Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`, with a SHA-256 per installed file in `file_hashes`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
 

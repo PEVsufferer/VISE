@@ -199,6 +199,34 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("xinput1_4.dll"), "third foreign")
         self.assertEqual(self.read("xinput1_4.dll.pre-vise.bak"), "first foreign")
 
+    def test_uninstall_preserves_replaced_binaries_and_untracked_plugins(self) -> None:
+        self.install("1")
+        self.write("vise_core.dll", "custom core")
+        self.write("plugins/vise-menu.asi", "custom menu")
+        self.write("plugins/vise-vfs.asi", "custom vfs")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("vise_core.dll"), "custom core")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "custom menu")
+        self.assertEqual(self.read("plugins/vise-vfs.asi"), "custom vfs")
+
+    def test_local_binaries_backed_up_before_one_click_upgrade(self) -> None:
+        self.write("plugins/vise-menu.asi", "manual menu")
+        self.install("1")
+        self.assertEqual(self.read("plugins/vise-menu.asi.pre-vise.bak"), "manual menu")
+        self.install("2")
+        self.assertFalse(self.exists("plugins/vise-menu.asi.pre-vise.bak-2"))
+        self.move("plugins/vise-menu.asi", "plugins/.disabled/vise-menu.asi")
+        self.write("plugins/.disabled/vise-menu.asi", "disabled edit")
+        self.write("vise_core.dll", "custom core")
+        self.install("3")
+        self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 3")
+        self.assertEqual(self.read("vise_core.dll"), "core 3")
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+        self.assertFalse(self.exists("vise_core.dll"))
+        self.assertEqual(self.read("plugins/.disabled/vise-menu.asi.pre-vise.bak"), "disabled edit")
+        self.assertEqual(self.read("vise_core.dll.pre-vise.bak"), "custom core")
+
     def test_user_enabled_example_plugin_is_not_retired(self) -> None:
         self.install("1")
         self.write("plugins/hello.asi", "enabled by user")
