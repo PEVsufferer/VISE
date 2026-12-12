@@ -341,6 +341,26 @@ bool test_reject_path_traversal_and_absolute_paths()
     return true;
 }
 
+bool test_bad_lines_keep_the_other_settings()
+{
+    const auto result = parse_core_config(
+        "tick_hz = 120\n"
+        "unknown_key = 1\n"
+        "enable_overlay = true\n"
+        "poll_interval_ms = fast\n"
+        "no equals sign\n"
+        "log_level = debug\n");
+    CHECK(!result.ok);
+    CHECK(result.config.tick_hz == 120u);
+    CHECK(result.config.enable_overlay);
+    CHECK(result.config.min_log_level == VISE_LOG_DEBUG);
+    CHECK(result.config.poll_interval_ms == 25u);
+    CHECK(result.error.find("line 2: unknown key 'unknown_key'") != std::string::npos);
+    CHECK(result.error.find("line 4: poll_interval_ms") != std::string::npos);
+    CHECK(result.error.find("line 5: expected") != std::string::npos);
+    return true;
+}
+
 bool test_reject_syntax_and_unknown_entries()
 {
     for (std::string_view bad : {
@@ -419,6 +439,8 @@ int main()
     if (!test_plugin_watch_config())
         return 1;
     if (!test_reject_path_traversal_and_absolute_paths())
+        return 1;
+    if (!test_bad_lines_keep_the_other_settings())
         return 1;
     if (!test_reject_syntax_and_unknown_entries())
         return 1;
