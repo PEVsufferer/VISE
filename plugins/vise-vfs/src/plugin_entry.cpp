@@ -86,6 +86,11 @@ constexpr const char* kMenuPageId = "vise_vfs";
 
 struct VfsRuntime {
     const vise_host_api_v1* host = nullptr;
+    // Hook callbacks can still be running on game threads after a timed-out shutdown, when
+    // the host session that owns `host` is freed. They log only through this copy, read
+    // under the lock, which uninstall_hooks() clears.
+    std::mutex hook_log_mutex{};
+    const vise_host_api_v1* hook_log_host = nullptr;
     vise_handle_t tick_handle{};
     std::filesystem::path plugin_dir;
     std::filesystem::path base_dir;
@@ -136,6 +141,11 @@ void log_msg(const vise_host_api_v1* host, vise_log_level_t level, const std::st
     }
 }
 
+void log_from_hook(VfsRuntime& rt, vise_log_level_t level, const std::string& msg) noexcept {
+    std::lock_guard lock(rt.hook_log_mutex);
+    log_msg(rt.hook_log_host, level, msg);
+}
+
 void on_redirect_hit(const char* vfs_path, const char* local_path, void* user) {
     auto* rt = static_cast<VfsRuntime*>(user);
     if (rt == nullptr || rt->host == nullptr || vfs_path == nullptr || local_path == nullptr) {
@@ -159,7 +169,7 @@ void on_redirect_hit(const char* vfs_path, const char* local_path, void* user) {
     line.append(vfs_path);
     line.append(" -> ");
     line.append(local_path);
-    log_msg(rt->host, VISE_LOG_INFO, line);
+    log_from_hook(*rt, VISE_LOG_INFO, line);
 }
 
 void on_stream_event(vise_vfs::StreamEventKind kind,
@@ -206,7 +216,7 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
         line.append(detail);
         line.append(")");
     }
-    log_msg(rt->host, is_warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+    log_from_hook(*rt, is_warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
 }
 
 void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats& st, const char* reason) {
@@ -760,6 +770,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
 bool uninstall_hooks(VfsRuntime& rt) noexcept {
     const bool stream_drained = rt.stream_hook.uninstall();
     const bool device_drained = rt.hook.uninstall();
+    std::lock_guard lock(rt.hook_log_mutex);
+    rt.hook_log_host = nullptr;
     return stream_drained && device_drained;
 }
 
@@ -777,6 +789,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         auto rt = std::make_unique<VfsRuntime>();
         rt->host = host;
+        rt->hook_log_host = host;
         rt->plugin_dir = current_module_dir();
         rt->base_dir = resolve_base_dir(rt->plugin_dir);
 
