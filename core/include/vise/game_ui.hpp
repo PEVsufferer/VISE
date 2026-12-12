@@ -368,10 +368,12 @@ typedef struct vise_gameui_api_v1 {
      * save_data_get copies the name's current payload, and from then on the
      * name is read at every load. The generation starts at 0 and goes up each
      * time the title loads a story save, whose blobs then become the payloads
-     * (present 0: the save had none of that name). save_data_set replaces the
-     * name's payload for the next save, only while `generation` is current
-     * and the name was read at its load or asked for before any (else
-     * NOT_FOUND). INVALID_ARG: a bad name; OUT_OF_MEMORY: too many names, or
+     * (present 0: the save had none of that name; -1: the name was not read
+     * at this load, first asked for after it began or its read failed, so
+     * the payload says nothing). save_data_set replaces the
+     * name's payload for the next save, only while `generation` is current,
+     * the name was read at its load or asked for before any, and no story
+     * save is being read (else NOT_FOUND). INVALID_ARG: a bad name; OUT_OF_MEMORY: too many names, or
      * `capacity` too small; UNAVAILABLE when the game save API could not be
      * wrapped. */
     vise_status_t (VISE_CALL* save_data_get)(

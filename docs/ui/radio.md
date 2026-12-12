@@ -89,7 +89,7 @@ vise.gameui.picture_release(key) -> true | false, reason
 vise.gameui.picture_bind(asset_key, picture_key?) -> true | false, reason   (no picture: unbind)
 vise.gameui.mission_flag() -> true | false | nil, reason
 
-vise.gameui.save_get(name) -> generation, payload | nil  (false, reason on a refusal)
+vise.gameui.save_get(name) -> generation, payload | nil[, "not_read"]  (false, reason on a refusal)
 vise.gameui.save_set(name, generation, payload) -> true | false, reason
 
 vise.gameui.phone.app_add(name, label?, icon?, stock_id?) -> id | false, reason

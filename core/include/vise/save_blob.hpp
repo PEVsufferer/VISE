@@ -57,9 +57,12 @@ enum class SaveBlobStatus {
 
 // Generation 0 until the first story save is read. `present` is false when
 // the loaded save had no blob of that name (and nothing was set since).
+// `known` is false when the name was not read at this generation's load (first
+// asked for after the read began, or its read failed): `present` and `data`
+// say nothing then, and save_blob_set refuses the name until the next load.
 // Asks for the name from now on.
 SaveBlobStatus save_blob_current(std::string_view name, std::uint64_t& generation,
-                                 std::string& data, bool& present);
+                                 std::string& data, bool& present, bool& known);
 
 SaveBlobStatus save_blob_set(std::string_view name, std::uint64_t generation, const void* data,
                              std::size_t size);
@@ -74,6 +77,10 @@ std::map<std::string, bool> names();
 // What a story save's read gave per name: its payload, or nullopt when the
 // save has no blob of that name. A name left out was not read.
 using SaveBlobRead = std::map<std::string, std::optional<std::string>>;
+
+// The title began to read a story save: payloads set until `loaded` are
+// refused (stale), since the read's outcome decides what they belong to.
+void read_begins();
 
 // A story save's blobs were read. False when it is the same load read again:
 // the same save within a minute of the last read, with no payload set since

@@ -24,12 +24,13 @@ struct Got {
     std::uint64_t generation = 0u;
     std::string data{};
     bool present = false;
+    bool known = false;
 };
 
 Got get(const char* name)
 {
     Got got;
-    got.status = save_blob_current(name, got.generation, got.data, got.present);
+    got.status = save_blob_current(name, got.generation, got.data, got.present, got.known);
     return got;
 }
 
@@ -115,7 +116,8 @@ bool test_late_name()
     CHECK(get("early").status == SaveBlobStatus::ok);
     CHECK(save_blob_state::loaded("SARC0001", {{"early", "e"}}, 100000u));
     const Got late = get("late");
-    CHECK(late.status == SaveBlobStatus::ok && late.generation == 1u && !late.present);
+    CHECK(late.status == SaveBlobStatus::ok && late.generation == 1u && !late.present && !late.known);
+    CHECK(get("early").known);
     CHECK(set("late", 1u, "lost") == SaveBlobStatus::stale);
     std::map<std::string, std::string> write;
     std::vector<std::string> erase;
@@ -162,12 +164,39 @@ bool test_failed_read()
     CHECK(set("stats", 1u, "v2") == SaveBlobStatus::ok);
     CHECK(save_blob_state::loaded("SARC0002", {}, 200000u));
     const Got got = get("stats");
-    CHECK(got.generation == 2u && !got.present);
+    CHECK(got.generation == 2u && !got.present && !got.known);
     CHECK(set("stats", 2u, "v3") == SaveBlobStatus::stale);
     std::map<std::string, std::string> write;
     std::vector<std::string> erase;
     save_blob_state::to_write(write, erase);
     CHECK(write.empty() && erase.empty());
+    return true;
+}
+
+// While the title reads a story save a set is refused: the read's outcome
+// decides what it belongs to. Before the first load a name is known at once.
+bool test_set_during_read()
+{
+    save_blob_state::reset();
+    const Got first = get("stats");
+    CHECK(first.known && first.generation == 0u);
+    CHECK(save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 100000u));
+    CHECK(set("stats", 1u, "v2") == SaveBlobStatus::ok);
+    save_blob_state::read_begins();
+    CHECK(set("stats", 1u, "v3") == SaveBlobStatus::stale);
+    CHECK(save_blob_state::loaded("SARC0002", {{"stats", "w1"}}, 200000u));
+    const Got got = get("stats");
+    CHECK(got.generation == 2u && got.data == "w1" && got.known);
+    CHECK(set("stats", 2u, "w2") == SaveBlobStatus::ok);
+
+    // The same load read again: refused during the read, accepted after it.
+    save_blob_state::reset();
+    CHECK(get("stats").status == SaveBlobStatus::ok);
+    CHECK(save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 100000u));
+    save_blob_state::read_begins();
+    CHECK(set("stats", 1u, "v2") == SaveBlobStatus::stale);
+    CHECK(!save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 110000u));
+    CHECK(set("stats", 1u, "v2") == SaveBlobStatus::ok);
     return true;
 }
 
@@ -194,6 +223,7 @@ int main()
         {"late_name", test_late_name},
         {"name_during_read", test_name_during_read},
         {"failed_read", test_failed_read},
+        {"set_during_read", test_set_during_read},
         {"not_installed", test_not_installed},
     };
     int failed = 0;

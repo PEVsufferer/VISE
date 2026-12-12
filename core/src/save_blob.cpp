@@ -51,6 +51,7 @@ struct State {
     std::string last_read_container;
     std::uint64_t last_read_at = 0u;
     bool set_since_read = false;
+    bool reading = false;
 };
 
 State& state()
@@ -84,7 +85,7 @@ bool save_blob_name_ok(std::string_view name) noexcept
 }
 
 SaveBlobStatus save_blob_current(std::string_view name, std::uint64_t& generation,
-                                 std::string& data, bool& present)
+                                 std::string& data, bool& present, bool& known)
 {
     if (!save_blob_name_ok(name))
         return SaveBlobStatus::bad_name;
@@ -96,6 +97,7 @@ SaveBlobStatus save_blob_current(std::string_view name, std::uint64_t& generatio
     generation = s.generation;
     data = entry->data;
     present = entry->present;
+    known = entry->known;
     return SaveBlobStatus::ok;
 }
 
@@ -111,7 +113,7 @@ SaveBlobStatus save_blob_set(std::string_view name, std::uint64_t generation, co
     Entry* const entry = entry_for(s, name);
     if (!entry)
         return SaveBlobStatus::too_many;
-    if (generation != s.generation || !entry->known)
+    if (generation != s.generation || !entry->known || s.reading)
         return SaveBlobStatus::stale;
     entry->data.assign(static_cast<const char*>(data), size);
     entry->present = true;
@@ -131,10 +133,18 @@ std::map<std::string, bool> names()
     return out;
 }
 
+void read_begins()
+{
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    s.reading = true;
+}
+
 bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_t now_ms)
 {
     State& s = state();
     std::lock_guard lock(s.mutex);
+    s.reading = false;
     bool same_load = s.read_once && !s.set_since_read && container == s.last_read_container &&
                      now_ms - s.last_read_at < same_load_ms;
     // Nothing was set since the last read, so a known entry still holds what
@@ -184,6 +194,7 @@ void reset()
     s.last_read_container.clear();
     s.last_read_at = 0u;
     s.set_since_read = false;
+    s.reading = false;
 }
 
 } // namespace save_blob_state
@@ -288,6 +299,7 @@ bool reads_data(const char* const* names, std::uint32_t count)
 void on_story_read(void* self, void* container, const std::string& name, const char* how,
                    void* caller)
 {
+    save_blob_state::read_begins();
     save_blob_state::SaveBlobRead read;
     std::size_t found = 0u;
     std::vector<std::uint8_t> buffer(save_blob_max_bytes + 256u);

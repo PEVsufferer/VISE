@@ -1203,7 +1203,7 @@ end
 
 - The generation starts at 0 and goes up each time the player loads a story save. `save_set` takes effect only while the generation you pass is current, so data from before a load never overwrites the loaded save's.
 - The payload you set goes into every story save the player makes from then on, autosaves included. A loaded save without your name gives nil, and the next save then holds none of it either until you set it.
-- Ask for your name early (`save_get` on your first tick): a name first asked for after a load is read only from the next load on, and until then `save_set` answers `false, "not_found"`.
+- Ask for your name early (`save_get` on your first tick): a name first asked for after a load is read only from the next load on. Until then, and when its read failed at a load, `save_get` returns `generation, nil, "not_read"` (the nil does not mean the save has none) and `save_set` answers `false, "not_found"`. While the game reads a story save `save_set` answers `false, "not_found"` too.
 - Call `save_set` from a tick: it raises while the script loads (top-level code and module initializers), so a reload that is rejected cannot change a save.
 - A blob VISE cannot read at a load (a read error, not a save without it) leaves your name unknown for that load, like a name asked for late: the save keeps that blob untouched. A blob write that fails leaves the save with the blob it had; the game's own save goes on, and VISE logs a warning.
 - At most 16 names, 4096 bytes each. The game ignores and keeps blobs it does not know. Windows only; elsewhere both answer `false, "game ui bridge unavailable"` or `"unavailable"`.

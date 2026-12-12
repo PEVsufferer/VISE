@@ -6151,13 +6151,14 @@ vise_status_t VISE_CALL api_save_data_get(void* ctx, const char* name, uint64_t*
     try {
         std::string data;
         bool present = false;
+        bool known = false;
         uint64_t generation = 0u;
-        const SaveBlobStatus status = save_blob_current(name, generation, data, present);
+        const SaveBlobStatus status = save_blob_current(name, generation, data, present, known);
         if (status != SaveBlobStatus::ok)
             return save_blob_status(status);
         *out_generation = generation;
         *out_size = static_cast<uint32_t>(data.size());
-        *out_present = present ? 1 : 0;
+        *out_present = !known ? -1 : (present ? 1 : 0);
         if (data.size() > capacity)
             return VISE_ERR_OUT_OF_MEMORY;
         if (!data.empty())

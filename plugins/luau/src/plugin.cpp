@@ -5641,7 +5641,8 @@ const char* check_save_name(lua_State* vm)
 } // namespace
 
 // vise.gameui.save_get(name) -> generation, payload (nil when the loaded
-// save had none of that name), or false and why.
+// save had none of that name), plus "not_read" when the name was not read at
+// this load (the nil says nothing then); or false and why.
 int Script::gameui_save_get(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -5660,6 +5661,11 @@ int Script::gameui_save_get(lua_State* vm)
     if (status != VISE_OK)
         return push_gameui_status(vm, status);
     lua_pushnumber(vm, static_cast<double>(generation));
+    if (present < 0) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, "not_read");
+        return 3;
+    }
     if (present)
         lua_pushlstring(vm, buffer, size);
     else

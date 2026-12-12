@@ -1052,7 +1052,7 @@ def build_luau_definitions(
             "    picture_release: (key: ViseGameUiKey) -> (boolean, string?),",
             "    picture_bind: (asset_key: ViseGameUiKey, picture_key: ViseGameUiKey?) -> (boolean, string?),",
             "    mission_flag: () -> (boolean?, string?),",
-            "    save_get: (name: string) -> (number | boolean, string?),",
+            "    save_get: (name: string) -> (number | boolean, string?, string?),",
             "    save_set: (name: string, generation: number, payload: string) -> (boolean, string?),",
             "    -- The UI kit's atlas of the game's own font and button icons, built once a session from the",
             "    -- game's files: nil, \"building\" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).",
