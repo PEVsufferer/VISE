@@ -213,6 +213,21 @@ int main(int argc, char** argv)
         return fail("missing ordinal @100 (XInputGetStateEx) export on xinput1_4.dll");
     }
 
+    // SDL2 and SDL3 load XInputGetCapabilitiesEx by ordinal.
+    using GetCapabilitiesExFn = DWORD(WINAPI*)(DWORD, DWORD, DWORD, void*);
+    const auto get_caps_ex = reinterpret_cast<GetCapabilitiesExFn>(reinterpret_cast<void*>(
+        GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(108u)))));
+    if (get_caps_ex == nullptr) {
+        return fail("missing ordinal @108 (XInputGetCapabilitiesEx) export on xinput1_4.dll");
+    }
+    {
+        unsigned char caps_ex[32]{};
+        if (get_caps_ex(1u, 0u, 0u, nullptr) != ERROR_BAD_ARGUMENTS)
+            return fail("XInputGetCapabilitiesEx(1, 0, 0, nullptr) must return ERROR_BAD_ARGUMENTS");
+        if (get_caps_ex(1u, 4u, 0u, caps_ex) != ERROR_DEVICE_NOT_CONNECTED)
+            return fail("XInputGetCapabilitiesEx(>=4) must return ERROR_DEVICE_NOT_CONNECTED");
+    }
+
     // 1. Null-pointer and invalid user-index safety (virtual pad disabled).
     {
         XInputStateRaw st{};
