@@ -1887,6 +1887,94 @@ def _pre_vise_backup_path(target_dir: Path, source: Path, digest: str) -> Path:
         counter += 1
 
 
+def _newest_pre_vise_backup(dest: Path) -> Optional[Path]:
+    pattern = re.compile(re.escape(f"{dest.name}.pre-vise.bak") + r"(?:-(\d+))?")
+    found: List[Tuple[int, Path]] = []
+    if dest.parent.is_dir():
+        for path in dest.parent.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match and path.is_file() and not path.is_symlink():
+                found.append((int(match.group(1) or 1), path))
+    return max(found)[1] if found else None
+
+
+def _recorded_install_hashes(target_dir: Path) -> Dict[str, str]:
+    """Both installers' records, the newer one winning where they overlap, as Install-VISE.cmd reads them."""
+    records: List[Tuple[int, Dict[str, str]]] = []
+    for name, platforms in ((MANIFEST_FILE_NAME, ("windows", "linux")), (WINDOWS_INSTALL_RECORD, ("windows",))):
+        path = ensure_safe_write_target(target_dir, target_dir / name)
+        for platform in platforms:
+            try:
+                records.append((path.stat().st_mtime_ns, _manifest_hashes(path, platform)[0]))
+                break
+            except (OSError, ValueError, RecursionError):
+                continue
+    hashes: Dict[str, str] = {}
+    for _, recorded in sorted(records, key=lambda r: r[0]):
+        hashes.update(recorded)
+    return hashes
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    target_dir = Path(args.target).resolve()
+    recorded = _recorded_install_hashes(target_dir)
+    if not recorded:
+        raise CliError(f"'{target_dir}' has no install record, so nothing was removed.")
+
+    actions: List[Dict[str, str]] = []
+    removals: List[Tuple[Path, str]] = []  # (file, name it was installed as)
+    for rel, installed_sha in sorted(recorded.items()):
+        # The record is a file on disk: only act on names VISE itself installs.
+        if not any(_is_installable_vise_file(rel, p) for p in ("windows", "linux")):
+            actions.append({"action": "keep", "path": rel, "detail": "not a file VISE installs"})
+            continue
+        dest = ensure_safe_write_target(target_dir, target_dir / _install_rel(target_dir, rel))
+        if not dest.is_file():
+            continue
+        if sha256_file(dest) != installed_sha:
+            actions.append({"action": "keep", "path": rel, "detail": "changed since install"})
+            continue
+        removals.append((dest, rel))
+        actions.append({"action": "remove", "path": rel})
+        backup = _newest_pre_vise_backup(dest)
+        if backup is not None:
+            actions.append({"action": "restore", "path": rel, "detail": f"from {backup.name}"})
+
+    if not args.dry_run:
+        if os.name == "nt":  # a running game keeps its DLLs open; find out before changing anything
+            for dest, _ in removals:
+                try:
+                    with open(dest, "r+b"):
+                        pass
+                except OSError as exc:
+                    raise CliError(
+                        f"Cannot remove '{dest}': {exc.strerror}. Close the game and retry; nothing was changed."
+                    ) from exc
+        for dest, rel in removals:
+            backup = _newest_pre_vise_backup(dest)
+            dest.unlink()
+            if backup is not None:
+                os.replace(backup, ensure_safe_write_target(target_dir, target_dir / rel))
+        for name in (MANIFEST_FILE_NAME, WINDOWS_INSTALL_RECORD):
+            (target_dir / name).unlink(missing_ok=True)
+        # Drop folders the removal emptied, never the target itself.
+        emptied = {parent for dest, _ in removals for parent in dest.parents if target_dir in parent.parents}
+        for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass  # still holds the user's files
+
+    if args.json:
+        print(json.dumps({"target": str(target_dir), "dry_run": args.dry_run, "actions": actions}, indent=2))
+    else:
+        for action in actions:
+            detail = f" ({action['detail']})" if "detail" in action else ""
+            print(f"{action['action']:8} {action['path']}{detail}")
+        print("Dry run: nothing was changed." if args.dry_run else "Uninstall complete.")
+    return 0
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     target_dir = Path(args.target).resolve()
     if target_dir.exists() and not target_dir.is_dir():
@@ -6249,6 +6337,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_install.set_defaults(func=cmd_install)
+
+    # uninstall
+    p_uninstall = sub.add_parser(
+        "uninstall",
+        help="Remove the files the installer wrote, keeping anything changed since.",
+    )
+    p_uninstall.add_argument("--target", required=True, help="Runner directory VISE was installed into.")
+    p_uninstall.add_argument("--dry-run", action="store_true", help="List what would happen and change nothing.")
+    p_uninstall.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_uninstall.set_defaults(func=cmd_uninstall)
 
     # doctor
     p_doctor = sub.add_parser(

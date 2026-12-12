@@ -87,6 +87,17 @@ Before applying an upgrade, `vise-manage` saves temporary copies of changed file
 
 The standalone Windows `Install-VISE.cmd` also checks the list when copying from a separate extracted bundle. It skips this check for in-place installs where the folder can contain user edits. Automatic rollback across files is specific to `vise-manage`.
 
+### `uninstall` — Remove What `install` Wrote
+
+```text
+vise-manage uninstall --target <runner_dir> [--dry-run] [--json]
+```
+
+- Uses the install record left by `install` or `Install-VISE.cmd`. Without one, nothing is removed.
+- Removes only files that are unchanged since install. An edited script, `vise.ini` or plugin is kept, and files VISE never installed (saves, your own mods, logs) are not touched.
+- Where install backed a file up to `<name>.pre-vise.bak`, the newest backup is put back.
+- `--dry-run` lists what would be removed, restored and kept without changing anything.
+
 ### 2. `doctor` — Comprehensive Runner Diagnostics
 
 ```text
