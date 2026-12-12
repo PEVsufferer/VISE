@@ -19,6 +19,7 @@
 local MenuBridge = {}
 
 export type MenuCommand = {
+    session: string?,
     seq: number,
     menu_id: string,
     item_id: string,
@@ -72,6 +73,11 @@ function MenuBridge.sanitize_text(raw: string, max_len: number?): string
     for i = 1, #raw do
         local b = string.byte(raw, i)
         if b >= 0x20 and b ~= 0x7F then
+            -- The native limit is in bytes. Keep a complete UTF-8 prefix.
+            local width = if b >= 240 then 4 elseif b >= 224 then 3 elseif b >= 192 then 2 else 1
+            if count + width > cap then
+                break
+            end
             count += 1
             out[count] = string.char(b)
             if count >= cap then
@@ -287,11 +293,16 @@ function MenuBridge.parse_command(raw_json: string): MenuCommand?
     local menu_id = extract_json_string(raw_json, "menu_id")
     local item_id = extract_json_string(raw_json, "item_id")
     local cmd_type = extract_json_string(raw_json, "type")
-    if seq == nil or menu_id == nil or item_id == nil or cmd_type == nil then
+    if seq == nil or seq <= 0 or seq > 9007199254740991 or seq ~= math.floor(seq)
+        or menu_id == nil or item_id == nil or (cmd_type ~= "toggle" and cmd_type ~= "action") then
         return nil
     end
     local val = extract_json_bool(raw_json, "value")
+    if cmd_type == "toggle" and val == nil then
+        return nil
+    end
     return {
+        session = extract_json_string(raw_json, "session"),
         seq = seq,
         menu_id = menu_id,
         item_id = item_id,
@@ -347,6 +358,9 @@ function PageMethods:add_action(
     if clean_id == "" or clean_label == "" then
         error("menu_bridge: action requires non-empty id and label")
     end
+    if self._items_by_id[clean_id] ~= nil then
+        error("menu_bridge: duplicate item id " .. clean_id)
+    end
     local item: MenuItemDef = {
         id = clean_id,
         label = clean_label,
@@ -373,6 +387,9 @@ function PageMethods:add_toggle(
     local clean_label = MenuBridge.sanitize_text(label, 80)
     if clean_id == "" or clean_label == "" then
         error("menu_bridge: toggle requires non-empty id and label")
+    end
+    if self._items_by_id[clean_id] ~= nil then
+        error("menu_bridge: duplicate item id " .. clean_id)
     end
     local item: MenuItemDef = {
         id = clean_id,
@@ -426,8 +443,7 @@ end
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
--- Menus are shared across bridge instances: a sync from one script must not
--- replace another script's registered pages. Dispatch stays per instance, so a
+-- Bridge instances in this VM share registered pages. Dispatch stays per instance, so a
 -- command is only handled by the bridge that owns its menu id.
 local shared_menus: { any } = {}
 local shared_menus_by_id: { [string]: any } = {}
@@ -437,6 +453,9 @@ function BridgeMethods:add_menu(id: string, title: string, description: string?)
     local clean_title = MenuBridge.sanitize_text(title, 80)
     if clean_id == "" or clean_title == "" then
         error("menu_bridge: menu requires non-empty id and title")
+    end
+    if shared_menus_by_id[clean_id] ~= nil then
+        error("menu_bridge: duplicate menu id " .. clean_id)
     end
     local page = setmetatable({
         id = clean_id,
@@ -448,10 +467,8 @@ function BridgeMethods:add_menu(id: string, title: string, description: string?)
     }, PageMethods)
     table.insert(self._menus, page)
     self._menus_by_id[clean_id] = page
-    if shared_menus_by_id[clean_id] == nil then
-        table.insert(shared_menus, page)
-        shared_menus_by_id[clean_id] = page
-    end
+    table.insert(shared_menus, page)
+    shared_menus_by_id[clean_id] = page
     self._dirty = true
     return page
 end
@@ -512,9 +529,10 @@ function BridgeMethods:dispatch_command_json(raw_json: string): MenuCommand?
     if not cmd then
         return nil
     end
-    if cmd.seq <= self._last_seq then
+    if cmd.session == self._session and cmd.seq <= self._last_seq then
         return nil
     end
+    self._session = cmd.session
     self._last_seq = cmd.seq
 
     local page = self._menus_by_id[cmd.menu_id]
@@ -544,15 +562,20 @@ function BridgeMethods:poll(): MenuCommand?
         return nil
     end
     local raw = vise.menu.poll_cmd()
-    if type(raw) ~= "string" or #raw == 0 then
+    if type(raw) ~= "string" or #raw == 0 or raw == self._last_raw then
         return nil
     end
+    self._last_raw = raw
     return self:dispatch_command_json(raw)
 end
 
 -- Creates a new custom menu bridge instance.
 function MenuBridge.new()
+    -- The file holds the previous click until the next publication. Snapshot
+    -- it now so a script restart cannot replay that action on its first tick.
+    local previous = if vise and vise.menu and vise.menu.poll_cmd then vise.menu.poll_cmd() else nil
     return setmetatable({
+        _last_raw = previous,
         _menus = {},
         _menus_by_id = {},
         _shared = shared_menus,

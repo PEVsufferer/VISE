@@ -30,10 +30,9 @@
 --
 -- A prompt belongs to the game script VISE was ticking in when it was made, and
 -- goes away when that script ends or a save is loaded: check `Prompt.exists`
--- and make it again if you need it to stay. Prompts are not removed when your
--- script reloads (VISE has no unload hook), so remove them yourself when your
--- mod turns off; after a hot reload during development the old ones stay until
--- the next save load.
+-- and make it again if you need it to stay. On hosts with vise.on_unload,
+-- reloading or removing the script requests removal of its remaining prompts.
+-- Remove them yourself when disabling the feature while the script stays loaded.
 
 local Prompt = {}
 
@@ -233,6 +232,18 @@ function Prompt.remove_all(): (boolean, string?)
         end
     end
     return all, why
+end
+
+-- Shutdown runs outside the script tick, where native calls are unavailable.
+if type(vise.on_unload) == "function" then
+    local registered, why = pcall(vise.on_unload, function(reason: string)
+        if reason ~= "shutdown" then
+            Prompt.remove_all()
+        end
+    end)
+    if not registered then
+        vise.log("Prompt: could not register unload cleanup: " .. tostring(why))
+    end
 end
 
 return Prompt

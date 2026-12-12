@@ -60,6 +60,7 @@ Every edit compiles and initializes inside a fresh, isolated candidate VM **befo
 - **Syntax or init error**: The broken edit is rejected and logged to `vise.log`. Your previously running VM, tick handlers, and timers keep running uninterrupted.
 - **Undo preservation**: Reverting the file back to the exact last-good source keeps the active VM and in-flight timers alive without resetting state.
 - **Per-handler isolation**: A runtime error inside one `vise.on_tick` handler retires only that handler; sibling handlers and other scripts continue normally.
+- **Shared modules**: Save a helper under `scripts/lib/` to reload scripts that used it, including through nested `require()` calls. Fixing a missing or broken import retries initialization automatically. The watcher tracks up to 64 distinct module names per script. Beyond that, edit the entry script to force a reload.
 - **File over the size limit**: A script that grows past `max_source_bytes` (default `256 KiB`) is treated like a broken edit. Its last working version keeps running and `vise.log` names the file and the limit once (`Luau script not reloaded: my_mod.luau is over the 262144-byte source limit; its last working version keeps running ...`). A new file that is already too large logs `Luau script not loaded: ...` instead. Raise `max_source_bytes` in `vise.ini` or move code into `require()` modules under `scripts/lib/`.
 
 ### Enable VS Code IntelliSense & Static Validation
@@ -110,6 +111,7 @@ end
 | `h` / `handle` | `2` (16 B: `lo`, `hi`) | `1` opaque 16-byte string | GTA VI `1.0.2.1` 128-bit `(lo, hi)` entity handle; validate with `vise.native.handle_valid(h)` |
 | `v3` / `vec3` | `2` (16 B packed) | `3` numbers (`x, y, z`) | Packed `Vector3` (`x, y` in cell 0, `z` in cell 1) |
 | `buf` / `buffer` | `1` (8 B pointer) | `1` non-empty `buffer` | Arguments only. The slot is a 16-byte aligned address of the buffer's bytes, valid for the call |
+| `sbuf` | `1` (8 B pointer) | `1` non-empty `buffer` | Arguments only. A script struct: like `buf`, but the address is 8 bytes past a 16-byte boundary (see *Script Structs*) |
 
 ### 16-Byte `(lo, hi)` Entity Handles
 
@@ -170,6 +172,12 @@ end
 > - The address is always 16-byte aligned. Game code reads and writes vector arguments with aligned 16-byte moves, which fault on anything less, and a Luau buffer's bytes are only 8-byte aligned. So a buffer whose bytes are not 16-byte aligned reaches the native as an aligned copy, and whatever the native wrote is copied back into your buffer before `vise.native.call` returns. The same buffer passed twice in one call is one copy, so both arguments still point at the same bytes. You don't have to do anything: a `buffer.create(16)` works as a vector out-pointer.
 > - Buffer storage counts toward the **8 MiB** per-script VM allocator quota (`buffer.create` fails when the quota is exhausted).
 > - `buf` counts as one Lua argument in arity checks. `u64` is still valid when you already have a pointer; `buf` is how you own the bytes in Luau.
+
+### Script Structs (`sbuf`)
+
+Some natives take a pointer to a struct the way the game's scripts lay it out: an 8-byte header, then the fields, each 16-byte aligned after it. `TASK::TASK_FOLLOW_NAV_MESH_TO_COORD` is one: it reads its target vector at `+0x08` with an aligned 16-byte move. Through `buf` that address is 16-byte aligned, so the field at `+0x08` is not, and the game faults. `sbuf` passes the buffer so that its byte `0` sits 8 bytes past a 16-byte boundary, which puts `+0x08`, `+0x18`, `+0x28` ... on 16-byte boundaries.
+
+Write the fields at their offsets from the start of the buffer (`buffer.writef32(params, 0x08, x)`), as the game's scripts fill them. Everything else works as for `buf`: arguments only, never empty, copied back after the call when a copy was needed. One buffer cannot be passed as `buf` and as `sbuf` in the same call (the two alignments exclude each other), which is a Luau error before the native runs.
 
 ### Text (`str` / `string`)
 
@@ -256,9 +264,23 @@ local name = vise.memory.read_string(at_of_the_text)
 
 ## 3. Registering a Submenu in `vise-menu` (`Extensions & Custom Menus`)
 
+Menu IDs must be unique across all scripts in the runtime. Action and toggle
+IDs must be unique within their page. The builder keeps up to 64 ASCII letters,
+digits, underscores, dots or hyphens and rejects duplicates after filtering.
+For example, `run!` and `run` resolve to the same ID.
+
 You can mount native-looking submenus, toggles, and 1-click actions directly inside `vise-menu`'s **Extensions & Custom Menus** page using [`scripts/lib/menu_bridge.luau`](../scripts/lib/menu_bridge.luau).
 
-Under the hood, `vise.menu.sync(json)` atomically writes up to **32 KiB** of validated JSON to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` dispatches user clicks back through `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "seq", "menu_id", "item_id", "type", "value" }`), which `MenuBridge:poll()` reads and deduplicates by `seq`.
+Each `vise.menu.sync(json)` replaces the calling script?s pages. Pass
+`{"menus":[]}` to clear them. The runtime combines up to 64 pages within
+**32 KiB** and the JSON parser?s node limit. A collision or an oversized
+update returns `false` and leaves the published menu intact. During initialization,
+`true` means the pages are staged. Publication follows successful initialization.
+A failed reload keeps the previous pages. Removing a script removes its pages.
+Once a running script has called sync, it receives commands only for pages
+it owns. Read-only listeners can still poll the shared mailbox.
+
+The runtime atomically writes the combined menu to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` dispatches user clicks back through `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "session", "seq", "menu_id", "item_id", "type", "value" }`). `MenuBridge.new()` ignores the click already on disk. `bridge:poll()` reads the latest click and deduplicates by sequence within each menu session, including after a plugin restart. Poll every tick because a later click replaces the previous one.
 
 ```luau
 local MenuBridge = require("menu_bridge")
@@ -371,6 +393,12 @@ vise.storage.set("last_spot", { x = 120.5, y = -440.0, z = 14.2 })
 local all_keys = vise.storage.keys() -- sorted { string }
 vise.storage.remove("last_spot")
 ```
+
+Initialization writes, including writes from imported modules, are staged.
+You can read them back immediately. A successful load saves the batch once.
+If initialization fails or the save cannot be committed, the previous version
+keeps running with its original data. Writes made later during ticks persist
+immediately.
 
 ### Input Polling & Modifier Hotkeys (`vise.input` & `MenuBridge.bind_key`)
 
@@ -616,7 +644,7 @@ end)
 - `Prompt.at` / `Prompt.on` return the prompt's id, or `nil` and a reason. An id with a second result means the prompt was made but its words were not set: the words come from `VISE::_SET_INTERACTION_PROMPT_TEXT`, which VISE offers when the game's profile has `hooks.interaction_text` (`profiles/1.0.2.1.json` does). Text is UTF-8, at most 255 bytes, no control characters.
 - Call `Prompt.pressed(id)` every tick for each prompt you want presses from.
 - A prompt belongs to the game script VISE was ticking in when you made it and goes when that script ends (for example on a save load): check `Prompt.exists(id)` and make it again if it should stay.
-- Remove your prompts (`Prompt.remove(id)` / `Prompt.remove_all()`) when your mod turns off. VISE has no unload hook, so after a hot reload during development the old prompts stay until the next save load.
+- Remove prompts with `Prompt.remove(id)` or `Prompt.remove_all()` when disabling your feature. The helper also tries to remove remaining prompts on script reload and removal. Native calls are unavailable during shutdown.
 - Underneath: `PLAYER::_REGISTER_STANDALONE_INTERACTION` (plain press definition `0x86466347`), `VISE::_SET_INTERACTION_PROMPT_TEXT`, `PLAYER::_GRANT_INTERACTION`, `PLAYER::_GET_HAS_INTERACTION_BEEN_COMPLETED`, `PLAYER::_UNREGISTER_STANDALONE_INTERACTION`. With an entity, the register native ignores x, y, z; a zero second vector puts the prompt on the entity, and with the first bool after it `true` that vector is an offset from the entity.
 
 A runnable version is [`scripts/examples/interaction_prompt.luau`](../scripts/examples/interaction_prompt.luau).
@@ -657,8 +685,9 @@ end)
 ```
 
 - Words are UTF-8, 1 to 255 bytes, no control characters, in a buffer that ends with a NUL byte (the call gets no length). Anything else is refused with an error.
-- Words stay until a script clears them or the game exits, whichever script set them, and VISE has no unload hook: clear your labels when your mod turns off, and clear them once on your script's first tick (natives don't work at load), so a hot reload never leaves words behind.
+- Label overrides are shared across scripts. Clear your own labels when disabling the feature and in `vise.on_unload` for `"reload"` and `"removed"`. Native calls are unavailable at load and shutdown.
 - When the game reloads its text tables, VISE points the label at your words again within about a second. A label the game no longer has is dropped (clear then returns false).
+- To show the game's own words in your mod, in the player's language, read a label with `VISE::_GET_TEXT_LABEL` (`"u32,buf,i32->i32"`: the label, an out buffer, its size). It writes the words with a NUL and returns their length in bytes; words a mod set on that label are left out, so you always get the game's. It returns 0 when the label is not loaded, is no plain text entry, or its words do not fit (at most 255 bytes); Pass a writable Luau buffer and a size from 1 to `buffer.len(out)`. For example, `local out = buffer.create(256); local n = vise.native.call("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", LABEL, out, 256); local words = n > 0 and buffer.readstring(out, 0, n) or nil`.
 - VISE keeps every set of words it is given for as long as the game runs (the game may still read one after it changes); the same words reuse one copy. In all, words take up to 64 KiB, and up to 64 labels can have words at once; past that, set returns false.
 - Offered when the game's profile has `hooks.text_labels` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 
@@ -696,7 +725,7 @@ end)
 - Greyed rows: give a row as `{ text = words or label, enabled = false }`, or call `ListMenu.set_enabled(row, false)` while the list is open (`true` makes it white again); `ListMenu.is_enabled(row)` tells you which. The game draws a greyed row in grey (a grey **(A)** when highlighted, a grey dot when not), but the highlight still stops on it and A on it still reaches the script, so the module reports that A as `"blocked"` with the row and leaves the list open. The game's own read-back, `HUD::_GET_IS_UI_LIST_MENU_ITEM_ENABLED`, reads row `n` (0-based) at index `n + 2`; the module keeps its own record instead.
 - No native reads the highlight back. The game moves it on each d-pad press and wraps at both ends, so the module follows the presses. Setting the highlight on the tick of a press moves it twice, so the module sets it again only when the buttons are quiet (about 15 ticks after a press, 5 after opening, 10 after a pick that keeps the list open), which also puts the game back in step if it ever missed a press.
 - The game has one list: opening one replaces any list on screen, and the module can't see a list closed or replaced by something else (another script, a save load), so call `ListMenu.close()` when the reason for your list goes away. The game's idle camera (after about 30 s without input) hides the list until the player presses a button.
-- VISE has no unload hook. Words a reload left on the pool's labels go back on the module's first update, but a list left open by a reload stays on screen with gameplay input off: close the list before you save a script that has one open.
+- The helper closes its open list and returns borrowed labels on script reload or removal. Use `ListMenu.close()` when disabling the feature while the script stays loaded, so gameplay input resumes immediately.
 - Underneath: `TASK::_TASK_CLEAR_LIST_MENU_ITEMS`, then per row `HUD::_CREATE_LOCALIZED_TEXT(0, label, 0)` and `HUD::_INSERT_LIST_MENU_ITEM(text, true, enabled, true, -1)`, then `HUD::_SET_ENTITY_LIST_MENU_HIGHLIGHT(row - 1)` and `HUD::_OPEN_LIST_MENU_AT_COORDS(x, y, z, 0, 0)`; `HUD::_UPDATE_LIST_MENU_ITEM_STATE(enabled, row - 1)` greys a row of the open list or makes it white again; `PAD::IS_CONTROL_PRESSED(0, action)` for the buttons and `HUD::_CLOSE_LIST_MENU` to close.
 
 A runnable version is [`scripts/examples/list_menu.luau`](../scripts/examples/list_menu.luau).
@@ -1114,3 +1143,31 @@ end)
 ```
 
 Living World does exactly this: the records and the simulation cover the whole city, and only the three nemeses nearest the player are peds. When the player leaves, the ped is deleted and the record keeps its last position. That is enough for a world that feels alive without simulating a hundred actors at once.
+
+---
+
+## Money
+
+1.0.2.1 has no `MONEY::` natives. `VISE::_ADD_CASH` adds to one of the player's money buckets, or takes from it, and returns the new balance:
+
+```luau
+local WALLET = 0x96F2DE61 -- PATHSET_PLAYER_CURRENCY
+local BANK = 0x545AA73A   -- PATHSET_PLAYER_CURRENCY_BANK
+local STASH = 0xA1768710  -- PATHSET_PLAYER_CURRENCY_STASH
+
+local paid = false
+
+vise.on_tick(function()
+    if paid then return end
+    local balance = vise.native.call("VISE::_ADD_CASH", "u32,i64->i64", WALLET, 250)
+    if balance >= 0 then
+        paid = true
+        vise.log("wallet: $" .. balance)
+    end
+end)
+```
+
+- `delta` may be negative; a balance never goes below 0 or above 999,999,999. A `delta` of 0 only reads the balance.
+- It returns -1 when the bucket or the player's inventory is not there (for example while a save loads).
+- The money on the HUD, the map and the wheel menu is the HUD script's own copy of the wallet and bank totals. After a booking VISE puts the new totals there too, when the display still shows the totals from before it; otherwise the display catches up at the game's next own booking or save load.
+- Registered only on build `1.0.2.1`, after the inventory code it calls is checked byte for byte; else absent. Check `vise.native.resolve("VISE::_ADD_CASH")`.

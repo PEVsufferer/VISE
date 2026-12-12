@@ -132,6 +132,7 @@ end
 -- Stand-ins for vise.gameui's game_atlas, texture_set and texture_set_release
 -- (tests, other bridges); nil: the bridge's own.
 Draw.hooks = {
+    generation = nil :: (() -> number)?,
     game_atlas = nil :: (() -> (any, any))?,
     texture_set = nil :: ((string) -> (any, any))?,
     texture_set_release = nil :: ((string) -> (any, any))?,
@@ -243,14 +244,45 @@ Draw.GAME_PICTURES = GAME_PICTURES
 
 -- Per set: when the kit last drew from it, when and in which frame it last
 -- asked VISE, and the answer.
-local sets: { [string]: { used: number, asked: number, frame: number, loaded: boolean, failed: boolean } } = {}
+type SetState = {
+    used: number, asked: number, frame: number, loaded: boolean, failed: boolean,
+    held: boolean, retry: number,
+}
+local sets: { [string]: SetState } = {}
+local pictures: { [string]: Picture | false } = {}
+local generation: number? = nil
+
+local function refresh_host()
+    local current = gameui_call("generation")
+    if type(current) ~= "number" or current == generation then
+        return
+    end
+    local first = generation == nil
+    generation = current
+    if first then
+        return
+    end
+    -- The runtime returned the old holds on detach. Releasing those keys
+    -- again could affect a new host that happens to use the same hashes.
+    table.clear(sets)
+    table.clear(pictures)
+    table.clear(state.overlay)
+    table.clear(state.look_told)
+    table.clear(state.set_told)
+    state.atlas_key, state.atlas_hash, state.atlas_failed = nil, 0, nil
+    state.look_asked, state.frame, state.backend = -math.huge, -1, nil
+    Text, TW, TH = Kit, Kit.width, Kit.height
+    ICONS = Kit.icons or {}
+    index_glyphs()
+end
 
 -- True once a set's pictures can be drawn. Asks VISE at most once a frame, and
 -- once a second after it could not ask the game.
 local function set_ready(set: string): boolean
     local s = sets[set]
     if s == nil then
-        s = { used = 0, asked = -math.huge, frame = -1, loaded = false, failed = false }
+        s = { used = 0, asked = -math.huge, frame = -1, loaded = false, failed = false,
+            held = false, retry = 0 }
         sets[set] = s
     end
     s.used = state.time
@@ -261,6 +293,7 @@ local function set_ready(set: string): boolean
     local loaded, why = gameui_call("texture_set", set)
     s.loaded = loaded == true
     s.failed = loaded == nil
+    s.held = s.held or loaded ~= nil
     if loaded == nil then
         local w = tostring(why)
         if not state.set_told[w] then
@@ -274,11 +307,15 @@ end
 -- Gives back the sets the kit has not drawn from for 10 s.
 local function release_unused_sets()
     for set, s in pairs(sets) do
-        if state.time - s.used > 10 then
-            sets[set] = nil
-            if not s.failed then
-                gameui_call("texture_set_release", set)
+        if state.time - s.used > 10 and state.time >= s.retry then
+            if s.held then
+                local ok, why = gameui_call("texture_set_release", set)
+                if not ok and why == "unavailable" then
+                    s.retry = state.time + 1
+                    continue
+                end
             end
+            sets[set] = nil
         end
     end
 end
@@ -394,6 +431,7 @@ end
 function Draw.begin_frame(dt: number?)
     state.time += math.clamp(dt or (1 / 30), 0, 60)
     state.frames += 1
+    refresh_host()
     check_look()
     release_unused_sets()
     if state.backend == nil then
@@ -668,11 +706,10 @@ function Draw.image(p: Picture, x: number, y: number, w: number, h: number, c: C
     end
 end
 
-local pictures: { [string]: Picture | false } = {}
-
 -- Loads a picture from a path under the scripts folder once and returns it, or
 -- nil (with the reason logged once) when it cannot be loaded.
 function Draw.picture(path: string, name: string?): Picture?
+    refresh_host()
     local known = pictures[path]
     if known ~= nil then
         return if known == false then nil else known

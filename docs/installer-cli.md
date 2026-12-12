@@ -46,6 +46,13 @@ LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlet
 
 ---
 
+From a freshly extracted Windows or Linux runner bundle, you can validate mods and preview an install without a source checkout. The validator and ABI audit data ship in `tools/`. Use `python3` on Linux.
+
+```text
+python tools/vise-manage.py validate scripts/lib/math_helpers.luau --strict --check
+python tools/vise-manage.py install --target "<runner_dir>" --dry-run
+```
+
 ## Commands
 
 ### 1. `install` — Install or Update VISE
@@ -54,14 +61,31 @@ LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlet
 vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--platform auto|windows|linux] [--dry-run] [--force-config] [--json]
 ```
 
-- `--bundle`: Accepts a release `.zip`, Linux `.tar.gz`, or extracted bundle directory (automatically strips single top-level archive directories). If omitted, auto-discovers a local build or bundle under `build*/dist/`.
+- `--bundle`: Accepts a release `.zip`, Linux `.tar.gz`, or extracted bundle directory (automatically strips single top-level archive directories). If omitted, the source checkout searches for a local build or archive under `build*/dist/`. The CLI in an extracted release uses its own bundle when both `vise-bundle.json` and `SHA256SUMS.txt` are present. Keep the extracted folder separate from your runner.
 - `--platform`: Defaults to `auto` (inferred from target runner files, bundle contents, then host OS).
 - `--dry-run`: Prints planned actions (`CREATE`, `UPDATE`, `KEEP`, `UNCHANGED`) without writing to disk.
 - `--force-config`: Overwrites an existing `vise.ini` while keeping `enable_overlay = false`. A `vise.ini` that differs from the new one is first copied to `vise.ini.bak-<YYYYmmdd-HHMMSS>`, and the install summary prints its path (`vise_ini_backup` in `--json`).
 - On Windows, an `xinput1_4.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `xinput1_4.dll.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.
 - A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.
-- A plugin or script in `.disabled/` stays disabled; its disabled copy is updated.
-- Each file is written to a temporary file and then moved into place, so a failed write leaves the old file whole.
+- The CLI backs up local builds of the core and plugins before replacing them. A differing binary without an install record or with a changed hash gets a `.pre-vise.bak` copy beside it. Existing backups with different contents are numbered. Unmodified upgrades need no permanent copy.
+- A plugin or script in `.disabled/` stays disabled. The CLI updates the disabled copy and places any backup in that same folder.
+- Upgrading with the Windows proxy switched off updates `xinput1_4.dll.off` in place. The proxy stays off until you run `toggle --on`. The doctor checks disabled copies against their original manifest entries.
+- The CLI installs the UI kit atlas from `scripts/lib/`, UI kit example PNGs, and the GameUI demo images and sound under `scripts/examples/`. Edited pictures get the same protection as edited scripts.
+
+On Windows, `install` and `doctor` read the more recently written record from
+`vise-manage` or `Install-VISE.cmd`. The JSON report names it in `manifest.source`.
+Keep both records with the runner if you switch installers. The CLI uses the
+recorded hashes to preserve edited scripts and recognize unchanged binaries.
+
+#### Bundle integrity and recovery
+
+When a bundle contains `SHA256SUMS.txt`, even a dry run verifies every listed file and requires a checksum for each installable payload. If a check fails, extract a fresh copy from a trusted release. The list detects corrupted or incomplete bundles. It cannot establish who published them. Local builds and older bundles without a list still work.
+
+`doctor` warns when the install manifest is empty, belongs to another platform, has an unknown schema, lacks a valid core record, or contains malformed or duplicate entries. It still checks unambiguous records in a damaged list. The installer uses those records to preserve edited scripts, including Windows filenames whose capitalization changed.
+
+Before applying an upgrade, `vise-manage` saves temporary copies of changed files next to their originals. Allow enough disk space for those copies. Unchanged payloads stay in place. If a write fails or you press Ctrl+C while applying the update, the CLI restores replaced files and removes newly installed files in reverse order. It updates the manifest last. If a restore fails, the error identifies the affected path and any retained `.vise-old-*` copy. Close the runner and restore that copy before trying again. Permanent backups and empty directories may remain after a failed install. A power loss or forced process termination can interrupt recovery.
+
+The standalone Windows `Install-VISE.cmd` also checks the list when copying from a separate extracted bundle. It skips this check for in-place installs where the folder can contain user edits. Automatic rollback across files is specific to `vise-manage`.
 
 ### `uninstall` — Remove What `install` Wrote
 
@@ -86,7 +110,7 @@ Performs read-only checks on `<runner_dir>`:
 2. **Configuration (`vise.ini`):** Validates sections, keys, integer ranges (`tick_hz`, `poll_interval_ms`), `log_level`, booleans, and relative directory paths using the same rules as `core/src/core_config.cpp`.
 3. **Profiles:** Validates `profiles/1.0.2.1.json` (`vise.profile.v1` + `hooks.script_tick`) and `profiles/natives.1.0.2.1.json` (`vise.native_map.v1` + entry count).
 4. **Plugins (`plugins/` & `plugins/.disabled/`):** Inspects PE64/ELF64 headers and dynamic export tables in pure Python to confirm each active `.asi`/`.so` exports `vise_plugin_init`.
-5. **Luau scripts (`scripts/` & `scripts/.disabled/`):** Inventories `.luau` scripts, checks the 8-script / 256 KiB watcher limits, and verifies an enabled Luau plugin (`vise-luau.asi` / `libvise-luau.so`) when scripts are active.
+5. **Luau scripts (`scripts/` & `scripts/.disabled/`):** Inventories `.luau` scripts, checks the 8-script / 256 KiB watcher limits, and verifies an enabled Luau plugin (`vise-luau.asi` / `libvise-luau.so`) when scripts are active. Doctor follows literal `require()` calls from enabled scripts into `scripts/lib/`, reporting the importing file and line for missing targets, cycles and chains deeper than 16 modules. In JSON, each `broken_requires` entry includes the ordered module names in `chain`. This static check cannot resolve computed names or tell whether a conditional import runs.
 6. **Runtime log (`vise.log`):** Extracts matched image base, verified native count, loaded plugins, Luau directory watch state, script-thread inline hook status (`0x03DE2550`), and every `[WARN]`/`[ERROR]` line paired with actionable fixes.
 
 Exits `0` when healthy (or warnings-only) and `1` if any error is detected.
@@ -197,7 +221,7 @@ JSON schemas emitted:
 - `vise.doctor.v1` — overall `status` (`healthy` | `warnings` | `unhealthy`), `summary`, `runtime_binaries`, `config`, `profiles`, `plugins`, `scripts`, `log`, and `checks`.
 - `vise.plugins.v1` — plugin inventory with `state`, `format`, `valid_binary`, and `exports_vise_plugin_init`.
 - `vise.scripts.v1` — script inventory with `state`, `size_bytes`, and `over_size_limit`.
-- `vise.install.v1` — planned or applied install actions, `dry_run` flag and `vise_ini_backup` (path or `null`).
+- `vise.install.v1` — planned or applied install actions, `dry_run` flag, `vise_ini_backup` (path or `null`) and `verified_checksums` (number checked or `null` when no list was supplied).
 - `vise.lookup.v1` — offline dataset search matches (`results`, `total_matches`, `returned`, `datasets_loaded`) and, when nothing matched, close native names in `suggestions`.
 - `vise.luau-validator.v1` — Luau static validation `passed`, `summary`, `files`, and `diagnostics`.
 

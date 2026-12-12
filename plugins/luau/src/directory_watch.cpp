@@ -4,7 +4,6 @@
 #include <cmath>
 #include <fstream>
 #include <utility>
-#include <vector>
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -69,7 +68,7 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
     std::size_t scanned = 0;
     std::size_t loadable = 0;
     const std::size_t directory_limit = entry_limit();
-    std::vector<char> contents(max_source_bytes_ + 1u);
+    auto& contents = read_buffer_;
     for (; !error && it != end; it.increment(error)) {
         if (++scanned > directory_limit) {
             unavailable_ = Unavailable::too_many_entries;
@@ -84,6 +83,9 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
             return std::nullopt;
         if (!std::filesystem::is_regular_file(status))
             continue;
+        // Reuse the bounded buffer across polls. Empty folders never need it.
+        if (contents.empty())
+            contents.resize(max_source_bytes_ + 1u);
 #if !defined(_WIN32)
         const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
@@ -158,7 +160,7 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
     return snapshot;
 }
 
-const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds)
+const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include_unchanged)
 {
     if (std::isfinite(seconds) && seconds > 0)
         until_poll_ -= seconds;
@@ -177,7 +179,7 @@ const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds)
         pending_ = true;
         return nullptr;
     }
-    if (!std::exchange(pending_, false))
+    if (!std::exchange(pending_, false) && !include_unchanged)
         return nullptr;
 
     return &observed_->sources;

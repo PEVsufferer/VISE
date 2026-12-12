@@ -2,6 +2,11 @@
 
 [Back to the UI docs index](README.md)
 
+The raw Luau prompt and pause-row APIs keep IDs local to the script that created
+them. A press leaves a single prompt active. Hide it with `vise.gameui.prompt_hide`
+when done. VISE attempts to hide remaining prompts and remove pause rows on
+failed initialization, unload and host replacement.
+
 ## Prompt implementation
 
 On a thread that is inside a title script (TLS script machine with a non-null record handler and state
@@ -19,6 +24,11 @@ it once per tick. `prompt_hide` deletes a prompt this table made. A prompt belon
 was ticking in and goes away when that script ends; make it again if that happens.
 
 ## Groups and choice answers
+
+A Luau group belongs to the script that called `vise.gameui.group`. Only that script
+can poll or close it. A selection consumes the group. VISE also attempts to close
+outstanding groups when initialization fails, a script unloads, or the host changes.
+Discard cached IDs when `vise.gameui.generation()` changes.
 
 The handbook's group path never made the title draw a menu: the three choices drew as three plain
 prompts with no heading. This bridge implements that observed behavior:

@@ -31,6 +31,9 @@ jobs:
         run: cmake --build build --config ${{ matrix.config }} --parallel 4
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --no-tests=error
+      - name: Test Windows CLI installs and recovery
+        if: matrix.config == 'Release'
+        run: python scripts/test-vise-manage.py
       - name: Test Install-VISE.cmd upgrade and uninstall
         if: matrix.config == 'Release'
         run: python scripts/test-install-vise-cmd.py
@@ -98,6 +101,7 @@ jobs:
           python3 scripts/export-vi-natives-patch.py --check
           python3 scripts/test-vise-manage.py
           python3 scripts/test-validate-luau.py
+          python3 scripts/test-luau-prof.py
           python3 scripts/test-ui-kit-swf-icons.py
           python3 scripts/validate-luau-scripts.py scripts/ --strict --check
           python3 scripts/check-repo-integrity.py
@@ -146,3 +150,11 @@ jobs:
           example_scripts=("$bundle_root/scripts/examples/"*.luau)
           test "${#example_scripts[@]}" -gt 0
           (cd "$bundle_root" && sha256sum -c SHA256SUMS.txt)
+          runner="$verify_dir/test-runner"
+          python3 "$bundle_root/tools/vise-manage.py" install --target "$runner" --bundle "$archive" --platform linux
+          test -x "$runner/libvise_core.so"
+          for asset in game_ui_quadrants.png game_ui_demo/{icon.png,wallpaper.png,wallpaper_blurred.png,click.wav}; do
+            cmp "scripts/examples/$asset" "$runner/scripts/examples/$asset"
+          done
+          cmp "$runner/scripts/lib/ui_kit_atlas.png" "$bundle_root/scripts/lib/ui_kit_atlas.png"
+          cmp "$runner/scripts/examples/ui_kit_examples/banner.png" "$bundle_root/scripts/examples/ui_kit_examples/banner.png"

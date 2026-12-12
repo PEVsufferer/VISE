@@ -11,7 +11,33 @@
 #include <optional>
 #include <string>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace {
+
+void notify_core_menu_open(bool open) noexcept {
+#ifdef _WIN32
+    using SetMenuOpenFn = void(VISE_CALL*)(int32_t);
+    static SetMenuOpenFn fn = []() noexcept -> SetMenuOpenFn {
+        HMODULE core_mod = GetModuleHandleW(L"vise_core.dll");
+        if (!core_mod) {
+            return nullptr;
+        }
+        return reinterpret_cast<SetMenuOpenFn>(
+            GetProcAddress(core_mod, "vise_core_set_menu_open"));
+    }();
+    if (fn != nullptr) {
+        fn(open ? 1 : 0);
+    }
+#else
+    (void)open;
+#endif
+}
 
 struct PluginRuntime {
     const vise_host_api_v1* host = nullptr;
@@ -111,6 +137,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 }
                 raw->trainer.set_menu_input_state(raw->ui.is_open(), raw->ui.is_filter_active());
                 vise_menu::global_plugin_menu_registry().set_menu_open(raw->ui.is_open());
+                notify_core_menu_open(raw->ui.is_open());
                 return raw->trainer.hud_snapshot();
             };
 
@@ -123,6 +150,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             auto on_overlay_exit = [raw = rt.get()]() {
                 raw->trainer.set_menu_input_state(false, false);
                 vise_menu::global_plugin_menu_registry().set_menu_open(false);
+                notify_core_menu_open(false);
             };
 
             rt->overlay_started = rt->overlay.start(&rt->ui, std::move(hud_provider), std::move(on_quick_waypoint),
@@ -155,6 +183,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         rt->overlay.stop();
         rt->overlay_started = false;
         vise_menu::global_plugin_menu_registry().set_menu_open(false);
+        notify_core_menu_open(false);
         vise_menu::global_plugin_menu_registry().clear();
 
         const vise_host_api_v1* active_host = host ? host : rt->host;

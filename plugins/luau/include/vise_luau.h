@@ -210,7 +210,9 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_ui_bridge_fn)(
 
 /* Bind or clear the native Game UI table (vise/game_ui.hpp). The core passes
  * its table after it verified the game's code; NULL clears it. Until a table
- * is bound, every vise.gameui call returns false and an error string. */
+ * is bound, available() returns false. Hosts may provide a partial callback
+ * table. Missing operations return false, "not_supported" for the base API.
+ * Optional extensions retain their documented unavailable return values. */
 typedef vise_status_t (VISE_CALL *vise_luau_set_gameui_bridge_fn)(
     const vise_gameui_api_v1 *bridge);
 
