@@ -20,6 +20,7 @@ namespace {
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pState);
 using XInputSetStateFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pVibration);
 using XInputGetCapabilitiesFn = DWORD(WINAPI*)(DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities);
+using XInputGetCapabilitiesExFn = DWORD(WINAPI*)(DWORD dwReserved, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities);
 using XInputEnableFn = void(WINAPI*)(BOOL enable);
 using XInputGetBatteryInformationFn = DWORD(WINAPI*)(DWORD dwUserIndex, BYTE devType, void* pBatteryInformation);
 using XInputGetKeystrokeFn = DWORD(WINAPI*)(DWORD dwUserIndex, DWORD dwReserved, void* pKeystroke);
@@ -88,6 +89,7 @@ struct RealXInput {
     XInputGetStateFn get_state_ex = nullptr;
     XInputSetStateFn set_state = nullptr;
     XInputGetCapabilitiesFn get_capabilities = nullptr;
+    XInputGetCapabilitiesExFn get_capabilities_ex = nullptr;
     XInputEnableFn enable = nullptr;
     XInputGetBatteryInformationFn get_battery_information = nullptr;
     XInputGetKeystrokeFn get_keystroke = nullptr;
@@ -169,6 +171,8 @@ BOOL CALLBACK init_real_xinput(PINIT_ONCE, PVOID, PVOID*) noexcept
     g_real_xinput.get_state = resolve_proc<XInputGetStateFn>(module, "XInputGetState");
     g_real_xinput.get_state_ex = reinterpret_cast<XInputGetStateFn>(
         GetProcAddress(module, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(100u))));
+    g_real_xinput.get_capabilities_ex = reinterpret_cast<XInputGetCapabilitiesExFn>(
+        GetProcAddress(module, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(108u))));
     g_real_xinput.set_state = resolve_proc<XInputSetStateFn>(module, "XInputSetState");
     g_real_xinput.get_capabilities = resolve_proc<XInputGetCapabilitiesFn>(module, "XInputGetCapabilities");
     g_real_xinput.enable = resolve_proc<XInputEnableFn>(module, "XInputEnable");
@@ -605,6 +609,24 @@ DWORD WINAPI vise_proxy_XInputGetStateEx(DWORD dwUserIndex, void* pState)
         ? g_real_xinput.get_state_ex
         : g_real_xinput.get_state;
     return query_xinput_state_impl(fn, dwUserIndex, pState, true);
+}
+
+DWORD WINAPI vise_proxy_XInputGetCapabilitiesEx(DWORD dwReserved, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (pCapabilities == nullptr) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    if (dwUserIndex >= kMaxXInputSlots) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    ensure_real_xinput_loaded();
+    if (g_detaching.load(std::memory_order_acquire) || g_real_xinput.get_capabilities_ex == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return g_real_xinput.get_capabilities_ex(dwReserved, dwUserIndex, dwFlags, pCapabilities);
 }
 
 void WINAPI vise_proxy_set_suppress_mask(std::uint16_t mask)
