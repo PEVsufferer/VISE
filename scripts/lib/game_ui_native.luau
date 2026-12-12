@@ -44,9 +44,19 @@ local states: any = setmetatable({}, { __mode = "k" })
 
 local function state_for(g: NativeTable): any
     local state = states[g]
-    if state == nil then
+    local generation = if type(g.generation) == "function" then g.generation() else 0
+    if state == nil or state.generation ~= generation then
+        -- A fresh host can reuse native IDs. Never close or poll its objects
+        -- through handles from the previous host, even after a quick rebind.
+        local next_id = 0
+        if state ~= nil then
+            next_id = state.next_id
+            for _, entry in ipairs(state.groups) do
+                entry.closed = true
+            end
+        end
         state = {
-            groups = {}, pages = {}, next_id = 0, apps = {}, contacts = {},
+            groups = {}, pages = {}, next_id = next_id, generation = generation, apps = {}, contacts = {},
             pause_rows = {}, stations = {}, settings_rows = {}, settings_sections = {},
         }
         states[g] = state
@@ -334,13 +344,14 @@ local function build(g: NativeTable): any
         local entry: any = { id = id, options = rows, closed = false }
         local handle: any = {}
         function handle.remove(_self: any): (boolean, string?)
+            state_for(g)
             return close_group(entry)
         end
         function handle.set_text(_self: any, _text: string): (boolean, string?)
             return false, "native interaction group text cannot change; remove the group and make a new one"
         end
         function handle.exists(_self: any): boolean
-            return not entry.closed
+            return state_for(g) == state and not entry.closed
         end
         entry.handle = handle
         table.insert(state.groups, entry)
@@ -348,6 +359,9 @@ local function build(g: NativeTable): any
     end
 
     function provider.update()
+        if state_for(g) ~= state then
+            return
+        end
         -- Callbacks may close everything or open the next page/group. Take both
         -- snapshots before dispatch so one press cannot traverse multiple menus.
         local groups = if #state.groups > 0 then table.clone(state.groups) else nil
@@ -425,6 +439,9 @@ local function build(g: NativeTable): any
     end
 
     function provider.close_all()
+        if state_for(g) ~= state then
+            return
+        end
         for i = #state.groups, 1, -1 do
             local entry = state.groups[i]
             if not entry.closed then

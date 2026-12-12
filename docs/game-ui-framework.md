@@ -517,6 +517,13 @@ notices, HUD types, groups, pages, phone, pause, Settings and radio) to the
 provider contract above. The facade's `provider()` builds it on every call; it is used
 only while `vise.gameui.available()` is true and the expected native functions
 are present, so offline or partial hosts keep the Luau fallbacks unchanged.
+`vise.gameui.generation()` returns a number that changes when the host clears
+or replaces its native table. Rebinding the same table leaves it unchanged.
+A mod that uses raw native IDs should compare this value across updates,
+discard stale IDs and register its controls again when it changes. GameUI
+forgets old registrations and the runtime detaches Settings callbacks, so the
+new host can reuse IDs without receiving stale poll or cleanup requests.
+
 Notice kinds, HUD types, groups, pages, phone entries, pause rows, Settings
 sections/rows and radio stations/tiles are native when the bridge is there.
 

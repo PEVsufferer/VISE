@@ -1025,6 +1025,8 @@ def build_luau_definitions(
             "",
             "-- Native Game UI bridge (present when host integrates vise::gameui).",
             "type ViseGameUiApi = {",
+            "    -- Changes when the host binds a different native table or clears the bridge.",
+            "    generation: () -> number,",
             "    available: () -> boolean,",
             "    status: () -> string,",
             "    notice: (kind: ViseGameUiNoticeKind, title: string?, body: string?, picture_key: ViseGameUiKey?, seconds: number?, answers: { string }?) -> (number | boolean, string?),",

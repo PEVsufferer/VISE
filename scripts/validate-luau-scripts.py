@@ -2596,6 +2596,7 @@ def _make_removed_legacy_diagnostic(
 GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
     {
         "available",
+        "generation",
         "status",
         "notice",
         "cancel",
@@ -2930,7 +2931,7 @@ def check_gameui_calls(
     named_ui_funcs: dict[str, str] = {}
 
     def _is_mutating_gameui(path: str) -> bool:
-        return path not in ("available", "status", "phone.is_open", "phone.screen_rect")
+        return path not in ("available", "generation", "status", "phone.is_open", "phone.screen_rect")
 
     for m in UI_CALLBACK_RE.finditer(masked_code):
         cb_name = f"vise.ui.{m.group('fn')}"

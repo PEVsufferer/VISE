@@ -1612,6 +1612,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         good_src = """
         vise.ui.on_menu(function()
             if vise.gameui.available() then
+                local generation = vise.gameui.generation()
                 vise.ui.text(vise.gameui.status())
             end
         end)

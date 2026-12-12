@@ -3526,6 +3526,39 @@ bool gameui_pages()
     )"));
     CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
     CHECK(host.logs.reload_failures == 0 && host.logs.last_info() == "retry cleanup ok");
+    CHECK(dir.write("pages.luau", R"(
+        local adapter = require("game_ui_native")
+        local g = table.clone(vise.gameui)
+        local touched = 0
+        local function stale() touched += 1 end
+        g.group = function() return 7 end
+        g.group_poll, g.group_close = stale, stale
+        g.page = function() return "123" end
+        g.page_poll, g.page_close = stale, stale
+        local p = assert(adapter.provider_from(g))
+        local handle = assert(p.group({options = {"OK"}}))
+        local id = assert(p.page_show({}))
+        local before = g.generation()
+        vise.on_tick(function()
+            if before == g.generation() then
+                assert(handle:exists())
+                return
+            end
+            assert(not handle:exists() and not handle:remove())
+            local next_provider = assert(adapter.provider_from(g))
+            next_provider.update()
+            next_provider.close_all()
+            assert(touched == 0)
+            assert(next_provider.page_show({}) ~= id)
+            vise.log("fresh bridge")
+        end)
+    )"));
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0);
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && host.logs.last_info() == "fresh bridge");
     host.plugin.stop();
     return true;
 }
@@ -3755,6 +3788,24 @@ bool settings_callbacks()
     settings.polls.clear();
     CHECK(host.core.dispatch(0.25) == VISE_OK);
     CHECK(settings.polls.empty() && host.logs.errors.size() == 2u);
+
+    // Rebinding the same table preserves callbacks. A new host may reuse
+    // every numeric ID, so none of the old rows may be polled there.
+    CHECK(host.queue(R"(
+        assert(vise.gameui.settings.row_add(11, "old host", 0, true, function()
+            vise.log("old row")
+        end))
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls == std::vector<uint32_t>({5u, 5u}));
+    Settings other;
+    auto replacement = bridge;
+    replacement.ctx = &other;
+    CHECK(host.set_gameui_bridge(&replacement) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(other.polls.empty());
     host.plugin.stop();
     return true;
 }

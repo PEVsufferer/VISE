@@ -977,6 +977,16 @@ public:
     void release_owned_canvases() noexcept;
     void release_phone_entries() noexcept;
     void release_texture_sets() noexcept;
+    void detach_gameui() noexcept
+    {
+        release_phone_entries();
+        release_texture_sets();
+        for (const auto& row : gameui_setting_rows_) {
+            if (row.callback != LUA_NOREF)
+                lua_unref(vm_.get(), row.callback);
+        }
+        gameui_setting_rows_.clear();
+    }
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -1114,6 +1124,7 @@ private:
     static int ui_pop_clip_rect(lua_State*);
     static int ui_draw_rect_outline(lua_State*);
     static int gameui_available(lua_State*);
+    static int gameui_generation(lua_State*);
     static int gameui_status(lua_State*);
     static int gameui_notice(lua_State*);
     static int gameui_cancel(lua_State*);
@@ -1586,6 +1597,8 @@ int Script::install_api(lua_State* vm)
     lua_createtable(vm, 0, 9);
     lua_pushcfunction(vm, gameui_available, "vise.gameui.available");
     lua_setfield(vm, -2, "available");
+    lua_pushcfunction(vm, gameui_generation, "vise.gameui.generation");
+    lua_setfield(vm, -2, "generation");
     lua_pushcfunction(vm, gameui_status, "vise.gameui.status");
     lua_setfield(vm, -2, "status");
     lua_pushcfunction(vm, gameui_notice, "vise.gameui.notice");
@@ -3783,15 +3796,12 @@ struct Runtime {
 
     void release_gameui_resources() noexcept
     {
-        const auto release = [](const std::unique_ptr<Script>& script) {
-            if (script) {
-                script->release_phone_entries();
-                script->release_texture_sets();
-            }
-        };
-        release(active);
-        for (auto& entry : watched)
-            release(entry.second.active);
+        if (active)
+            active->detach_gameui();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->detach_gameui();
+        }
     }
 
     void unload_all(Script::UnloadReason reason) noexcept
@@ -3821,6 +3831,7 @@ struct Runtime {
     double max_tick_us = 0.0;
     std::optional<vise_luau_ui_bridge_v1> ui_bridge;
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
+    uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
     mutable std::mutex texture_set_users_mutex;
@@ -4504,6 +4515,13 @@ int Script::gameui_available(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
     lua_pushboolean(vm, bridge && bridge->available != 0u ? 1 : 0);
+    return 1;
+}
+
+int Script::gameui_generation(lua_State* vm)
+{
+    const auto* runtime = script(vm).owner_runtime();
+    lua_pushnumber(vm, runtime ? runtime->gameui_generation : 0u);
     return 1;
 }
 
@@ -5724,9 +5742,11 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
             bridge->version != VISE_GAMEUI_API_VERSION || !bridge->ctx)
             return VISE_ERR_ABI_MISMATCH;
     }
-    if (runtime->gameui.load(std::memory_order_acquire) != bridge)
+    if (runtime->gameui.load(std::memory_order_acquire) != bridge) {
         runtime->release_gameui_resources();
-    runtime->gameui.store(bridge, std::memory_order_release);
+        ++runtime->gameui_generation;
+        runtime->gameui.store(bridge, std::memory_order_release);
+    }
     return VISE_OK;
 }
 
