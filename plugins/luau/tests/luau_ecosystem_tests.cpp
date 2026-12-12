@@ -6027,6 +6027,23 @@ bool ui_kit_tests()
             assert(UI.is_open(home), "the newest of two opened in one tick stays")
             UI.close_all()
         end)
+        local announced = 0
+        run(function()
+            vise.events.on("vise.ui_kit.focus", function(p)
+                if p.owner ~= "the other mod" then announced += 1 end
+            end)
+            UI.confirm("Sure?", "", function() home:open() end) -- "no" goes back to the menu
+        end)
+        idle()
+        run(function()
+            announced = 0
+            vise.events.emit("vise.ui_kit.focus", { owner = "the other mod" })
+        end)
+        idle()
+        run(function()
+            assert(not UI.busy(), "the other mod has the controls")
+            assert(announced == 0, "a menu opened while giving up focus took it back")
+        end)
         local page, thumb = nil, 0
         run(function()
             -- The purple page: tabs (LB/RB), headings, value rows, a 40-row tab.
