@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import hashlib
 import json
 import os
 import shutil
@@ -2949,6 +2950,67 @@ class ViseManageTests(unittest.TestCase):
                     mod.discover_default_bundle("windows")
             self.assertIn(str((repo / "build").resolve()), str(caught.exception))
             self.assertIn("--bundle", str(caught.exception))
+
+    def test_uninstall_removes_only_what_install_wrote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            target.mkdir()
+            (target / "xinput1_4.dll").write_bytes(b"FOREIGN")
+            (target / "game.exe").write_bytes(b"GAME")
+            self._install_version(root, target, "1")
+            edited = target / "scripts" / "lib" / "util.luau"
+            edited.write_bytes(b"-- my edit\n")
+            res = run_cli("plugins", "disable", "vise-menu.asi", "--target", str(target))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            def snapshot() -> dict:
+                return {
+                    p.relative_to(target).as_posix(): p.read_bytes()
+                    for p in target.rglob("*")
+                    if p.is_file()
+                }
+
+            before = snapshot()
+            res = run_cli("uninstall", "--target", str(target), "--dry-run")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(snapshot(), before)
+
+            res = run_cli("uninstall", "--target", str(target))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(
+                snapshot(),
+                {"xinput1_4.dll": b"FOREIGN", "game.exe": b"GAME", "scripts/lib/util.luau": b"-- my edit\n"},
+            )
+
+    def test_uninstall_ignores_record_entries_vise_could_not_have_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            target.mkdir()
+            outside = root / "outside.txt"
+            outside.write_bytes(b"x")
+            (target / "save.dat").write_bytes(b"x")
+            digest = hashlib.sha256(b"x").hexdigest()
+            (target / ".vise-manage-manifest.json").write_text(
+                json.dumps(
+                    {"files": [{"path": "../outside.txt", "sha256": digest}, {"path": "save.dat", "sha256": digest}]}
+                ),
+                encoding="utf-8",
+            )
+            res = run_cli("uninstall", "--target", str(target))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(outside.is_file())
+            self.assertTrue((target / "save.dat").is_file())
+
+    def test_uninstall_without_an_install_record_removes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            (target / "vise_core.dll").write_bytes(b"x")
+            res = run_cli("uninstall", "--target", str(target))
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("no install record", res.stdout + res.stderr)
+            self.assertTrue((target / "vise_core.dll").is_file())
 
     def test_install_keeps_vise_toggled_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

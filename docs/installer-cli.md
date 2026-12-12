@@ -63,6 +63,17 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - A plugin or script in `.disabled/` stays disabled; its disabled copy is updated.
 - Each file is written to a temporary file and then moved into place, so a failed write leaves the old file whole.
 
+### `uninstall` — Remove What `install` Wrote
+
+```text
+vise-manage uninstall --target <runner_dir> [--dry-run] [--json]
+```
+
+- Uses the install record left by `install` or `Install-VISE.cmd`. Without one, nothing is removed.
+- Removes only files that are unchanged since install. An edited script, `vise.ini` or plugin is kept, and files VISE never installed (saves, your own mods, logs) are not touched.
+- Where install backed a file up to `<name>.pre-vise.bak`, the newest backup is put back.
+- `--dry-run` lists what would be removed, restored and kept without changing anything.
+
 ### 2. `doctor` — Comprehensive Runner Diagnostics
 
 ```text
