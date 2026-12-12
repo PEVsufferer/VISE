@@ -4593,6 +4593,18 @@ bool list_menu_helpers_tests()
         CHECK(list_logged(host, "EVENT picked 2"));
         st.calls.clear();
         CHECK(host.logs.tick_failures == 0u && host.logs.reload_failures == 0u);
+        // Reload with an open menu. The replacement does not import the helper
+        // and cannot clean up the old VM's labels or release gameplay input.
+        CHECK(list_tick(host, st, 0u, 1));
+        CHECK(st.words.size() == 2u);
+        st.calls.clear();
+        CHECK(dir.write("list_driver.luau", "vise.log('replaced')"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(st.words.size() == 2u);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(list_logged(host, "replaced"));
+        CHECK(list_calls_are(st, "reload", {"close", "clear INTERACT_DEFUSE", "clear INTERACT_INTIMIDATE"}));
+        CHECK(st.words.empty() && host.logs.unload_failures == 0u);
         host.plugin.stop();
     }
 
@@ -4845,8 +4857,69 @@ bool has_info(const Logs& logs, std::string_view line)
 
 // vise.on_unload: cleanup handlers that run when a script is replaced by a reload, removed from
 // the watched folder, or released at plugin shutdown.
+bool prompt_unload_test()
+{
+    TempDir dir("prompt-unload");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    std::string source;
+    CHECK(read_file_text(lib / "prompt_helpers.luau", source));
+    CHECK(dir.write("lib/prompt_helpers.luau", source));
+    CHECK(dir.write("prompt.luau", R"(
+        local Prompt = require("prompt_helpers")
+        local created = false
+        vise.on_tick(function()
+            if created then return end
+            created = true
+            assert(Prompt.at(1, 2, 3) == 41)
+            assert(Prompt.at(1, 2, 3) == 42)
+            assert(Prompt.remove(41))
+        end)
+    )"));
+
+    vise::core::NativeRegistry reg;
+    uint64_t next_id = 41u;
+    std::vector<uint64_t> removed;
+    auto create = [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64((*static_cast<uint64_t*>(user))++);
+        return VISE_OK;
+    };
+    auto ok = [](void*, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto remove = [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<std::vector<uint64_t>*>(user)->push_back(ctx.arg_u64(0u));
+        return VISE_OK;
+    };
+    CHECK(reg.register_native(1u, create, &next_id, "PLAYER::_REGISTER_STANDALONE_INTERACTION") == VISE_OK);
+    CHECK(reg.register_native(2u, ok, nullptr, "VISE::_SET_INTERACTION_PROMPT_TEXT") == VISE_OK);
+    CHECK(reg.register_native(3u, ok, nullptr, "PLAYER::_GRANT_INTERACTION") == VISE_OK);
+    CHECK(reg.register_native(4u, ok, nullptr, "PLAYER::IS_PLAYER_CONTROL_ON") == VISE_OK);
+    CHECK(reg.register_native(5u, remove, &removed, "PLAYER::_UNREGISTER_STANDALONE_INTERACTION") == VISE_OK);
+    Host host;
+    host.core.set_native_registry(&reg);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(settle());
+    CHECK(host.logs.tick_failures == 0 && removed.size() == 1u && removed.front() == 41u);
+    CHECK(dir.write("prompt.luau", "error('bad edit')"));
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 1 && removed.size() == 1u);
+    CHECK(std::filesystem::remove(dir.path / "prompt.luau"));
+    CHECK(settle());
+    CHECK(host.logs.unload_failures == 0 && removed.size() == 2u && removed.back() == 42u);
+    host.plugin.stop();
+    return true;
+}
+
 bool unload_handlers_tests()
 {
+    CHECK(prompt_unload_test());
     // Part 1: watched folder. Reload, rejected reload, removal and shutdown.
     {
         unsigned cleanup_calls = 0;
