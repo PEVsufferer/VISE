@@ -1,7 +1,7 @@
 --!strict
 -- GameUI demo: try every surface the framework knows about.
 --
--- Press F7 for the demo list (the title's own list menu).  Every action logs
+-- Open the demo from F4 or press F7 for directions.  Every action logs
 -- PASS / SKIP / FAIL and the reason; native-only surfaces say "native bridge
 -- not installed" until the native GameUI bridge is in the build.  Nothing is
 -- faked.
@@ -189,26 +189,13 @@ local function demo_ask()
 end
 
 local function demo_group()
-    local ped = player_ped()
-    local opts: any = {
+    local handle, err = GameUI.group({
         heading = "GAMEUI DEMO",
         options = {
             { text = "Say hello", on_select = function() result("group select", true) end },
-            { text = "Locked", enabled = false },
+            { text = "Leave", on_select = function() result("group leave", true) end },
         },
-        on_cancel = function() result("group cancel", true) end,
-    }
-    if ped ~= nil then
-        opts.entity = ped
-    else
-        local x, y, z = player_pos()
-        if x == nil then
-            result("group", false, "player position unavailable")
-            return
-        end
-        opts.at = { x, y, z }
-    end
-    local handle, err = GameUI.group(opts)
+    })
     result("group", handle ~= nil, err)
 end
 
@@ -319,12 +306,6 @@ end
 
 local function demo_pause_row()
     local id, err = GameUI.pause.row({ text = "GameUI Demo" })
-    -- The boot registration already added the row; adding the same body again
-    -- is refused, which is not a failure.
-    if id == nil and type(err) == "string" and string.find(err, "invalid_arg", 1, true) then
-        result("pause row", true, "already added")
-        return
-    end
     result("pause row", id, err)
 end
 
@@ -351,13 +332,6 @@ local function demo_radio_add()
     local id, err = GameUI.radio.add_station({ name = "GameUI Demo", genre = 0, icon = "examples/game_ui_demo/icon.png" })
     result("radio station", id, err)
     if type(id) ~= "number" or id <= 0 then
-        -- Separate the facade/adapter from the core: call the native directly.
-        if type(vise.gameui) == "table" and type(vise.gameui.radio) == "table" then
-            local raw, why = vise.gameui.radio.station_add("GameUI Demo", nil)
-            log(string.format("radio probe: raw=%s type=%s why=%s",
-                tostring(raw), type(raw), tostring(why)))
-            log("radio probe status: " .. tostring(vise.gameui.status()))
-        end
         return
     end
     GameUI.hint("GAMEUI DEMO", "Radio station added. Open the radio wheel and cycle to the end.")
@@ -614,7 +588,7 @@ if okBridge then
     page:add_action("card", "Notice: card", "HUD type 12 with a picture.", function() demo_notice("card") end)
     page:add_action("choice", "Notice: choice", "HUD type 7 with answers.", function() demo_notice("choice") end)
     page:add_action("hud", "HUD toast", "The HUD message manager.", demo_hud)
-    page:add_action("group", "Interaction group", "The title's interaction menu.", demo_group)
+    page:add_action("group", "Interaction group", "Show two prompts at the player.", demo_group)
     page:add_action("page", "Own page", "The title's alert screen.", demo_page)
     page:add_action("movie", "Own movie", "A Scaleform movie page.", demo_movie)
     page:add_action("phone_app", "Phone: app", "Add a grid app.", demo_phone_app)
@@ -637,7 +611,7 @@ if okBridge then
     page:add_action("close", "Close everything", "Remove the demo's prompts, menu and blips.", close_everything)
     bridge:sync(true)
 else
-    log("menu_bridge unavailable; F7 logs the capability report")
+    log("menu_bridge unavailable; F7 opens the title list")
 end
 
 if type(vise.on_unload) == "function" then
@@ -648,35 +622,7 @@ if type(vise.on_unload) == "function" then
     end)
 end
 
-local boot_probed = false
 vise.on_tick(function(_dt: number)
-    if not boot_probed then
-        boot_probed = true
-        if type(vise.gameui) == "table" and type(vise.gameui.radio) == "table" then
-            local raw, why = vise.gameui.radio.station_add("GameUI Demo", nil)
-            log(string.format("radio boot probe: raw=%s type=%s why=%s",
-                tostring(raw), type(raw), tostring(why)))
-        else
-            log("radio boot probe: vise.gameui.radio missing")
-        end
-        -- The phone app, the pause row and the wallpaper live in the title's
-        -- own data, so they survive until the game restarts. Register them at
-        -- load: the menu actions keep working, but the demo surfaces should
-        -- already be there when the player opens the phone or the pause menu.
-        local app_id, app_err = GameUI.phone.app({
-            id = "game_ui_demo",
-            label = "GameUI Demo",
-            icon = "examples/game_ui_demo/icon.png",
-        })
-        log(string.format("boot phone app: id=%s err=%s", tostring(app_id), tostring(app_err)))
-        local row_id, row_err = GameUI.pause.row({
-            text = "GameUI Demo",
-        })
-        log(string.format("boot pause row: id=%s err=%s", tostring(row_id), tostring(row_err)))
-        -- Picture loading stays on the menu action for now: the last crash
-        -- happened right after three boot-time texture inserts, so the boot
-        -- path is the one to rule out first.
-    end
     GameUI.update()
     if bridge ~= nil then
         bridge:poll()
@@ -713,4 +659,4 @@ vise.ui.on_hud(function()
     end
 end)
 
-log("loaded; press F7 for the GameUI demo list")
+log("loaded; press F7 for the GameUI demo")

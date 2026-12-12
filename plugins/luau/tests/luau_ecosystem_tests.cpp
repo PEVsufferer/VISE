@@ -3510,6 +3510,86 @@ bool has_info(const Logs& logs, std::string_view line)
     return std::find(logs.infos.begin(), logs.infos.end(), line) != logs.infos.end();
 }
 
+bool gameui_demo()
+{
+    const auto examples = std::filesystem::path(luau_examples_dir);
+    TempDir dir("gameui-demo");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "game_ui_sprites", "prompt_helpers",
+                             "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(examples.parent_path() / "lib" / path, dir.path / "lib" / path));
+    }
+    CHECK(std::filesystem::copy_file(examples / "game_ui_demo.luau", dir.path / "demo.luau"));
+    // Drive the real demo's menu callbacks without a live overlay or mailbox.
+    CHECK(dir.write("lib/menu_bridge.luau", R"(
+        local actions = {}
+        local menu = {}
+        function menu:add_menu() return self end
+        function menu:add_action(id, _, _, fn) actions[id] = fn end
+        function menu:sync() end
+        local tick = 0
+        function menu:poll()
+            tick += 1
+            if tick == 3 then actions.group() end
+            if tick == 5 then actions.radio_add() end
+        end
+        return {new = function() return menu end}
+    )"));
+    struct State {
+        unsigned radio = 0;
+        unsigned pause = 0;
+        unsigned apps = 0;
+        unsigned groups = 0;
+        unsigned polls = 0;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.radio_station_add = [](void* ctx, const char*, uint64_t, uint32_t*) -> vise_status_t {
+        ++static_cast<State*>(ctx)->radio;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.pause_row_add = [](void* ctx, const char*, uint32_t*) -> vise_status_t {
+        ++static_cast<State*>(ctx)->pause;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.phone_app_add = [](void* ctx, const char*, const char*, uint64_t, uint32_t*) -> vise_status_t {
+        ++static_cast<State*>(ctx)->apps;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.group_show = [](void* ctx, const char*, const char* const* labels, uint32_t count,
+                           uint32_t* id) -> vise_status_t {
+        if (count != 2u || std::string_view(labels[1]) != "Leave")
+            return VISE_ERR_INVALID_ARG;
+        *id = ++static_cast<State*>(ctx)->groups;
+        return VISE_OK;
+    };
+    bridge.group_poll = [](void* ctx, uint32_t, int32_t* slot) -> vise_status_t {
+        ++static_cast<State*>(ctx)->polls;
+        *slot = 2;
+        return VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int tick = 0; tick < 3; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(state.radio == 0u && state.pause == 0u && state.apps == 0u);
+    for (int tick = 0; tick < 5; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && state.groups == 1u && state.polls == 1u);
+    CHECK(has_info(host.logs, "game_ui_demo: group leave        PASS"));
+    CHECK(state.radio == 1u);
+    host.plugin.stop();
+    return true;
+}
+
 bool gameui_ownership()
 {
     TempDir dir("gameui-ownership");
@@ -8888,6 +8968,8 @@ int main(int argc, char** argv)
         return timers_and_hashes() ? 0 : 1;
     if (scenario == "gameui_choices")
         return gameui_choices() ? 0 : 1;
+    if (scenario == "gameui_demo")
+        return gameui_demo() ? 0 : 1;
     if (scenario == "gameui_ownership")
         return gameui_ownership() ? 0 : 1;
     if (scenario == "gameui_pages")
@@ -8927,7 +9009,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }
