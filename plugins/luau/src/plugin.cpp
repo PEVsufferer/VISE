@@ -1142,6 +1142,7 @@ private:
     static int gameui_page_close(lua_State*);
     static int gameui_page_update(lua_State*);
     static int gameui_page_poll(lua_State*);
+    static int gameui_mission_flag(lua_State*);
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
     static int gameui_phone_app_poll(lua_State*);
@@ -1635,6 +1636,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "page_update");
     lua_pushcfunction(vm, gameui_page_poll, "vise.gameui.page_poll");
     lua_setfield(vm, -2, "page_poll");
+    lua_pushcfunction(vm, gameui_mission_flag, "vise.gameui.mission_flag");
+    lua_setfield(vm, -2, "mission_flag");
     lua_pushcfunction(vm, gameui_phone_contact_add, "vise.gameui.phone_contact_add");
     lua_setfield(vm, -2, "phone_contact_add");
     lua_pushcfunction(vm, gameui_phone_contact_remove, "vise.gameui.phone_contact_remove");
@@ -5558,6 +5561,30 @@ int Script::gameui_picture_release(lua_State* vm)
     return push_gameui_ok(vm, bridge->picture_release(bridge->ctx, key));
 }
 
+// vise.gameui.mission_flag() -> true while a mission holds the flag
+// SET_MISSION_FLAG sets, false when not, or nil and why.
+int Script::gameui_mission_flag(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, mission_flag_get),
+                           sizeof(bridge->mission_flag_get)) ||
+        !bridge->mission_flag_get) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(VISE_ERR_UNAVAILABLE));
+        return 2;
+    }
+    int32_t on = 0;
+    const vise_status_t status = bridge->mission_flag_get(bridge->ctx, &on);
+    if (status != VISE_OK) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, on != 0);
+    return 1;
+}
+
 int Script::gameui_picture_bind(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -5567,10 +5594,11 @@ int Script::gameui_picture_bind(lua_State* vm)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t asset_key = 0u;
     uint64_t picture_key = 0u;
+    // No picture (nil or 0) removes the asset's alias.
     if (!read_gameui_u64(vm, 1, asset_key) || !read_gameui_u64(vm, 2, picture_key) ||
-        asset_key == 0u || picture_key == 0u) {
+        asset_key == 0u) {
         lua_pushboolean(vm, 0);
-        lua_pushliteral(vm, "asset and picture must be non-zero 64-bit keys");
+        lua_pushliteral(vm, "asset must be a non-zero 64-bit key, picture a 64-bit key or nil");
         return 2;
     }
     return push_gameui_ok(

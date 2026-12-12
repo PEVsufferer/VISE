@@ -2632,6 +2632,7 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "picture_load",
         "picture_release",
         "picture_bind",
+        "mission_flag",
         "game_atlas",
         "texture_set",
         "texture_set_release",
@@ -2928,7 +2929,7 @@ def check_gameui_calls(
             "phone.picture_set",
             "radio.tile_set",
         }:
-            indices = {"radio.tile_set": (1,), "picture_bind": (0, 1)}.get(path, (0,))
+            indices = {"radio.tile_set": (1,)}.get(path, (0,))
             for key_idx in indices:
                 if len(args) <= key_idx or not _is_zero_key_expr(args[key_idx]):
                     continue

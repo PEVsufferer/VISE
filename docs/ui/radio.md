@@ -86,7 +86,8 @@ vise.gameui.page_close(handle) -> true | false, reason
 
 vise.gameui.picture_load(path, name?) -> key string | false, reason
 vise.gameui.picture_release(key) -> true | false, reason
-vise.gameui.picture_bind(asset_key, picture_key) -> true | false, reason
+vise.gameui.picture_bind(asset_key, picture_key?) -> true | false, reason   (no picture: unbind)
+vise.gameui.mission_flag() -> true | false | nil, reason
 
 vise.gameui.phone.app_add(name, label?, icon?) -> id | false, reason
 vise.gameui.phone.app_remove(id) -> true | false, reason

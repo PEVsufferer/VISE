@@ -65,7 +65,8 @@ and radio tiles use.
 - Four override symbols (store lookup, wrap, ready test, natural size) are byte-checked 4/4; all five
   gate sites must match or the override is not installed. A fault disables the override until restart.
 - `picture_bind(assetKey, pictureKey)` answers an existing title asset id with one of our loaded
-  pictures (for a stock phone icon or radio tile); the alias goes away with the picture.
+  pictures (for a stock phone icon or radio tile); the alias goes away with the picture, or with
+  `picture_bind(assetKey)` (no picture key), which gives the asset back to the title.
 - Status: byte-checked and run in game. A 128×128 tile (radio and phone icon) answers correctly.
   **Pictures larger than 512 px in either dimension are skipped** (stock asset kept): the full-size
   phone wallpapers crash the title's image path (`larp-image+0x6ff06a`) when wrapped. The check is
