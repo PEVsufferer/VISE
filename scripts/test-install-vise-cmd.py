@@ -72,6 +72,28 @@ class InstallViseCmdTests(unittest.TestCase):
     def exists(self, rel: str) -> bool:
         return (self.runner / rel).exists()
 
+    def test_preexisting_config_and_backup_survive_uninstall(self) -> None:
+        self.write("vise.ini", "[vise]\ntick_hz=47\n")
+        self.write("vise.ini.bak", "user backup")
+        self.install("1")
+        self.install("2")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("vise.ini"), "[vise]\ntick_hz=47\n")
+        self.assertEqual(self.read("vise.ini.bak"), "user backup")
+
+    def test_edited_config_survives_upgrade_and_uninstall(self) -> None:
+        self.install("1")
+        self.write("vise.ini", "[vise]\ntick_hz=48\n")
+        self.install("2")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("vise.ini"), "[vise]\ntick_hz=48\n")
+
+    def test_unedited_installer_config_is_removed(self) -> None:
+        self.install("1")
+        self.install("2")
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("vise.ini"))
+
     def test_edited_script_survives_upgrades_and_uninstall(self) -> None:
         self.install("1")
         self.write("scripts/lib/util.luau", "-- my edit")

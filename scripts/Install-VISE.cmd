@@ -1110,13 +1110,17 @@ function Invoke-InstallCore {
 
         if ([System.IO.File]::Exists($targetIni)) {
             $iniStatus = 'preserved (existing config kept)'
+            # Carry the original digest through upgrades. An existing config
+            # with no digest was never ours to delete.
+            if ($record.Hashes['vise.ini']) { $newHashes['vise.ini'] = $record.Hashes['vise.ini'] }
             Write-Ok 'Preserved existing vise.ini'
         } else {
             [System.IO.File]::WriteAllText($targetIni, $bundleIniText, $UTF8_NO_BOM)
             $iniStatus = 'created'
+            $newHashes['vise.ini'] = Get-FileSha256Lower -LiteralPath $targetIni
             Write-Ok 'Created default vise.ini'
         }
-        $trackedFiles.Add('vise.ini')
+        if ($newHashes['vise.ini']) { $trackedFiles.Add('vise.ini') }
 
         # 4. Copy profiles/, plugins/ (preserving user plugin configs), scripts/ (preserving user scripts), tools/.
         $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
@@ -1282,7 +1286,6 @@ function Invoke-UninstallCore {
         'vise_core.dll',
         'vise-bundle.json',
         'vise.ini',
-        'vise.ini.bak',
         'vise.log',
         'profiles/1.0.2.1.json',
         'profiles/natives.1.0.2.1.json',
@@ -1320,6 +1323,7 @@ function Invoke-UninstallCore {
     # Protected files that must NEVER be deleted by uninstall.
     $protectedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     [void]$protectedSet.Add('SDL3.dll')
+    [void]$protectedSet.Add('vise.ini.bak')
     foreach ($pf in $PRESERVED_PLUGIN_FILES) {
         [void]$protectedSet.Add(($pf -replace '\\', '/'))
     }
@@ -1337,6 +1341,11 @@ function Invoke-UninstallCore {
         $full = Join-Path $TargetDir ($liveRel -replace '/', '\')
         if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
         $recorded = $record.Hashes[$normRel]
+        if ($normRel -ieq 'vise.ini' -and
+            (-not $recorded -or (Get-FileSha256Lower -LiteralPath $full) -cne $recorded)) {
+            $keptEdited.Add($liveRel)
+            continue
+        }
         if ($normRel -like 'scripts/*') {
             # Delete a script only if it is still what VISE shipped: the recorded hash, or without
             # one the copy in this bundle.
@@ -1380,7 +1389,7 @@ function Invoke-UninstallCore {
         Write-Host "    - $rel" -ForegroundColor DarkGray
     }
     if ($keptEdited.Count -gt 0) {
-        Write-Host "  Scripts you changed will be kept: $($keptEdited -join ', ')" -ForegroundColor Cyan
+        Write-Host "  Local files to keep: $($keptEdited -join ', ')" -ForegroundColor Cyan
     }
     if ($keepProxy) {
         Write-Warn 'xinput1_4.dll is not the one VISE installed, so it will be kept.'
