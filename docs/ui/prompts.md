@@ -20,6 +20,11 @@ was ticking in and goes away when that script ends; make it again if that happen
 
 ## Groups and choice answers
 
+A Luau group belongs to the script that called `vise.gameui.group`. Only that script
+can poll or close it. A selection consumes the group. VISE also attempts to close
+outstanding groups when initialization fails, a script unloads, or the host changes.
+Discard cached IDs when `vise.gameui.generation()` changes.
+
 The handbook's group path never made the title draw a menu: the three choices drew as three plain
 prompts with no heading. This bridge implements that observed behavior:
 

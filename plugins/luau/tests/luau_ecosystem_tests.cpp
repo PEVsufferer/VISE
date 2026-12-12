@@ -3505,6 +3505,105 @@ bool gameui_choices()
     return true;
 }
 
+bool has_info(const Logs& logs, std::string_view line)
+{
+    return std::find(logs.infos.begin(), logs.infos.end(), line) != logs.infos.end();
+}
+
+bool gameui_ownership()
+{
+    TempDir dir("gameui-ownership");
+    CHECK(!dir.path.empty());
+    struct State {
+        uint32_t groups = 0;
+        uint64_t pages = 0;
+        unsigned polls = 0;
+        std::vector<uint32_t> closed_groups;
+        std::vector<uint64_t> closed_pages;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.group_show = [](void* ctx, const char*, const char* const*, uint32_t,
+                           uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->groups;
+        return VISE_OK;
+    };
+    bridge.group_poll = [](void* ctx, uint32_t, int32_t* slot) -> vise_status_t {
+        *slot = ++static_cast<State*>(ctx)->polls == 1u ? 0 : 1;
+        return VISE_OK;
+    };
+    bridge.group_close = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->closed_groups.push_back(id);
+        return VISE_OK;
+    };
+    bridge.page_show = [](void* ctx, const char*, const char*, const char* const*, uint32_t,
+                          uint32_t, uint32_t, uint64_t* handle) -> vise_status_t {
+        *handle = ++static_cast<State*>(ctx)->pages;
+        return VISE_OK;
+    };
+    bridge.page_close = [](void* ctx, uint64_t handle) -> vise_status_t {
+        static_cast<State*>(ctx)->closed_pages.push_back(handle);
+        return VISE_OK;
+    };
+    bridge.page_poll = [](void*, uint64_t, int32_t* slot) -> vise_status_t {
+        *slot = 1;
+        return VISE_OK;
+    };
+    bridge.page_update = [](void*, uint64_t, const char*, const char*) -> vise_status_t {
+        return VISE_OK;
+    };
+    CHECK(dir.write("owner.luau", R"(
+        local g = vise.gameui
+        local first = assert(g.group("First", {"OK"}))
+        assert(g.group_poll(first) == 0 and g.group_poll(first) == 1)
+        assert(not g.group_close(first))
+        local second = assert(g.group("Second", {"OK"}))
+        assert(not g.group_close(second + 0.5))
+        local page = assert(g.page("Owner", "", {"OK"}))
+        assert(g.page_poll(page) == 1 and g.page_update(page, "", "New"))
+        vise.log("owner ready")
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    const auto refresh = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(refresh() && has_info(host.logs, "owner ready"));
+    CHECK(dir.write("other.luau", R"(
+        local g = vise.gameui
+        assert(not g.group_poll(2) and not g.group_close(2))
+        assert(not g.page_poll("0x1") and not g.page_update("0x1", "", "Wrong"))
+        assert(not g.page_close("0x1"))
+        assert(g.group("Other", {"OK"}))
+        assert(g.page("Other", "", {"OK"}))
+        error("abort after opening both")
+    )"));
+    CHECK(refresh() && host.logs.reload_failures == 1 && state.polls == 2u);
+    CHECK(state.closed_groups == std::vector<uint32_t>{3u});
+    CHECK(state.closed_pages == std::vector<uint64_t>{2u});
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK((state.closed_groups == std::vector<uint32_t>{3u, 2u}));
+    CHECK((state.closed_pages == std::vector<uint64_t>{2u, 1u}));
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(dir.write("owner.luau", R"(
+        local g = vise.gameui
+        assert(g.group("Replacement", {"OK"}))
+        assert(g.page("Replacement", "", {"OK"}))
+    )"));
+    CHECK(refresh() && host.logs.reload_failures == 1);
+    CHECK(dir.write("owner.luau", "vise.log('done')"));
+    CHECK(refresh() && has_info(host.logs, "done"));
+    host.plugin.stop();
+    CHECK((state.closed_groups == std::vector<uint32_t>{3u, 2u, 4u}));
+    CHECK((state.closed_pages == std::vector<uint64_t>{2u, 1u, 3u}));
+    return true;
+}
+
 bool gameui_pages()
 {
     const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
@@ -5590,11 +5689,6 @@ bool directory_watch_unit_tests()
     }
 
     return true;
-}
-
-bool has_info(const Logs& logs, std::string_view line)
-{
-    return std::find(logs.infos.begin(), logs.infos.end(), line) != logs.infos.end();
 }
 
 // vise.on_unload: cleanup handlers that run when a script is replaced by a reload, removed from
@@ -8794,6 +8888,8 @@ int main(int argc, char** argv)
         return timers_and_hashes() ? 0 : 1;
     if (scenario == "gameui_choices")
         return gameui_choices() ? 0 : 1;
+    if (scenario == "gameui_ownership")
+        return gameui_ownership() ? 0 : 1;
     if (scenario == "gameui_pages")
         return gameui_pages() ? 0 : 1;
     if (scenario == "gameui_cleanup")
@@ -8831,7 +8927,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }
