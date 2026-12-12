@@ -5625,6 +5625,21 @@ int Script::gameui_mission_flag(lua_State* vm)
     return 1;
 }
 
+namespace {
+
+// The bridge takes the name NUL-terminated: one with a NUL inside would reach
+// it cut short, as another name.
+const char* check_save_name(lua_State* vm)
+{
+    std::size_t length = 0u;
+    const char* name = luaL_checklstring(vm, 1, &length);
+    if (std::strlen(name) != length)
+        luaL_argerror(vm, 1, "a save name holds no NUL");
+    return name;
+}
+
+} // namespace
+
 // vise.gameui.save_get(name) -> generation, payload (nil when the loaded
 // save had none of that name), or false and why.
 int Script::gameui_save_get(lua_State* vm)
@@ -5635,7 +5650,7 @@ int Script::gameui_save_get(lua_State* vm)
                            sizeof(bridge->save_data_get)) ||
         !bridge->save_data_get)
         return push_gameui_unavailable(vm);
-    const char* name = luaL_checkstring(vm, 1);
+    const char* name = check_save_name(vm);
     char buffer[4096];
     uint64_t generation = 0u;
     uint32_t size = 0u;
@@ -5662,7 +5677,11 @@ int Script::gameui_save_set(lua_State* vm)
                            sizeof(bridge->save_data_set)) ||
         !bridge->save_data_set)
         return push_gameui_unavailable(vm);
-    const char* name = luaL_checkstring(vm, 1);
+    const char* name = check_save_name(vm);
+    // A rejected reload keeps the old script running; a payload set by its
+    // failed candidate would still go into the next save.
+    if (script(vm).loading_)
+        luaL_errorL(vm, "vise.gameui.save_set is not available while the script loads; call it from a tick");
     const double generation = luaL_checknumber(vm, 2);
     if (!std::isfinite(generation) || generation < 0.0 || generation > 9007199254740992.0 ||
         generation != std::floor(generation))

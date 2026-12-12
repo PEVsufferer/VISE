@@ -15,13 +15,17 @@
 //
 // A script reads the current generation and its name's payload, and may
 // replace the payload only for the generation it has seen, so a load that
-// happened meanwhile is never overwritten by older data. A name first asked
-// for after a load was not read from that save: it can be set, and its blob
-// is written or deleted, only from the next load on.
+// happened meanwhile is never overwritten by older data. A name not read at a
+// load (first asked for after the read began, or its read failed) can be set,
+// and its blob is written or deleted, only from the next load on.
+//
+// A failed blob write or delete never fails the title's save: that save keeps
+// the blob it had, and VISE logs a warning.
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -67,16 +71,18 @@ namespace save_blob_state {
 // generation (read at its load, or asked for before any load).
 std::map<std::string, bool> names();
 
-// A story save's blobs were read: `found` holds those of the names asked
-// for that it has. False when it is the same load again or the title reading
-// back what VISE just wrote (no new generation).
-bool loaded(const std::string& container, const std::map<std::string, std::string>& found,
-            std::uint64_t now_ms);
+// What a story save's read gave per name: its payload, or nullopt when the
+// save has no blob of that name. A name left out was not read.
+using SaveBlobRead = std::map<std::string, std::optional<std::string>>;
+
+// A story save's blobs were read. False when it is the same load read again:
+// the same save within a minute of the last read, with no payload set since
+// and the names known so far read as they were (no new generation).
+bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_t now_ms);
 
 // What to write into a story save now: a payload per name to write, and the
-// names whose blob to delete. Marks the written payloads as VISE's own.
-void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase,
-              std::uint64_t now_ms);
+// names whose blob to delete.
+void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase);
 
 void reset();
 

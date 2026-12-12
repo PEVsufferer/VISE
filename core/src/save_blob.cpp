@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <optional>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -30,11 +31,10 @@ namespace vise::core {
 
 namespace {
 
-// A read right after our own submit of the same save is the title checking
-// what it wrote, not a load.
-constexpr std::uint64_t own_write_ms = 10000u;
 // The first load after the game starts reads the same save up to three times
 // (the last one ~20 s on); the same blobs again this soon are the same load.
+// Once a payload was set it is a new load: carrying data the player reloaded
+// away into later saves is worse than a script seeing one load too many.
 constexpr std::uint64_t same_load_ms = 60000u;
 
 struct Entry {
@@ -49,11 +49,8 @@ struct State {
     std::uint64_t generation = 0u;
     bool read_once = false;
     std::string last_read_container;
-    std::map<std::string, std::string> last_read;
     std::uint64_t last_read_at = 0u;
-    bool wrote = false;
-    std::map<std::string, std::string> last_written;
-    std::uint64_t last_written_at = 0u;
+    bool set_since_read = false;
 };
 
 State& state()
@@ -118,6 +115,7 @@ SaveBlobStatus save_blob_set(std::string_view name, std::uint64_t generation, co
         return SaveBlobStatus::stale;
     entry->data.assign(static_cast<const char*>(data), size);
     entry->present = true;
+    s.set_since_read = true;
     return SaveBlobStatus::ok;
 }
 
@@ -133,34 +131,38 @@ std::map<std::string, bool> names()
     return out;
 }
 
-bool loaded(const std::string& container, const std::map<std::string, std::string>& found,
-            std::uint64_t now_ms)
+bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_t now_ms)
 {
     State& s = state();
     std::lock_guard lock(s.mutex);
-    const bool same_load = s.read_once && container == s.last_read_container &&
-                           found == s.last_read && now_ms - s.last_read_at < same_load_ms;
+    bool same_load = s.read_once && !s.set_since_read && container == s.last_read_container &&
+                     now_ms - s.last_read_at < same_load_ms;
+    // Nothing was set since the last read, so a known entry still holds what
+    // that read gave. Names not known then are left out of the comparison.
+    for (auto it = read.begin(); same_load && it != read.end(); ++it) {
+        const auto entry = s.entries.find(it->first);
+        if (entry == s.entries.end() || !entry->second.known)
+            continue;
+        same_load = entry->second.present == it->second.has_value() &&
+                    (!it->second || entry->second.data == *it->second);
+    }
     s.read_once = true;
     s.last_read_container = container;
-    s.last_read = found;
     s.last_read_at = now_ms;
     if (same_load)
         return false;
-    if (s.wrote && !found.empty() && found == s.last_written &&
-        now_ms - s.last_written_at < own_write_ms)
-        return false;
     ++s.generation;
+    s.set_since_read = false;
     for (auto& [name, entry] : s.entries) {
-        const auto it = found.find(name);
-        entry.known = true;
-        entry.present = it != found.end();
-        entry.data = entry.present ? it->second : std::string{};
+        const auto it = read.find(name);
+        entry.known = it != read.end();
+        entry.present = entry.known && it->second.has_value();
+        entry.data = entry.present ? *it->second : std::string{};
     }
     return true;
 }
 
-void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase,
-              std::uint64_t now_ms)
+void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase)
 {
     State& s = state();
     std::lock_guard lock(s.mutex);
@@ -170,9 +172,6 @@ void to_write(std::map<std::string, std::string>& write, std::vector<std::string
         else if (entry.known)
             erase.push_back(name);
     }
-    s.wrote = true;
-    s.last_written = write;
-    s.last_written_at = now_ms;
 }
 
 void reset()
@@ -183,11 +182,8 @@ void reset()
     s.generation = 0u;
     s.read_once = false;
     s.last_read_container.clear();
-    s.last_read.clear();
     s.last_read_at = 0u;
-    s.wrote = false;
-    s.last_written.clear();
-    s.last_written_at = 0u;
+    s.set_since_read = false;
 }
 
 } // namespace save_blob_state
@@ -215,6 +211,7 @@ constexpr std::size_t slot_delete_blob = 0xD0u / 8u;
 constexpr std::size_t slot_submit_async = 0xE0u / 8u;
 
 constexpr char data_blob[] = "Save Game Data";
+constexpr HR blob_not_found = static_cast<HR>(0x80830008u); // E_GS_BLOB_NOT_FOUND
 constexpr char story_prefix[] = "SARC";
 
 using CreateContainerFn = HR(__stdcall*)(void*, void*, const char*, void**);
@@ -286,31 +283,43 @@ bool reads_data(const char* const* names, std::uint32_t count)
 
 // Reads the blob of every name asked for from the container the title just
 // read a story save from (one read per name, as the title reads its own).
+// Only "not found" means the save has none; a name whose read failed is left
+// out, so its blob in the save is neither written nor deleted.
 void on_story_read(void* self, void* container, const std::string& name, const char* how,
                    void* caller)
 {
-    std::map<std::string, std::string> found;
+    save_blob_state::SaveBlobRead read;
+    std::size_t found = 0u;
     std::vector<std::uint8_t> buffer(save_blob_max_bytes + 256u);
     for (const auto& [blob, known] : save_blob_state::names()) {
         (void)known;
         const char* names[] = {blob.c_str()};
         std::uint32_t count = 1u;
         const HR hr = g_read_blobs(self, container, names, &count, buffer.size(), buffer.data());
-        if (hr < 0 || count != 1u)
+        if (hr == blob_not_found) {
+            read.emplace(blob, std::nullopt);
             continue;
+        }
         // The public API's blob entry: name, size (u32) at +8, data at +16.
         std::uint32_t size = 0u;
         const std::uint8_t* at = nullptr;
-        std::memcpy(&size, buffer.data() + 8u, sizeof(size));
-        std::memcpy(&at, buffer.data() + 16u, sizeof(at));
-        if (at && size <= save_blob_max_bytes)
-            found[blob].assign(reinterpret_cast<const char*>(at), size);
+        if (hr >= 0 && count == 1u) {
+            std::memcpy(&size, buffer.data() + 8u, sizeof(size));
+            std::memcpy(&at, buffer.data() + 16u, sizeof(at));
+        }
+        if (!at || size > save_blob_max_bytes) {
+            logf(true, "save blob: %s not read from %s (hr 0x%08lX, %u bytes), kept as it is",
+                 blob.c_str(), name.c_str(), static_cast<unsigned long>(hr), size);
+            continue;
+        }
+        read.emplace(blob, std::string(reinterpret_cast<const char*>(at), size));
+        ++found;
     }
     const auto from = reinterpret_cast<std::uint64_t>(caller);
-    const bool fresh = save_blob_state::loaded(name, found, GetTickCount64());
+    const bool fresh = save_blob_state::loaded(name, read, GetTickCount64());
     logf(false, "save blob: %s read by the title (%s, caller +0x%llX): %zu of ours, %s", name.c_str(),
          how, static_cast<unsigned long long>(from >= g_image_base ? from - g_image_base : from),
-         found.size(), fresh ? "new generation" : "same load or our own write");
+         found, fresh ? "new generation" : "same load");
 }
 
 HR __stdcall create_container(void* self, void* provider, const char* name, void** out)
@@ -390,7 +399,9 @@ HR __stdcall submit_async(void* self, void* update, void* block)
     if (is_story(name)) {
         std::map<std::string, std::string> write;
         std::vector<std::string> erase;
-        save_blob_state::to_write(write, erase, GetTickCount64());
+        save_blob_state::to_write(write, erase);
+        // A failed write or delete leaves that save's blob as it was; the
+        // title's own save goes on regardless.
         for (const auto& [blob, data] : write) {
             const HR hr = g_write_blob(self, update, blob.c_str(),
                                        reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
@@ -399,7 +410,7 @@ HR __stdcall submit_async(void* self, void* update, void* block)
         }
         for (const auto& blob : erase) {
             const HR hr = g_delete_blob(self, update, blob.c_str());
-            logf(false, "save blob: %s removed from %s (hr 0x%08lX)", blob.c_str(), name.c_str(),
+            logf(hr < 0, "save blob: %s removed from %s (hr 0x%08lX)", blob.c_str(), name.c_str(),
                  static_cast<unsigned long>(hr));
         }
     }
