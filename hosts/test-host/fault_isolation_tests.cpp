@@ -194,6 +194,44 @@ vise_status_t VISE_CALL script_fault_plugin_init(const vise_host_api_v1* host,
     return api.register_script(faulting_script_callback, nullptr, &h);
 }
 
+// Script A frees its own slot, registers B into it, then faults: the fault must
+// still quarantine the plugin even though A's slot now belongs to B.
+const vise_host_api_v1* g_reuse_host = nullptr;
+vise_handle_t g_reuse_self{};
+
+void VISE_CALL reuse_waiting_script(void*)
+{
+    const vise::Host api(g_reuse_host);
+    while (api.script_wait(1000.0) == VISE_OK) {
+    }
+}
+
+void VISE_CALL reuse_faulting_script(void*)
+{
+    const vise::Host api(g_reuse_host);
+    vise_handle_t b{};
+    if (api.unregister_script(g_reuse_self) != VISE_OK ||
+        api.register_script(reuse_waiting_script, nullptr, &b) != VISE_OK ||
+        b.id != g_reuse_self.id) {
+        return;
+    }
+    trigger_bad_read_at(0x64u);
+}
+
+vise_status_t VISE_CALL script_reuse_fault_plugin_init(const vise_host_api_v1* host,
+                                                       vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "script-reuse-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    g_reuse_host = host;
+    return api.register_script(reuse_faulting_script, nullptr, &g_reuse_self);
+}
+
 void VISE_CALL faulting_hud_callback(void*, const vise_draw_api_v1*)
 {
     trigger_bad_read_at(0x58u);
@@ -324,6 +362,19 @@ int test_fault_during_ui_and_shutdown()
         !has_error_log(logs, "plugin script fiber faulted: EXCEPTION_ACCESS_VIOLATION",
                        "reading 0x0000000000000054", "+0x")) {
         return fail("script fiber fault isolation did not quarantine cleanly");
+    }
+
+    Core::Plugin script_reuse_fault_plugin(core);
+    if (script_reuse_fault_plugin.start(script_reuse_fault_plugin_init, nullptr) != VISE_OK ||
+        core.script_count() != 1u) {
+        return fail("script-reuse-fault-inline did not start cleanly");
+    }
+    if (core.dispatch(0.016) != VISE_OK || !script_reuse_fault_plugin.faulted() ||
+        script_reuse_fault_plugin.info() != nullptr || core.script_count() != 0u ||
+        script_reuse_fault_plugin.last_fault().fault_addr != 0x64u ||
+        !has_error_log(logs, "plugin script fiber faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000064", "+0x")) {
+        return fail("script fault after slot reuse did not quarantine the plugin");
     }
 
     Core::Plugin hud_fault_plugin(core);

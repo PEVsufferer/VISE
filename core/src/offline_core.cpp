@@ -404,12 +404,18 @@ void Core::clear(Plugin& owner) noexcept
 void Core::script_fiber_trampoline(void* slot_ptr)
 {
     auto& slot = *static_cast<ScriptSlot*>(slot_ptr);
+    Core* const core = slot.core;
+    Plugin* const owner = slot.owner;
     const uint32_t generation = slot.generation;
     ScriptInvokeContext invoke_ctx{slot.callback, slot.user};
     const auto report = vise::core::invoke_guarded(invoke_script_thunk, &invoke_ctx);
-    // The script unregistered itself and the slot may now hold another script.
-    if (slot.generation != generation || !slot.owner)
+    // The script unregistered itself and the slot may now hold another script:
+    // leave that slot alone, but still charge a fault to this script's plugin.
+    if (slot.generation != generation || !slot.owner) {
+        if (report.faulted)
+            core->record_async_fault(owner, "plugin script fiber faulted: ", report);
         return;
+    }
     if (report.faulted) {
         slot.faulted = true;
         slot.fault_report = report;
@@ -994,6 +1000,8 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
                 erase_script(slot, false);
             }
         }
+        // Faults from scripts that had already left their slot (see script_fiber_trampoline).
+        drain_async_faults();
 
         if (!deferred_fiber_stops_.empty()) {
             auto stops = std::move(deferred_fiber_stops_);

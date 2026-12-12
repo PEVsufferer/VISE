@@ -2149,7 +2149,13 @@ bool drain_one(bool key)
         plugin.stop();
         stopped = true;
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // stop() erases the slot before it waits for the callback (clear() would only do so
+    // after shutdown), so an empty count means stop() has reached the drain.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto drained = [&] { return (key ? core.key_count() : core.hud_count()) == 0u; };
+    while (!drained() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool reached_drain = drained();
     const bool early_shutdown = state.shutdown_ran.load();
     const bool early_stop = stopped.load();
     {
@@ -2161,7 +2167,7 @@ bool drain_one(bool key)
     stopper.join();
     g_drain = nullptr;
 
-    CHECK(!early_shutdown && !early_stop);
+    CHECK(reached_drain && !early_shutdown && !early_stop);
     CHECK(!state.shutdown_seen_in_callback);
     CHECK(state.shutdown_ran.load() && stopped.load());
     CHECK((key ? core.key_count() : core.hud_count()) == 0u);
