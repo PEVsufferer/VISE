@@ -1,6 +1,7 @@
 #include "overlay_dx12.hpp"
 
 #include "input_nav.hpp"
+#include "menu_settings.hpp"
 #include "menu_ui.hpp"
 
 #include <vise/dx12_imgui_overlay.hpp>
@@ -666,9 +667,9 @@ void OverlayDx12::render() {
     static HostKeyIatGuard host_keys;
     g_host_keys.store(&host_keys, std::memory_order_release);
     host_keys.update(menu_open, menu_open && ui_->is_filter_active());
-    const int toggle_vk = cfg.toggle_vk > 0 ? cfg.toggle_vk : VK_F4;
+    const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
     const bool alt_down = key_down(VK_MENU);
-    if (keys.toggle.poll(!alt_down && (key_down(toggle_vk) || key_down(VK_INSERT)), now_ms, 0)) {
+    if (keys.toggle.poll(!alt_down && (key_down(toggle_keys[0]) || key_down(toggle_keys[1])), now_ms, 0)) {
         ui_->toggle_open();
     }
 
@@ -701,7 +702,7 @@ void OverlayDx12::render() {
         if (keys.page_down.poll(key_down(VK_NEXT), now_ms, 140)) {
             ui_->nav_page_down();
         }
-        if (keys.home.poll(key_down(VK_HOME), now_ms, 0)) {
+        if (keys.home.poll(menu_home_key_is_free(cfg.toggle_vk) && key_down(VK_HOME), now_ms, 0)) {
             ui_->nav_home();
         }
         if (keys.end.poll(key_down(VK_END), now_ms, 0)) {

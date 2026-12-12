@@ -11300,6 +11300,24 @@ void test_world_poi_and_scenario_catalogs() {
     CHECK(sit_scens.rows.size() == scen_counts["scen_cat_sit"] + 1u);
 }
 
+// Insert is a second key for the default F4 only, and Home is not also
+// "jump to top" when it is the key that opens the menu.
+void test_toggle_keys_do_not_collide() {
+    using vise_menu::menu_home_key_is_free;
+    using vise_menu::menu_toggle_key_label;
+    using vise_menu::menu_toggle_keys;
+    CHECK((menu_toggle_keys(0x73) == std::array<int, 2>{0x73, 0x2D}));
+    CHECK((menu_toggle_keys(0) == std::array<int, 2>{0x73, 0x2D}));
+    CHECK((menu_toggle_keys(0x74) == std::array<int, 2>{0x74, 0x74}));
+    CHECK((menu_toggle_keys(0x24) == std::array<int, 2>{0x24, 0x24}));
+    CHECK(!menu_home_key_is_free(0x24));
+    CHECK(menu_home_key_is_free(0x73));
+    CHECK(menu_toggle_key_label(0x73) == "F4 or Insert");
+    CHECK(menu_toggle_key_label(0x2D) == "Insert");
+    CHECK(menu_toggle_key_label(0x74) == "F5");
+    CHECK(menu_toggle_key_label(0x24) == "Home");
+}
+
 void test_menu_layout_scales_with_ui_scale_and_resolution() {
     using vise_menu::compute_menu_layout;
     vise_menu::MenuSettings s{};
@@ -11394,6 +11412,7 @@ int main() {
     test_vehicle_cannon_spawn_and_abi();
     test_fast_run_scripted_multiplier();
     test_world_poi_and_scenario_catalogs();
+    test_toggle_keys_do_not_collide();
     test_menu_layout_scales_with_ui_scale_and_resolution();
 
     if (g_failures != 0) {

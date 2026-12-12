@@ -1,6 +1,7 @@
 #include "overlay_d3d11.hpp"
 
 #include "input_nav.hpp"
+#include "menu_settings.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -733,9 +734,9 @@ struct InputPoller {
         }
 
         const MenuSettings cfg = ui->settings();
-        const int toggle_vk = cfg.toggle_vk > 0 ? cfg.toggle_vk : VK_F4;
+        const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
         const bool alt_down = vk_down(VK_MENU);
-        const bool toggle_pressed = !alt_down && (vk_down(toggle_vk) || vk_down(VK_INSERT));
+        const bool toggle_pressed = !alt_down && (vk_down(toggle_keys[0]) || vk_down(toggle_keys[1]));
         if (toggle.poll(toggle_pressed, now_ms, false)) {
             last_input_was_gamepad = false;
             ui->toggle_open();
@@ -865,7 +866,7 @@ struct InputPoller {
             last_input_was_gamepad = false;
             run_noexcept_action("kbd.page_down", [&]() { ui->nav_page_down(); });
         }
-        if (home.poll(vk_down(VK_HOME), now_ms, false)) {
+        if (home.poll(menu_home_key_is_free(cfg.toggle_vk) && vk_down(VK_HOME), now_ms, false)) {
             last_input_was_gamepad = false;
             run_noexcept_action("kbd.home", [&]() { ui->nav_home(); });
         }
