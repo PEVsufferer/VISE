@@ -415,8 +415,16 @@ struct NativeMnkRunnerProbe {
     }
     for (const char* runner : {"vodka", "dilih", "jaxe", "gimzzy", "minixs", "darner",
                                "victory", "oceandrive", "vice", "scarlett"}) {
-        if (stem == runner) {
+        const std::string_view token(runner);
+        if (stem == token) {
             return runner;
+        }
+        if (stem.size() > token.size() && stem.starts_with(token)) {
+            const char sep = stem[token.size()];
+            if (sep == '-' || sep == '_' || sep == '.' || sep == ' ' ||
+                (sep >= '0' && sep <= '9')) {
+                return runner;
+            }
         }
     }
     for (const char* family : {"thanos", "kittygasm", "larp"}) {

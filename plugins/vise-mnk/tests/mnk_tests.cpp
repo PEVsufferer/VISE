@@ -1016,9 +1016,11 @@ void test_native_mnk_runner_auto_standby() {
         true, NativeMnkRunnerProbe{"larp.exe", true, true}, &reason));
     EXPECT(reason != nullptr);
 
-    for (const char* exe : {"vodka.exe", "DILIH.EXE", "jaxe.exe", "gimzzy.exe", "minixs.exe",
-                            "darner.exe", "victory.exe", "oceandrive.exe", "vice.exe",
-                            "scarlett.exe", "thanoslarp.exe", "kittygasm.exe", "CNF-KittyGasm.exe"}) {
+    for (const char* exe : {"vodka.exe", "vodka-0.6.3.exe", "DILIH.EXE", "dilih_v2.exe",
+                            "jaxe.exe", "jaxe-cli.exe", "gimzzy.exe", "gimzzy-v3.exe",
+                            "minixs.exe", "darner.exe", "victory.exe", "oceandrive.exe",
+                            "vice.exe", "scarlett.exe", "thanoslarp.exe", "kittygasm.exe",
+                            "CNF-KittyGasm.exe"}) {
         const NativeMnkRunnerProbe probe{exe, false, false};
         EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, probe, &reason));
         EXPECT(reason != nullptr);
