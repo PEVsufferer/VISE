@@ -1,3 +1,4 @@
+#include <csignal>
 #include <vise/ped_spawn.hpp>
 
 namespace {
@@ -24,11 +25,14 @@ void release(void* holder, void*)
         ++releases;
 }
 
-volatile std::uintptr_t fault_addr = 0u; // read at run time, so no compiler sees the null write
-
 void release_faults(void*, void*)
 {
+#if defined(_WIN32)
+    volatile std::uintptr_t fault_addr = 0x1000u;
     *reinterpret_cast<volatile int*>(fault_addr) = 1;
+#else
+    std::raise(SIGSEGV);
+#endif
 }
 
 bool spawn(PedSpawnNative& state)
