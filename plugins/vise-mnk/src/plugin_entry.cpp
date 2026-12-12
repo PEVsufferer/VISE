@@ -210,6 +210,15 @@ void persist_config(MnkRuntime& rt) {
     (void)vise_mnk::save_mnk_config(rt.config_path, cfg);
 }
 
+[[nodiscard]] bool has_xinput_physical_pad(const MnkRuntime& rt) noexcept {
+    for (uint32_t slot = 0u; slot < 4u; ++slot) {
+        if (rt.bridge.has_physical_pad(slot)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void log_sdl3_attached_once(MnkRuntime& rt) {
     if (!rt.sdl_bridge.available()) {
         return;
@@ -229,7 +238,7 @@ std::string format_menu_status_label(MnkRuntime& rt, const vise_mnk::MnkConfig& 
     const bool physical_pad =
         rt.xinput_physical_pad_detected.load(std::memory_order_acquire) ||
         rt.sdl_physical_pad_detected.load(std::memory_order_acquire) ||
-        rt.bridge.has_physical_pad(0u);
+        has_xinput_physical_pad(rt);
     const bool look = rt.mouse_look_desired.load(std::memory_order_acquire);
 
     std::string backend;
@@ -275,7 +284,7 @@ void log_status_snapshot(MnkRuntime& rt) {
         std::snprintf(sdl_desc, sizeof(sdl_desc), "standby");
     }
     const bool physical_pad =
-        rt.bridge.has_physical_pad(0u) ||
+        has_xinput_physical_pad(rt) ||
         rt.xinput_physical_pad_detected.load(std::memory_order_acquire) ||
         rt.sdl_physical_pad_detected.load(std::memory_order_acquire);
     char buf[512]{};
@@ -443,7 +452,7 @@ void poll_thread_main(MnkRuntime* rt) {
         }
 
         const vise_mnk::MnkConfig cfg = snapshot_config(*rt);
-        const bool xinput_physical_pad = rt->bridge.has_physical_pad(0u);
+        const bool xinput_physical_pad = has_xinput_physical_pad(*rt);
         rt->xinput_physical_pad_detected.store(xinput_physical_pad, std::memory_order_release);
         const bool physical_pad = xinput_physical_pad || sdl_physical_pad;
         // Check core ABI 1.2 menu_open first; also fall back to XInput suppress mask and
@@ -521,14 +530,24 @@ void poll_thread_main(MnkRuntime* rt) {
         if (!cfg.enabled || physical_pad) {
             set_raw_mouse_capture(false);
             mapper.reset();
-            // Stay plugged in, at rest: unplugging the game's only controller pauses it with
-            // "controller disconnected". The bridges unplug at shutdown (below).
-            if (const auto rest = vise_mnk::idle_virtual_pad(virtual_pad_active); rest && rt->bridge.available()) {
-                rt->bridge.set_virtual_pad(&*rest, true);
-            }
-            if (const auto rest = vise_mnk::idle_virtual_pad(sdl_virtual_pad_active);
-                rest && rt->sdl_bridge.available()) {
-                rt->sdl_bridge.set_virtual_pad(&*rest, true);
+            if (physical_pad || rt->native_mnk_runner_detected) {
+                if (virtual_pad_active) {
+                    rt->bridge.set_virtual_pad(nullptr, false);
+                    virtual_pad_active = false;
+                }
+                if (sdl_virtual_pad_active) {
+                    rt->sdl_bridge.set_virtual_pad(nullptr, false);
+                    sdl_virtual_pad_active = false;
+                }
+            } else {
+                // Keep the only controller connected at rest to avoid the game's disconnect prompt.
+                if (const auto rest = vise_mnk::idle_virtual_pad(virtual_pad_active); rest && rt->bridge.available()) {
+                    rt->bridge.set_virtual_pad(&*rest, true);
+                }
+                if (const auto rest = vise_mnk::idle_virtual_pad(sdl_virtual_pad_active);
+                    rest && rt->sdl_bridge.available()) {
+                    rt->sdl_bridge.set_virtual_pad(&*rest, true);
+                }
             }
             continue;
         }
@@ -1239,7 +1258,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             has_controls_ini,
         };
         const char* native_reason = nullptr;
-        if (vise_mnk::should_auto_standby_for_native_runner(enabled_explicit, runner_probe, &native_reason)) {
+        if (vise_mnk::should_auto_standby_for_native_runner(
+                enabled_explicit && rt->config.enabled, runner_probe, &native_reason)) {
             rt->config.enabled = false;
             rt->config.mouse_look_on_start = false;
             rt->native_mnk_runner_detected = true;
@@ -1253,6 +1273,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->config.enabled && rt->config.mouse_look_on_start,
             std::memory_order_release);
 
+        const bool native_standby = !rt->config.enabled && rt->native_mnk_runner_detected;
+        if (native_standby) {
+            const std::string runner = host_exe_name.empty() ? "unknown executable" : host_exe_name;
+            log_msg(rt->host, VISE_LOG_INFO,
+                    "[vise-mnk] standby: " + runner + " provides native mouse and keyboard (" +
+                    rt->native_mnk_runner_reason + "). Set enabled=1 in vise-mnk.ini to opt in.");
+        }
+
         const bool bridge_ok = rt->bridge.attach();
         const bool sdl_ok = rt->sdl_bridge.try_attach();
         if (bridge_ok || sdl_ok) {
@@ -1260,30 +1288,21 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             start_poll_thread(*rt);
 #endif
             log_sdl3_attached_once(*rt);
-            if (!rt->config.enabled && rt->native_mnk_runner_detected) {
-                char buf[360]{};
-                std::snprintf(
-                    buf,
-                    sizeof(buf),
-                    "[vise-mnk] native runner MnK detected (%s); starting in standby (disabled, "
-                    "zero Raw Input hook) — enable in vise-menu > Extensions or set enabled=1 in vise-mnk.ini",
-                    rt->native_mnk_runner_reason ? rt->native_mnk_runner_reason : "native runner");
-                log_msg(rt->host, VISE_LOG_INFO, buf);
-            } else {
-                char buf[360]{};
-                std::snprintf(
-                    buf,
-                    sizeof(buf),
-                    "[vise-mnk] active: universal PC MnK -> virtual XInput/SDL3 gamepad "
-                    "(enabled=%s, sens=%.2f, aim_mult=%.2f, dz=%.2f, invert_y=%s, F2=Mouse Look, X=Xbox X QTE fix)",
-                    rt->config.enabled ? "on" : "off",
-                    static_cast<double>(rt->config.sensitivity),
-                    static_cast<double>(rt->config.aim_sens_mult),
-                    static_cast<double>(rt->config.deadzone_comp),
-                    rt->config.invert_y ? "on" : "off");
-                log_msg(rt->host, VISE_LOG_INFO, buf);
-            }
-        } else {
+        }
+        if ((bridge_ok || sdl_ok) && !native_standby) {
+            char buf[360]{};
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "[vise-mnk] active: universal PC MnK -> virtual XInput/SDL3 gamepad "
+                "(enabled=%s, sens=%.2f, aim_mult=%.2f, dz=%.2f, invert_y=%s, F2=Mouse Look, X=Xbox X QTE fix)",
+                rt->config.enabled ? "on" : "off",
+                static_cast<double>(rt->config.sensitivity),
+                static_cast<double>(rt->config.aim_sens_mult),
+                static_cast<double>(rt->config.deadzone_comp),
+                rt->config.invert_y ? "on" : "off");
+            log_msg(rt->host, VISE_LOG_INFO, buf);
+        } else if (!native_standby) {
             log_msg(rt->host, VISE_LOG_INFO,
                     "[vise-mnk] xinput1_4 virtual pad bridge not present (standby mode)");
         }

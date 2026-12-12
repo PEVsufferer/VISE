@@ -87,6 +87,52 @@ void test_input_nav() {
     CHECK(!should_suppress_game_vk(0x26u, /*menu_open=*/false, /*filter_active=*/false));
 }
 
+void test_cash_adjustments() {
+    using namespace vise_menu::scarlett;
+    const auto near_cap = plan_cash_adjustment(CashBucket::Wallet, 999'500, 1000, false);
+    CHECK(near_cap.target == kSafeWalletBalance && near_cap.native_delta == 500 && near_cap.limited);
+    const auto at_cap = plan_cash_adjustment(CashBucket::Wallet, kSafeWalletBalance, INT64_MAX, false);
+    CHECK(at_cap.target == kSafeWalletBalance && at_cap.native_delta == 0 && at_cap.limited);
+    const auto below_zero = plan_cash_adjustment(CashBucket::Wallet, 500, INT64_MIN, false);
+    CHECK(below_zero.target == 0 && below_zero.native_delta == -500 && below_zero.limited);
+    const auto over_cap = plan_cash_adjustment(CashBucket::Wallet, 10'000'000, -1000, false);
+    CHECK(over_cap.target == 999'000 && over_cap.native_delta == -9'001'000 && over_cap.limited);
+    const auto safe_set = plan_cash_adjustment(CashBucket::Wallet, INT64_MAX, 10'000, true);
+    CHECK(safe_set.target == 10'000 && safe_set.native_delta == 10'000 - kMaxCashBalance);
+    const auto set_up = plan_cash_adjustment(CashBucket::Wallet, 1'000, 100'000, true);
+    CHECK(set_up.native_delta == 99'000 && !set_up.limited);
+    const auto bank = plan_cash_adjustment(CashBucket::Bank, 2'000'000, 1000, false);
+    CHECK(bank.target == 2'001'000 && bank.native_delta == 1000 && !bank.limited);
+}
+
+void test_fast_run_reset_settings() {
+    using namespace vise_menu;
+    CHECK(fast_run_needs_reset(1.0f, true, false));
+    CHECK(fast_run_needs_reset(1.0f, false, true));
+    CHECK(!fast_run_needs_reset(1.0f, false, false));
+    CHECK(!fast_run_needs_reset(3.0f, true, false));
+    CHECK(sanitize_fast_run_multiplier(1.005f) == 1.0f);
+    CHECK(sanitize_fast_run_multiplier(3.5f) == 3.0f);
+    CHECK(sanitize_fast_run_multiplier(std::numeric_limits<float>::quiet_NaN()) == 1.0f);
+
+    ScopedTempDir tmp("fast_run");
+    const auto path = tmp.path / "vise-menu-settings.json";
+    MenuSettingsStore store(path);
+    MenuProfileData profile{};
+    profile.prefs.fast_run_mult = 3.0f;
+    store.set_data(profile);
+    CHECK(store.save());
+    profile.prefs.fast_run_mult = 1.005f;
+    profile.prefs.infinite_focus = true;
+    store.set_data(profile);
+    CHECK(store.save());
+    MenuSettingsStore reloaded(path);
+    CHECK(reloaded.load());
+    CHECK(reloaded.data().prefs.fast_run_mult == 1.0f);
+    CHECK(reloaded.data().prefs.infinite_focus);
+    CHECK(!MenuProfileData{}.prefs.infinite_focus);
+}
+
 void test_menu_settings() {
     using namespace vise_menu;
 
@@ -2051,6 +2097,8 @@ int main() {
     test_float_step_decimals();
     test_input_nav();
     test_menu_settings();
+    test_cash_adjustments();
+    test_fast_run_reset_settings();
     test_vehicle_favorites();
     test_luau_script_manager();
     test_leonida_landmarks();

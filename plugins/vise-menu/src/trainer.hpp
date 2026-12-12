@@ -458,6 +458,7 @@ public:
 
     // Must run strictly on VISE's game script thread.
     void on_script_tick(double dt_seconds);
+    void warn_if_waiting_for_script();
 
     // Restores temporary player/entity/world states cleanly on unload.
     void shutdown_restore();
@@ -676,6 +677,7 @@ private:
         bool super_jump = false;
         float fast_run_mult = 1.0f;
         bool infinite_stamina = false;
+        bool infinite_focus = false;
         bool never_drown = false;
         bool infinite_breath = false;
         bool noclip = false;
@@ -853,7 +855,7 @@ private:
         int first_person_mode = 0; // 0 = Native (1.0.2.1 Engine), 1 = Scripted Eye Cam
         bool first_person_in_vehicles = false;
         float first_person_fov = 75.0f;
-        float first_person_head_forward = 0.16f;
+        float first_person_head_forward = 0.24f;
         float first_person_head_height = 0.06f;
     };
 
@@ -1141,6 +1143,7 @@ private:
     ClearAreaResult clear_area_entities(ClearAreaMode mode, float radius, bool silent = false);
     void apply_world_tick(double dt);
     void apply_wanted_tick(vise::NativeHandle ped);
+    [[nodiscard]] bool apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset);
     void apply_vehicle_tick(vise::NativeHandle ped, double dt);
     void apply_weapon_tick(vise::NativeHandle ped, double dt);
     void apply_carry_tick(vise::NativeHandle ped, double dt);
@@ -1436,6 +1439,8 @@ private:
     bool prev_hk_firstperson_down_ = false;
     uint32_t last_proofs_mask_ = 0u;
     float last_fast_run_mult_ = 1.0f;
+    std::atomic<bool> fast_run_reset_pending_{true};
+    double focus_refresh_timer_ = 0.0;
     fast_run::FastRunEngine fast_run_engine_{};
     float last_veh_density_cap_ = 1.0f;
     std::optional<int32_t> orig_ms_per_game_minute_;
@@ -1450,6 +1455,10 @@ private:
     double veh_rainbow_timer_ = 0.0;
     std::size_t veh_rainbow_index_ = 0u;
     std::vector<scarlett::PaintModItem> cached_paint_catalog_;
+    std::vector<scarlett::PaintModItem> vehicle_paint_catalog_;
+    vise::NativeHandle paint_catalog_vehicle_{};
+    double next_paint_catalog_scan_ = 0.0;
+    double next_vehicle_paint_scan_ = 0.0;
     double breath_timer_ = 0.0;
     double time_scale_timer_ = 0.0;
     double hud_clock_timer_ = 15.0;
@@ -1486,6 +1495,8 @@ private:
     bool prev_first_person_ = false;
     bool fp_using_script_cam_ = false;
     float last_fp_fov_ = 75.0f;
+    vise::Vec3 last_fp_pos_{};
+    vise::Vec3 last_fp_rot_{};
     double fp_clock_sec_ = 0.0;
     double keep_area_clear_timer_ = 0.0;
     CarryRuntime carry_rt_{};
@@ -1533,6 +1544,9 @@ private:
     bool crash_guard_active_ = false;
     std::atomic<bool> shutting_down_{false};
     std::atomic<bool> menu_open_{false};
+    std::atomic<uint64_t> script_tick_count_{0};
+    std::atomic<std::chrono::steady_clock::time_point> last_script_tick_{};
+    std::atomic<bool> warned_waiting_for_script_{false};
     std::atomic<bool> menu_search_active_{false};
     bool menu_control_suppressed_ = false;
 

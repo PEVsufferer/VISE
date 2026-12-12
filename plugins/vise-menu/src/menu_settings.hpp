@@ -134,6 +134,19 @@ struct CustomBookmark {
     float heading_rad = 0.0f;
 };
 
+inline constexpr float kNormalRunSpeed = 1.0f;
+
+[[nodiscard]] inline float sanitize_fast_run_multiplier(float value) noexcept {
+    return std::isfinite(value) && value > kNormalRunSpeed + 0.01f
+        ? std::min(value, 3.0f)
+        : kNormalRunSpeed;
+}
+
+[[nodiscard]] inline bool fast_run_needs_reset(float requested, bool reset_pending,
+                                               bool override_active) noexcept {
+    return override_active || (reset_pending && sanitize_fast_run_multiplier(requested) == kNormalRunSpeed);
+}
+
 struct TrainerPreferences {
     bool speedometer_enabled = false;
     bool speed_use_mph = false; // false = KM/H, true = MPH
@@ -147,6 +160,7 @@ struct TrainerPreferences {
     bool godmode = false;
     bool never_wanted = false;
     bool infinite_ammo = false;
+    bool infinite_focus = false;
     bool vehicle_godmode = false;
     bool seatbelt = false;
     int noclip_hotkey_vk = 0;      // 0 = Off (opt-in)
@@ -201,9 +215,7 @@ struct MenuProfileData {
 }
 
 [[nodiscard]] inline TrainerPreferences sanitize_trainer_prefs(TrainerPreferences p) noexcept {
-    p.fast_run_mult = std::isfinite(p.fast_run_mult)
-        ? std::clamp(p.fast_run_mult, 1.0f, 3.0f)
-        : 1.0f;
+    p.fast_run_mult = sanitize_fast_run_multiplier(p.fast_run_mult);
     p.boost_speed = std::isfinite(p.boost_speed)
         ? std::clamp(p.boost_speed, 30.0f, 150.0f)
         : 70.0f;
@@ -880,6 +892,7 @@ public:
                       "    \"godmode\": %s,\n"
                       "    \"never_wanted\": %s,\n"
                       "    \"infinite_ammo\": %s,\n"
+                      "    \"infinite_focus\": %s,\n"
                       "    \"vehicle_godmode\": %s,\n"
                       "    \"seatbelt\": %s,\n"
                       "    \"noclip_hotkey_vk\": %d,\n"
@@ -900,6 +913,7 @@ public:
                       pr.godmode ? "true" : "false",
                       pr.never_wanted ? "true" : "false",
                       pr.infinite_ammo ? "true" : "false",
+                      pr.infinite_focus ? "true" : "false",
                       pr.vehicle_godmode ? "true" : "false",
                       pr.seatbelt ? "true" : "false",
                       pr.noclip_hotkey_vk,
@@ -1062,6 +1076,9 @@ public:
             }
             if (menu_settings_detail::find_json_bool(tuning_obj, "never_wanted", bval)) {
                 parsed.prefs.never_wanted = bval;
+            }
+            if (menu_settings_detail::find_json_bool(tuning_obj, "infinite_focus", bval)) {
+                parsed.prefs.infinite_focus = bval;
             }
             if (menu_settings_detail::find_json_bool(tuning_obj, "infinite_ammo", bval)) {
                 parsed.prefs.infinite_ammo = bval;

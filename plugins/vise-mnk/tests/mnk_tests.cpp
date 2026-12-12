@@ -1016,6 +1016,18 @@ void test_native_mnk_runner_auto_standby() {
         true, NativeMnkRunnerProbe{"larp.exe", true, true}, &reason));
     EXPECT(reason != nullptr);
 
+    for (const char* exe : {"vodka.exe", "DILIH.EXE", "jaxe.exe", "gimzzy.exe", "minixs.exe",
+                            "darner.exe", "victory.exe", "oceandrive.exe", "vice.exe",
+                            "scarlett.exe", "thanoslarp.exe", "kittygasm.exe", "CNF-KittyGasm.exe"}) {
+        const NativeMnkRunnerProbe probe{exe, false, false};
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, probe, &reason));
+        EXPECT(reason != nullptr);
+        bool enabled_explicit = false;
+        const auto cfg = vise_mnk::parse_config_text("[vise-mnk]\nenabled = 1\n", &enabled_explicit);
+        EXPECT(cfg.enabled && enabled_explicit);
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(cfg.enabled && enabled_explicit, probe));
+    }
+
     // Non-native-MnK runners (Vesper, ReVIctory, offline test host) remain active by default.
     EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
         false, NativeMnkRunnerProbe{"vesper.exe", false, false}, &reason));

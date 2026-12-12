@@ -98,6 +98,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             return raw->trainer.build_page(menu_id);
         });
 
+        rt->ui.set_action_observer([raw = rt.get()] {
+            raw->trainer.warn_if_waiting_for_script();
+        });
+
         rt->trainer.set_toast_sink([raw = rt.get()](std::string msg) {
             std::lock_guard<std::mutex> lk(raw->ui_bridge_mutex);
             if (raw->pending_toasts.size() >= 8u) {

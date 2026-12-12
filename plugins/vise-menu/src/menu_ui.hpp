@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct ImDrawList;
@@ -206,7 +207,10 @@ struct MenuPage {
     bool searchable = false;
 };
 
+enum class ScriptTickStatus { Live, Waiting, Stalled };
+
 struct HudState {
+    ScriptTickStatus script_tick_status = ScriptTickStatus::Live;
     bool show_speedometer = false;
     bool use_mph = false;
     bool in_vehicle = false;
@@ -343,6 +347,8 @@ public:
     [[nodiscard]] const std::string& text_input_prompt() const noexcept { return text_input_prompt_; }
 
     // Rebuilds the current page rows from the trainer builder before drawing.
+    void set_action_observer(std::function<void()> observer) { action_observer_ = std::move(observer); }
+    [[nodiscard]] const char* script_status_banner(ScriptTickStatus status) const noexcept;
     void set_page_builder(std::function<MenuPage(const std::string& menu_id)> builder);
     void reset_to_root();
 
@@ -396,6 +402,17 @@ private:
     std::atomic<bool> page_dirty_{true};
     float page_refresh_accum_sec_ = 0.0f;
 
+    template <class Callback, class... Args>
+    void invoke_row_callback(const Callback& callback, Args&&... args) {
+        if (callback) {
+            try {
+                if (action_observer_) action_observer_();
+                callback(std::forward<Args>(args)...);
+            } catch (...) {}
+        }
+    }
+
+    std::function<void()> action_observer_;
     std::string toast_text_;
     double toast_remaining_sec_ = 0.0;
     MenuPanelBounds last_menu_bounds_{};
