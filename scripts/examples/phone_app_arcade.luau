@@ -6,6 +6,9 @@
 --   2. High-speed 60+ FPS streaming RGBA8 pixel framebuffer (`vise.ui.canvas_*`)
 --      running a live animated plasma + bouncing sprite directly inside the phone.
 --
+-- Requires `enable_overlay = true` in vise.ini (it is false by default).
+-- Without it nothing is drawn.
+--
 -- Controls:
 --   F9          Toggle app open/closed (or re-install if previously uninstalled)
 --   UP / DOWN   Navigate launcher rows (or move paddle in Arcade mode)
@@ -27,6 +30,10 @@ local speed_idx = if type(vise.storage.get("speed_idx")) == "number"
     else 1
 local installed = vise.storage.get("uninstalled") ~= true
 
+if not vise.ui.available() then
+    vise.log("Vice Arcade: nothing will be drawn; set enable_overlay = true in vise.ini")
+end
+
 local canvas = PhoneApp.create_canvas(CANVAS_W, CANVAS_H)
 
 local sim_time = 0.0
@@ -42,7 +49,9 @@ local function unregister_grid_app()
     phone_app_id = nil
 end
 
-local app = PhoneApp.create_app({
+-- Declared first so the callbacks below can refer to it.
+local app: PhoneApp.AppInstance
+app = PhoneApp.create_app({
     id = "vice_arcade",
     title = "Vice Arcade",
     subtitle = "Live Canvas + Phone App Demo",
@@ -122,11 +131,12 @@ local function render_arcade_frame(dt: number)
 
     local buf = canvas.pixels
     local t = sim_time * 2.2
-    for py = 0, CANVAS_H - 1 do
+    -- Plasma in 2x2 blocks: one loop step per pixel would exceed the execution budget.
+    for py = 0, CANVAS_H - 1, 2 do
         local fy = py / CANVAS_H
         local row_base = py * CANVAS_W
         local wave_y = math.sin(fy * 6.0 + t)
-        for px = 0, CANVAS_W - 1 do
+        for px = 0, CANVAS_W - 1, 2 do
             local fx = px / CANVAS_W
             local wave = math.sin(fx * 6.0 + t * 0.8) + wave_y
             local r = math.floor(110 + 95 * math.sin(wave + 0.4))
@@ -139,7 +149,9 @@ local function render_arcade_frame(dt: number)
                 0xFF000000
             )
             buffer.writeu32(buf, (row_base + px) * 4, packed)
+            buffer.writeu32(buf, (row_base + px + 1) * 4, packed)
         end
+        buffer.copy(buf, (row_base + CANVAS_W) * 4, buf, row_base * 4, CANVAS_W * 4)
     end
 
     canvas:fill_rect(ball_x - 8, ball_y - 8, 16, 16, 255, 244, 140, 255)

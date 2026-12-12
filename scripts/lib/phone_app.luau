@@ -158,17 +158,24 @@ export type LiveCanvas = {
 local LiveCanvasMt = {}
 LiveCanvasMt.__index = LiveCanvasMt
 
+-- Fills `count` pixels from byte `offset` by doubling copies: one loop step per
+-- pixel would exceed the script's execution budget on large canvases.
+local function fill_span(buf: buffer, offset: number, count: number, packed: number)
+    buffer.writeu32(buf, offset, packed)
+    local done = 1
+    while done < count do
+        local n = math.min(done, count - done)
+        buffer.copy(buf, offset + done * 4, buf, offset, n * 4)
+        done += n
+    end
+end
+
 function LiveCanvasMt:is_valid(): boolean
     return self.id ~= nil
 end
 
 function LiveCanvasMt:clear(r: number, g: number, b: number, a: number?)
-    local packed = pack_rgba(r, g, b, a)
-    local total = self.width * self.height
-    local buf = self.pixels
-    for i = 0, total - 1 do
-        buffer.writeu32(buf, i * 4, packed)
-    end
+    fill_span(self.pixels, 0, self.width * self.height, pack_rgba(r, g, b, a))
 end
 
 function LiveCanvasMt:set_pixel(x: number, y: number, r: number, g: number, b: number, a: number?)
@@ -200,14 +207,12 @@ function LiveCanvasMt:fill_rect(
     if not (x1 > x0 and y1 > y0) then
         return
     end
-    local packed = pack_rgba(r, g, b, a)
     local buf = self.pixels
     local width = self.width
-    for py = y0, y1 - 1 do
-        local row_base = py * width
-        for px = x0, x1 - 1 do
-            buffer.writeu32(buf, (row_base + px) * 4, packed)
-        end
+    local first = (y0 * width + x0) * 4
+    fill_span(buf, first, x1 - x0, pack_rgba(r, g, b, a))
+    for py = y0 + 1, y1 - 1 do
+        buffer.copy(buf, (py * width + x0) * 4, buf, first, (x1 - x0) * 4)
     end
 end
 

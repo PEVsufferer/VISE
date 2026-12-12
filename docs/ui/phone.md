@@ -167,6 +167,7 @@ vise.on_tick(GameUI.update)
 `PhoneApp.create_app` and `PhoneApp.create_canvas` draw in a calibrated overlay
 rectangle. Native live drawing on the phone glass remains unavailable.
 
+**Requires `enable_overlay = true` in `vise.ini`.** It is `false` by default; without it `vise.ui.canvas_create` returns `nil`, `vise.ui.on_hud` callbacks never run and nothing is drawn. `vise.ui.available()` tells a script whether the overlay is there.
 
 - **Phone geometry & open state (`vise.gameui.phone`):**
   - `vise.gameui.phone.is_open()` returns `true` while the phone home object is registered (lock-free, safe from both `vise.on_tick` and `vise.ui.on_hud`).
@@ -182,4 +183,5 @@ rectangle. Native live drawing on the phone glass remains unavailable.
   - Native C++ `.asi` plugins can access the exact same bridge via `vise_core_get_ui_bridge(&bridge, sizeof(bridge))` (defined in `core/include/vise/core_runtime.h`).
 - **Luau Toolkit & Example:**
   - `local PhoneApp = require("phone_app")` (`scripts/lib/phone_app.luau`) provides `PhoneApp.screen_pixels()`, `PhoneApp.create_app(...)` (status bar, header, scrollable action/toggle/choice/uninstall rows, keyboard & gamepad navigation), and `PhoneApp.create_canvas(w, h)`.
+  - `canvas:clear` and `canvas:fill_rect` work at any canvas size. A loop of your own that writes every pixel does not: each callback has an [execution budget](../modding-guide.md) of 20,000 loop steps, so draw in blocks and copy rows with `buffer.copy`, as the example does.
   - See `scripts/examples/phone_app_arcade.luau` for a complete showcase combining a native-styled phone app launcher, in-app uninstall toggle, and a live 128x192 RGBA8 canvas mini-game clipped to the phone screen.
