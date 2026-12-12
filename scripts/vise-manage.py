@@ -1820,14 +1820,14 @@ def _install_rel(target_dir: Path, rel: str) -> str:
     return rel
 
 
-def _pre_vise_backup_path(target_dir: Path, source: Path, data: bytes) -> Path:
+def _pre_vise_backup_path(target_dir: Path, source: Path, digest: str) -> Path:
     """<source>.pre-vise.bak[-N]: the first name that is free or already holds data."""
     base = source.with_name(f"{source.name}.pre-vise.bak")
     candidate = base
     counter = 2
     while True:
         ensure_safe_write_target(target_dir, candidate)
-        if not candidate.exists() or (candidate.is_file() and candidate.read_bytes() == data):
+        if not candidate.exists() or (candidate.is_file() and sha256_file(candidate) == digest):
             return candidate
         candidate = base.with_name(f"{base.name}-{counter}")
         counter += 1
@@ -1932,7 +1932,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     installed = _read_installed_hashes(manifest_path)
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
-    backups: List[Tuple[Path, Path]] = []
+    backups: List[Tuple[Path, Path, str]] = []
 
     for rel, payload in sorted(selected.items()):
         if rel == "vise.ini":
@@ -1960,15 +1960,14 @@ def cmd_install(args: argparse.Namespace) -> int:
                 }
             )
             continue
-        # A script of unknown origin, or an xinput1_4.dll VISE did not write, may be the user's only copy.
-        foreign_proxy = (
-            platform == "windows"
-            and rel == "xinput1_4.dll"
-            and (rel not in installed or changed_since_install)
-        )
-        if foreign_proxy or (is_script and rel not in installed):
-            backup = _pre_vise_backup_path(target_dir, dest, dest.read_bytes())
-            backups.append((dest, backup))
+        # Preserve local builds and same-named third-party plugins. The incoming
+        # binaries still upgrade together so the core and plugins stay compatible.
+        is_binary = rel in (core_name, "xinput1_4.dll") or rel.lower().startswith("plugins/")
+        if (is_binary and (rel not in installed or changed_since_install)) or (
+            is_script and rel not in installed
+        ):
+            backup = _pre_vise_backup_path(target_dir, dest, current)
+            backups.append((dest, backup, current))
             actions.append(
                 {"action": "backup", "path": rel, "detail": f"existing {dest.name} -> {backup.name}"}
             )
@@ -2011,10 +2010,13 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not args.dry_run:
         for directory in sorted(directories):
             directory.mkdir(parents=True, exist_ok=True)
-        for source, backup in backups:
+        for source, backup, expected in backups:
+            ensure_safe_write_target(target_dir, backup)
             if not backup.exists():
                 with source.open("rb") as src, backup.open("xb") as dst:
                     shutil.copyfileobj(src, dst)
+            if sha256_file(backup) != expected or sha256_file(source) != expected:
+                raise CliError(f"File changed while backing up '{source}'. Retry the install.")
         if ini_backup_bytes is not None:
             ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"

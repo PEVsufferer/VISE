@@ -67,7 +67,8 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - `--force-config`: Overwrites an existing `vise.ini` while keeping `enable_overlay = false`. A `vise.ini` that differs from the new one is first copied to `vise.ini.bak-<YYYYmmdd-HHMMSS>`, and the install summary prints its path (`vise_ini_backup` in `--json`).
 - On Windows, an `xinput1_4.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `xinput1_4.dll.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.
 - A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.
-- A plugin or script in `.disabled/` stays disabled; its disabled copy is updated.
+- The CLI backs up local builds of the core and plugins before replacing them. A differing binary without an install record or with a changed hash gets a `.pre-vise.bak` copy beside it. Existing backups with different contents are numbered. Unmodified upgrades need no permanent copy.
+- A plugin or script in `.disabled/` stays disabled. The CLI updates the disabled copy and places any backup in that same folder.
 - Upgrading with the Windows proxy switched off updates `xinput1_4.dll.off` in place. The proxy stays off until you run `toggle --on`. The doctor checks disabled copies against their original manifest entries.
 - The CLI installs the UI kit atlas from `scripts/lib/`, UI kit example PNGs, and the GameUI demo images and sound under `scripts/examples/`. Edited pictures get the same protection as edited scripts.
 

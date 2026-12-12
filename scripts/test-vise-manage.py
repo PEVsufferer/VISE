@@ -2915,6 +2915,46 @@ local api = require( --[[ shared API ]] "api")
                     f"-- trainer {version}\n".encode(),
                 )
 
+    def test_install_preserves_local_plugin_and_core_builds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            plugins = target / "plugins"
+            plugins.mkdir(parents=True)
+            plugin = plugins / "vise-menu.asi"
+            plugin.write_bytes(b"manual plugin")
+            self._install_version(root, target, "1", "--dry-run")
+            self.assertEqual(list(plugins.iterdir()), [plugin])
+            self._install_version(root, target, "1")
+            backup = plugins / "vise-menu.asi.pre-vise.bak"
+            self.assertEqual(backup.read_bytes(), b"manual plugin")
+            self._install_version(root, target, "2")
+            self.assertFalse((plugins / "vise-menu.asi.pre-vise.bak-2").exists())
+            plugin.write_bytes(b"local rebuild")
+            (target / "vise_core.dll").write_bytes(b"rebuilt core")
+            self._install_version(root, target, "3")
+            self.assertEqual(backup.read_bytes(), b"manual plugin")
+            self.assertEqual((plugins / "vise-menu.asi.pre-vise.bak-2").read_bytes(), b"local rebuild")
+            self.assertEqual((target / "vise_core.dll.pre-vise.bak").read_bytes(), b"rebuilt core")
+            self.assertIn(b"v3", plugin.read_bytes())
+
+    def test_install_backs_up_disabled_linux_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "bundle.tar.gz"
+            self._create_linux_bundle_tar(archive)
+            target = root / "runner"
+            disabled = target / "plugins/.disabled"
+            disabled.mkdir(parents=True)
+            plugin = disabled / "libvise-luau.so"
+            plugin.write_bytes(b"custom build")
+            result = run_cli("install", "--bundle", str(archive), "--target", str(target),
+                             "--platform", "linux", "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((target / "plugins/libvise-luau.so").exists())
+            self.assertEqual((disabled / "libvise-luau.so.pre-vise.bak").read_bytes(), b"custom build")
+            self.assertTrue(plugin.read_bytes().startswith(b"\x7fELF"))
+
     def test_install_backs_up_a_differing_script_it_has_no_record_of(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3063,6 +3103,24 @@ local api = require( --[[ shared API ]] "api")
                 self.assertIn("profiles", json.loads(result.stdout)["error"])
                 self.assertEqual(list(target.iterdir()), [target / "profiles"])
                 self.assertEqual((target / "profiles").read_bytes(), b"personal")
+
+    def test_install_aborts_before_writes_when_binary_backup_is_incomplete(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            (target / "plugins").mkdir(parents=True)
+            source = target / "plugins/vise-menu.asi"
+            source.write_bytes(b"custom build")
+            self._install_version(root, target, "1", "--dry-run")
+            args = mod.build_parser().parse_args(["install", "--target", str(target),
+                                                  "--bundle", str(root / "bundle-1.zip")])
+            with patch.object(mod.shutil, "copyfileobj", lambda src, dst: dst.write(src.read(2))):
+                with self.assertRaisesRegex(mod.CliError, "changed while backing up"):
+                    mod.cmd_install(args)
+            self.assertEqual(source.read_bytes(), b"custom build")
+            self.assertFalse((target / "vise_core.dll").exists())
+            self.assertFalse((target / mod.MANIFEST_FILE_NAME).exists())
 
     def test_install_rolls_back_updates_and_creations_on_manifest_failure(self) -> None:
         mod = self._load_manager()
