@@ -2137,7 +2137,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2225,7 +2225,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_doctor_plugin_conflicts_broken_symlinks_and_zero_byte_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2378,7 +2378,7 @@ local api = require( --[[ shared API ]] "api")
 
     def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2800,7 +2800,7 @@ local api = require( --[[ shared API ]] "api")
 
     def test_install_force_config_backs_up_a_changed_vise_ini(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"

@@ -467,7 +467,6 @@ constexpr uint32_t phone_cards_rva = 0xABCE1F8u;
 constexpr uint32_t phone_contacts_name = 0xC863AC9Eu;
 constexpr uint32_t phone_contacts_class = 0x3EE8D224u;
 constexpr uint32_t phone_contact_row_class = 0xAD18E33Au;
-constexpr uint32_t phone_contacts_main_screen = 0x16F3244Du;
 constexpr uint32_t phone_contacts_all_screen = 0xF462DF36u;
 constexpr uint32_t phone_standard_row = 0x8C36CF96u;
 
@@ -5264,11 +5263,9 @@ vise_status_t phone_app_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
     return VISE_OK;
 }
 
-constexpr uint64_t contacts_main_list_field = 0x38u; // object header + VM field 0x30 (_contactsDataList)
 constexpr uint64_t contacts_all_list_field = 0x40u;  // object header + VM field 0x38 (_allContactsDataList)
 constexpr uint64_t contacts_item_source_field = 0x78u; // object header + VM field 0x70 (_itemSourceAllContactsList)
 constexpr uint64_t contacts_screen_field = 0x10u;
-constexpr uint64_t contacts_main_sheet_field = 0x80u;
 constexpr uint64_t contacts_all_sheet_field = 0x86u; // object header + VM field 0x7E (_actionSheetVisible)
 constexpr uint32_t contacts_max_rows = 512u;
 
@@ -5276,7 +5273,6 @@ constexpr uint32_t contacts_max_rows = 512u;
 constexpr uint64_t item_source_slot_count_off = 0x104u;
 constexpr uint64_t item_source_slots_off = 0x108u;
 constexpr uint64_t item_source_window_start_off = 0x118u;
-constexpr uint64_t item_source_window_end_off = 0x11Cu;
 constexpr uint64_t item_source_selected_off = 0x124u;
 constexpr uint64_t item_source_total_count_off = 0x128u;
 constexpr uint64_t item_source_slot_stride = 0x30u;
