@@ -13700,6 +13700,59 @@ PluginMenuRegistry& Trainer::extension_registry() const noexcept {
     return custom ? *custom : global_plugin_menu_registry();
 }
 
+MenuRow Trainer::make_extension_row(const ExtItemSnapshot& item, std::string description) {
+    const vise_menu_ext_handle_t h = item.handle;
+    const std::string label = item.label;
+    // Callbacks run on the script tick when natives are ready, like toggles.
+    const auto run = [this](auto call) {
+        if (inv_.ready()) {
+            enqueue(std::move(call));
+        } else {
+            call();
+        }
+    };
+
+    switch (item.kind) {
+    case ExtItemKind::Toggle:
+        return make_toggle(label, std::move(description), item.toggle_state,
+            [this, h, label](bool enabled) { invoke_extension_item(h, label, enabled); });
+    case ExtItemKind::Int:
+        // The value is stored at once, so a page refresh shows it; only the callback waits.
+        return make_int_slider(label, std::move(description), item.int_value, item.int_min, item.int_max,
+            item.int_step, [this, h, run](int value) {
+                auto* reg = &extension_registry();
+                (void)reg->set_int(h, value);
+                run([reg, h, value]() { (void)reg->notify_int(h, value); });
+            });
+    case ExtItemKind::Float: {
+        // As many decimals as the step needs, up to 6.
+        const char* fmt = float_step_format(float_step_decimals(item.float_step));
+        return make_float_slider(label, std::move(description), item.float_value, item.float_min,
+            item.float_max, item.float_step, fmt, [this, h, run](float value) {
+                auto* reg = &extension_registry();
+                (void)reg->set_float(h, value);
+                run([reg, h, value]() { (void)reg->notify_float(h, value); });
+            });
+    }
+    case ExtItemKind::List:
+        return make_choice(label, std::move(description), item.options, item.int_value,
+            [this, h, run](int index) {
+                auto* reg = &extension_registry();
+                (void)reg->set_list_index(h, index);
+                run([reg, h, index]() { (void)reg->notify_int(h, index); });
+            });
+    case ExtItemKind::Header:
+        return make_section(label);
+    case ExtItemKind::Info:
+        // Read-only: the text sits on the right and selecting the row does nothing.
+        return make_action(label, std::move(description), []() {}, item.info_text);
+    case ExtItemKind::Action:
+        break;
+    }
+    return make_action(label, std::move(description),
+        [this, h, label]() { invoke_extension_item(h, label); });
+}
+
 MenuPage Trainer::build_extensions_page() {
     auto& reg = extension_registry();
     const auto submenus = reg.snapshot_submenus();
@@ -13730,26 +13783,13 @@ MenuPage Trainer::build_extensions_page() {
     if (!root_items.empty()) {
         p.rows.push_back(make_section("QUICK ITEMS"));
         for (const auto& item : root_items) {
-            const vise_menu_ext_handle_t h = item.handle;
-            const std::string item_label = item.label;
-            const std::string item_desc = item.description.empty()
-                ? "Registered custom item."
-                : item.description;
-            if (item.kind == ExtItemKind::Toggle) {
-                MenuRow r = make_toggle(item_label, item_desc, item.toggle_state,
-                    [this, h, item_label](bool enabled) {
-                        invoke_extension_item(h, item_label, enabled);
-                    });
+            MenuRow r = make_extension_row(item,
+                item.description.empty() ? "Registered custom item." : item.description);
+            // Sliders and lists show right_text in place of their value, so they get no tag.
+            if (item.kind == ExtItemKind::Action || item.kind == ExtItemKind::Toggle) {
                 r.right_text = (item.source == ExtSource::LuauJson) ? "Luau" : "Plugin";
-                p.rows.push_back(std::move(r));
-            } else {
-                MenuRow r = make_action(item_label, item_desc,
-                    [this, h, item_label]() {
-                        invoke_extension_item(h, item_label);
-                    });
-                r.right_text = (item.source == ExtSource::LuauJson) ? "Luau" : "Plugin";
-                p.rows.push_back(std::move(r));
             }
+            p.rows.push_back(std::move(r));
         }
     }
 
@@ -13813,30 +13853,14 @@ MenuPage Trainer::build_extension_submenu_page(const std::string& page_id) {
     if (items.empty()) {
         p.rows.push_back(make_action(
             "No items in this submenu",
-            "This extension submenu has no registered actions or toggles yet.",
+            "This extension submenu has no visible items.",
             []() {}));
         return p;
     }
 
     for (const auto& item : items) {
-        const vise_menu_ext_handle_t h = item.handle;
-        const std::string item_label = item.label;
-        const std::string item_desc = item.description.empty()
-            ? sub_opt->description
-            : item.description;
-        if (item.kind == ExtItemKind::Toggle) {
-            MenuRow r = make_toggle(item_label, item_desc, item.toggle_state,
-                [this, h, item_label](bool enabled) {
-                    invoke_extension_item(h, item_label, enabled);
-                });
-            p.rows.push_back(std::move(r));
-        } else {
-            MenuRow r = make_action(item_label, item_desc,
-                [this, h, item_label]() {
-                    invoke_extension_item(h, item_label);
-                });
-            p.rows.push_back(std::move(r));
-        }
+        p.rows.push_back(make_extension_row(item,
+            item.description.empty() ? sub_opt->description : item.description));
     }
 
     return p;

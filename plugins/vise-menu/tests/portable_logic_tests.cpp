@@ -1847,9 +1847,208 @@ void test_hardening_regressions() {
     }
 }
 
+struct MenuExtCalls {
+    int32_t last_int = -1;
+    float last_float = -1.0f;
+    int calls = 0;
+};
+
+void VISE_CALL menu_ext_on_int(void* user, int32_t value) {
+    auto* c = static_cast<MenuExtCalls*>(user);
+    c->last_int = value;
+    ++c->calls;
+}
+
+void VISE_CALL menu_ext_on_float(void* user, float value) {
+    auto* c = static_cast<MenuExtCalls*>(user);
+    c->last_float = value;
+    ++c->calls;
+}
+
+// Menu extension ABI 1.2: number, list and heading rows.
+void test_plugin_menu_value_items() {
+    using namespace vise_menu;
+
+    const vise_menu_ext_v1* ext = global_plugin_menu_ext_v1();
+    auto& reg = global_plugin_menu_registry();
+    CHECK(ext->abi_minor >= 2);
+    CHECK(offsetof(vise_menu_ext_v1, register_int) ==
+          offsetof(vise_menu_ext_v1, is_menu_open) + sizeof(void*));
+    CHECK(ext->size == sizeof(vise_menu_ext_v1));
+
+    vise_menu_ext_handle_t page = 0, number = 0, real = 0, list = 0, header = 0, bad = 99;
+    CHECK(ext->register_submenu("values", "Values", "", &page) == VISE_OK);
+
+    MenuExtCalls calls{};
+    CHECK(ext->register_int("values", "Count", "", 50, 0, 10, 2, menu_ext_on_int, &calls, &number) == VISE_OK);
+    CHECK(ext->register_float("values", "Speed", "", 1.5f, 0.0f, 4.0f, 0.25f, menu_ext_on_float, &calls, &real) == VISE_OK);
+    const char* const options[] = {"Slow", "Fast", "Absurd"};
+    CHECK(ext->register_list("values", "Mode", "", options, 3, -4, menu_ext_on_int, &calls, &list) == VISE_OK);
+    CHECK(ext->register_header("values", "Advanced", &header) == VISE_OK);
+    CHECK(number != 0 && real != 0 && list != 0 && header != 0);
+
+    auto items = reg.snapshot_items("values");
+    CHECK(items.size() == 4u);
+    if (items.size() == 4u) {
+        CHECK(items[0].kind == ExtItemKind::Int && items[0].int_value == 10); // clamped
+        CHECK(items[1].kind == ExtItemKind::Float && items[1].float_value == 1.5f);
+        CHECK(items[2].kind == ExtItemKind::List && items[2].int_value == 0);
+        CHECK(items[2].options.size() == 3u && items[2].options[2] == "Absurd");
+        CHECK(items[3].kind == ExtItemKind::Header && items[3].label == "Advanced");
+    }
+
+    // Setters clamp and do not call back.
+    CHECK(ext->set_int(number, -5) == VISE_OK);
+    CHECK(ext->set_float(real, 100.0f) == VISE_OK);
+    CHECK(ext->set_list_index(list, 7) == VISE_OK);
+    CHECK(ext->set_float(real, std::numeric_limits<float>::quiet_NaN()) == VISE_ERR_INVALID_ARG);
+    CHECK(calls.calls == 0);
+    items = reg.snapshot_items("values");
+    if (items.size() == 4u) {
+        CHECK(items[0].int_value == 0);
+        CHECK(items[1].float_value == 4.0f);
+        CHECK(items[2].int_value == 2);
+    }
+
+    // A setter only takes its own kind of row.
+    CHECK(ext->set_int(list, 1) == VISE_ERR_NOT_FOUND);
+    CHECK(ext->set_float(number, 1.0f) == VISE_ERR_NOT_FOUND);
+    CHECK(ext->set_list_index(header, 0) == VISE_ERR_NOT_FOUND);
+    CHECK(ext->set_int(0, 1) == VISE_ERR_INVALID_ARG);
+
+    // notify reaches the plugin and leaves the stored value alone.
+    CHECK(reg.notify_int(number, 4));
+    CHECK(calls.last_int == 4 && calls.calls == 1);
+    CHECK(reg.notify_int(list, 1));
+    CHECK(calls.last_int == 1);
+    CHECK(reg.notify_float(real, 2.25f));
+    CHECK(calls.last_float == 2.25f);
+    CHECK(!reg.notify_int(real, 1) && !reg.notify_float(number, 1.0f));
+    items = reg.snapshot_items("values");
+    CHECK(items.size() == 4u && items[0].int_value == 0);
+
+    // Refused arguments leave the handle at 0 and add nothing.
+    const char* const holes[] = {"One", nullptr};
+    const char* const blank[] = {"One", "   "};
+    CHECK(ext->register_int("values", "R", "", 0, 5, 1, 1, menu_ext_on_int, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(bad == 0);
+    CHECK(ext->register_int("values", "S", "", 0, 0, 1, 0, menu_ext_on_int, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_int("values", "F", "", 0, 0, 1, 1, nullptr, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_float("values", "I", "", 0.0f, 0.0f, std::numeric_limits<float>::infinity(), 1.0f,
+                              menu_ext_on_float, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_list("values", "N", "", options, 0, 0, menu_ext_on_int, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_list("values", "M", "", options, 65, 0, menu_ext_on_int, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_list("values", "H", "", holes, 2, 0, menu_ext_on_int, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_list("values", "B", "", blank, 2, 0, menu_ext_on_int, &calls, &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_header("values", "", &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_header("nowhere", "X", &bad) == VISE_ERR_NOT_FOUND);
+    // A page id that sanitizes to nothing is rejected, not placed on the root page.
+    const size_t root_rows = reg.snapshot_items("").size();
+    CHECK(ext->register_header("!!!", "X", &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->register_info("!!!", "X", "v", &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(reg.snapshot_items("").size() == root_rows);
+    CHECK(reg.snapshot_items("values").size() == 4u);
+
+    CHECK(ext->unregister_item(header) == VISE_OK);
+    CHECK(ext->unregister_submenu(page) == VISE_OK);
+    CHECK(reg.item_count() == 0u);
+    CHECK(ext->set_int(number, 1) == VISE_ERR_NOT_FOUND);
+    reg.clear();
+}
+
+// Menu extension ABI 1.2: info rows and changing a row later.
+void test_plugin_menu_item_updates() {
+    using namespace vise_menu;
+
+    const vise_menu_ext_v1* ext = global_plugin_menu_ext_v1();
+    auto& reg = global_plugin_menu_registry();
+    CHECK(offsetof(vise_menu_ext_v1, register_info) ==
+          offsetof(vise_menu_ext_v1, set_list_index) + sizeof(void*));
+    CHECK(ext->size == sizeof(vise_menu_ext_v1));
+
+    vise_menu_ext_handle_t page = 0, info = 0, act = 0, num = 0, bad = 99;
+    CHECK(ext->register_submenu("updates", "Updates", "", &page) == VISE_OK);
+    CHECK(ext->register_info("updates", "Status", "Idle", &info) == VISE_OK);
+    CHECK(ext->register_info("updates", "", "x", &bad) == VISE_ERR_INVALID_ARG);
+    CHECK(bad == 0);
+    CHECK(ext->register_info("nowhere", "S", "x", &bad) == VISE_ERR_NOT_FOUND);
+    CHECK(ext->register_info("updates", "S", nullptr, nullptr) == VISE_ERR_INVALID_ARG);
+    MenuExtCalls calls{};
+    CHECK(ext->register_int("updates", "Count", "", 1, 0, 9, 1, menu_ext_on_int, &calls, &num) == VISE_OK);
+    CHECK(reg.register_action("updates", "Go", "", []() {}, &act) == VISE_OK);
+
+    auto items = reg.snapshot_items("updates");
+    CHECK(items.size() == 3u);
+    if (items.size() == 3u) {
+        CHECK(items[0].kind == ExtItemKind::Info && items[0].info_text == "Idle");
+    }
+
+    // Info text: control characters are dropped and the text is cut at 120 bytes.
+    CHECK(ext->set_info_text(info, "Running\n 3/5") == VISE_OK);
+    items = reg.snapshot_items("updates");
+    CHECK(!items.empty() && items[0].info_text == "Running 3/5");
+    CHECK(ext->set_info_text(info, std::string(300, 'x').c_str()) == VISE_OK);
+    CHECK(reg.snapshot_items("updates")[0].info_text.size() == kMaxExtInfoText);
+    CHECK(ext->set_info_text(info, nullptr) == VISE_OK);
+    CHECK(reg.snapshot_items("updates")[0].info_text.empty());
+    CHECK(ext->set_info_text(num, "x") == VISE_ERR_NOT_FOUND);
+    CHECK(ext->set_info_text(0, "x") == VISE_ERR_INVALID_ARG);
+
+    // Label and description work on every kind of row.
+    CHECK(ext->set_label(num, "Total") == VISE_OK);
+    CHECK(ext->set_description(num, "How many") == VISE_OK);
+    CHECK(ext->set_label(info, "Progress") == VISE_OK);
+    items = reg.snapshot_items("updates");
+    CHECK(items.size() == 3u && items[0].label == "Progress");
+    CHECK(items.size() == 3u && items[1].label == "Total" && items[1].description == "How many");
+    CHECK(items.size() == 3u && items[1].command_id == "Count"); // the id does not follow the label
+    CHECK(ext->set_label(num, "   ") == VISE_ERR_INVALID_ARG);
+    CHECK(ext->set_label(num, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->set_label(0, "x") == VISE_ERR_INVALID_ARG);
+    CHECK(ext->set_label(424242, "x") == VISE_ERR_NOT_FOUND);
+    CHECK(ext->set_description(num, nullptr) == VISE_OK);
+    CHECK(reg.snapshot_items("updates")[1].description.empty());
+
+    // A hidden row leaves the page but keeps its value and handle.
+    CHECK(ext->set_int(num, 7) == VISE_OK);
+    CHECK(ext->set_visible(num, 0) == VISE_OK);
+    items = reg.snapshot_items("updates");
+    CHECK(items.size() == 2u);
+    CHECK(reg.item_count() == 3u);
+    CHECK(ext->set_int(num, 8) == VISE_OK); // still reachable
+    CHECK(ext->set_visible(num, 5) == VISE_OK);
+    items = reg.snapshot_items("updates");
+    CHECK(items.size() == 3u && items[1].int_value == 8);
+    CHECK(ext->set_visible(0, 1) == VISE_ERR_INVALID_ARG);
+    CHECK(ext->set_visible(424242, 1) == VISE_ERR_NOT_FOUND);
+
+    CHECK(ext->unregister_submenu(page) == VISE_OK);
+    CHECK(ext->set_visible(info, 1) == VISE_ERR_NOT_FOUND);
+    CHECK(ext->set_info_text(info, "x") == VISE_ERR_NOT_FOUND);
+    reg.clear();
+}
+
 } // namespace
 
+void test_float_step_decimals() {
+    CHECK(vise_menu::float_step_decimals(1.0f) == 0);
+    CHECK(vise_menu::float_step_decimals(0.5f) == 1);
+    CHECK(vise_menu::float_step_decimals(0.25f) == 2);
+    CHECK(vise_menu::float_step_decimals(0.01f) == 2);
+    CHECK(vise_menu::float_step_decimals(0.001f) == 3);
+    // Steps below 0.001 still show every step: a 0.0001 step reads 0.0000, 0.0001, 0.0002.
+    CHECK(vise_menu::float_step_decimals(0.0001f) == 4);
+    CHECK(vise_menu::float_step_decimals(0.00005f) == 5);
+    CHECK(vise_menu::float_step_decimals(0.000025f) == 6);
+    CHECK(vise_menu::float_step_decimals(0.000001f) == 6);
+    CHECK(vise_menu::float_step_decimals(0.0000001f) == 6);
+    CHECK(std::string(vise_menu::float_step_format(4)) == "%.4f");
+    CHECK(std::string(vise_menu::float_step_format(-1)) == "%.0f");
+    CHECK(std::string(vise_menu::float_step_format(99)) == "%.6f");
+}
+
 int main() {
+    test_float_step_decimals();
     test_input_nav();
     test_menu_settings();
     test_vehicle_favorites();
@@ -1871,12 +2070,14 @@ int main() {
     test_fuzzer_ub_and_control_char_regressions();
     test_world_poi_and_scenario_catalogs_portable();
     test_plugin_menu_registry();
+    test_plugin_menu_value_items();
+    test_plugin_menu_item_updates();
     test_hardening_regressions();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (22/22 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (24/24 suites)\n");
     return EXIT_SUCCESS;
 }

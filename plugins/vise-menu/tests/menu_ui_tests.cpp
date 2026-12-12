@@ -273,6 +273,45 @@ void test_submenu_push_pop_and_memory() {
     CHECK(!ui.is_open());
 }
 
+// A float slider keeps its value inside the registered range: tiny ranges are not
+// snapped to zero, and a huge step does not overflow past the maximum.
+void test_float_slider_range_edges() {
+    float tiny = 5e-7f;
+    float huge = 3e38f;
+    float noisy = -0.1f;
+    vise_menu::MenuUi ui{};
+    ui.set_open(true);
+    ui.set_page_builder([&](const std::string& id) {
+        vise_menu::MenuPage page{};
+        page.id = id;
+        const auto row = [&](const char* label, float& value, float lo, float hi, float step) {
+            vise_menu::MenuRow r{};
+            r.kind = vise_menu::RowKind::FloatSlider;
+            r.label = label;
+            r.float_val = value;
+            r.float_min = lo;
+            r.float_max = hi;
+            r.float_step = step;
+            r.on_float = [&value](float v) { value = v; };
+            page.rows.push_back(std::move(r));
+        };
+        row("Tiny", tiny, 5e-7f, 9e-7f, 1e-7f);
+        row("Huge", huge, 0.0f, 3e38f, 1e38f);
+        row("Noisy", noisy, -0.2f, 0.2f, 0.1f);
+        return page;
+    });
+
+    ui.nav_right();
+    CHECK(tiny >= 5e-7f && tiny <= 9e-7f);
+    CHECK(tiny != 0.0f);
+    ui.nav_down();
+    ui.nav_right();
+    CHECK(huge == 3e38f);
+    ui.nav_down();
+    ui.nav_right(); // -0.1f + 0.1f is float noise around zero, still snapped.
+    CHECK(noisy == 0.0f);
+}
+
 void test_horizontal_controls_and_callbacks() {
     bool toggle_val = false;
     int toggle_calls = 0;
@@ -11395,6 +11434,7 @@ int main() {
     test_navigation_wraparound_and_section_headers();
     test_submenu_push_pop_and_memory();
     test_horizontal_controls_and_callbacks();
+    test_float_slider_range_edges();
     test_reset_to_root();
     test_toast_expiry_and_headless_render();
     test_breadcrumb_scrollbar_and_feedback_events();

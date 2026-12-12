@@ -1271,6 +1271,7 @@ private:
     MenuPage build_luau_examples_page();
     MenuPage build_extensions_page();
     MenuPage build_extension_submenu_page(const std::string& page_id);
+    MenuRow make_extension_row(const ExtItemSnapshot& item, std::string description);
     MenuPage build_misc_page();
     MenuPage build_live_diagnostics_page();
     MenuPage build_loadouts_page();

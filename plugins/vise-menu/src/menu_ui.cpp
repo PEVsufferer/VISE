@@ -1589,9 +1589,11 @@ void MenuUi::step_row_horizontal(int delta) {
             const float lo = std::min(raw_min, raw_max);
             const float hi = std::max(raw_min, raw_max);
             const float base_val = std::isfinite(row.float_val) ? row.float_val : lo;
-            const float candidate = base_val + static_cast<float>(delta) * step;
-            float next = std::isfinite(candidate) ? std::clamp(candidate, lo, hi) : lo;
-            if (std::fabs(next) < 1e-6f) {
+            // Add in double so a large step cannot overflow float before the clamp.
+            const double candidate = static_cast<double>(base_val) + static_cast<double>(delta) * step;
+            float next = static_cast<float>(std::clamp(candidate, static_cast<double>(lo), static_cast<double>(hi)));
+            // Drop float noise around zero, but never move a value out of a tiny range.
+            if (step > 1e-5f && lo <= 0.0f && hi >= 0.0f && std::fabs(next) < 1e-6f) {
                 next = 0.0f;
             }
             if (row.on_float) {

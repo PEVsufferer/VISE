@@ -264,11 +264,13 @@ You do not need to build a custom D3D11 overlay to add toggles and buttons. `vis
 // C11 extension vtable matching vise-menu.asi (see sdk/examples/custom_menu_plugin.cpp)
 extern "C" {
 #define VISE_MENU_EXT_ABI_MAJOR 1
-#define VISE_MENU_EXT_ABI_MINOR 1
+#define VISE_MENU_EXT_ABI_MINOR 2
 
 typedef uint64_t vise_menu_ext_handle_t;
 typedef void (VISE_CALL *vise_menu_action_fn)(void* user);
 typedef void (VISE_CALL *vise_menu_toggle_fn)(void* user, int32_t enabled);
+typedef void (VISE_CALL *vise_menu_int_fn)(void* user, int32_t value);
+typedef void (VISE_CALL *vise_menu_float_fn)(void* user, float value);
 
 typedef struct vise_menu_ext_v1 {
     uint32_t size;
@@ -289,6 +291,33 @@ typedef struct vise_menu_ext_v1 {
     vise_status_t (VISE_CALL *set_toggle_state)(vise_menu_ext_handle_t handle, int32_t enabled);
     /* Appended in menu extension ABI 1.1: 1 while the menu is open, any thread. */
     int32_t (VISE_CALL *is_menu_open)(void);
+
+    /* Appended in ABI 1.2: number, list and heading rows. */
+    vise_status_t (VISE_CALL *register_int)(
+        const char* page_id, const char* label, const char* description,
+        int32_t initial_value, int32_t min_value, int32_t max_value, int32_t step,
+        vise_menu_int_fn fn, void* user, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *register_float)(
+        const char* page_id, const char* label, const char* description,
+        float initial_value, float min_value, float max_value, float step,
+        vise_menu_float_fn fn, void* user, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *register_list)(
+        const char* page_id, const char* label, const char* description,
+        const char* const* options, uint32_t option_count, int32_t initial_index,
+        vise_menu_int_fn fn, void* user, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *register_header)(
+        const char* page_id, const char* label, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *set_int)(vise_menu_ext_handle_t handle, int32_t value);
+    vise_status_t (VISE_CALL *set_float)(vise_menu_ext_handle_t handle, float value);
+    vise_status_t (VISE_CALL *set_list_index)(vise_menu_ext_handle_t handle, int32_t index);
+
+    /* Appended after set_list_index, same ABI 1.2. */
+    vise_status_t (VISE_CALL *register_info)(
+        const char* page_id, const char* label, const char* text, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *set_info_text)(vise_menu_ext_handle_t handle, const char* text);
+    vise_status_t (VISE_CALL *set_label)(vise_menu_ext_handle_t handle, const char* label);
+    vise_status_t (VISE_CALL *set_description)(vise_menu_ext_handle_t handle, const char* description);
+    vise_status_t (VISE_CALL *set_visible)(vise_menu_ext_handle_t handle, int32_t visible);
 } vise_menu_ext_v1;
 
 typedef const vise_menu_ext_v1* (VISE_CALL *vise_menu_get_ext_v1_fn)(void);
@@ -347,6 +376,27 @@ void detach_vise_menu()
     g_menu_ext = nullptr;
 }
 ```
+
+### Numbers, lists and headings (menu extension ABI 1.2)
+
+`register_int`, `register_float` and `register_list` add rows the player changes with left and right;
+`register_header` adds a heading and `register_info` adds a read-only row with text on the right.
+Check that `ext->size` covers a field before calling it, since an older vise-menu has a shorter table.
+Values are clamped to the row's range and a list takes 1 to 64 options. `unregister_item` and
+`unregister_submenu` remove these rows like any other.
+
+Change a row later from your own code:
+
+| Call | Does |
+|---|---|
+| `set_int`, `set_float`, `set_list_index` | Set the value of that kind of row. The row's callback is not called. |
+| `set_info_text` | Set the text of an info row (up to 120 bytes). |
+| `set_label`, `set_description` | Rename any row you registered. The label cannot be empty. |
+| `set_visible` | `0` hides a row, anything else shows it. A hidden row keeps its value and handle and still counts towards the 512-item limit. |
+
+The calls return `VISE_ERR_NOT_FOUND` for a handle that is gone or the wrong kind of row, and
+`VISE_ERR_INVALID_ARG` for handle `0` or a bad value. The menu picks up changes the next time it
+rebuilds the page.
 
 See the complete compilable reference in [`sdk/examples/custom_menu_plugin.cpp`](../sdk/examples/custom_menu_plugin.cpp), including lazy retry if `vise-menu.asi` loads after your plugin.
 

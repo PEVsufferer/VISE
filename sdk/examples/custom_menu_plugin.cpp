@@ -2,9 +2,10 @@
  * VISE SDK Example — Custom Menu Extension Plugin (`custom_menu_plugin.cpp`)
  *
  * Demonstrates a standalone C++20 `.asi` plugin built strictly against the
- * public C11 ABI 1.1 (`sdk/include/vise.h`) that optionally resolves
+ * public C11 ABI (`sdk/include/vise.h`) that optionally resolves
  * `vise-menu.asi`'s `vise_menu_get_ext_v1()` export at runtime to mount a
- * custom submenu, toggle, and action inside "Extensions & Custom Menus" —
+ * custom submenu, toggle, action and (with menu extension ABI 1.2) a number
+ * and a list inside "Extensions & Custom Menus" —
  * without building its own D3D11 overlay or linking against `vise-menu`.
  *
  * Key properties:
@@ -34,7 +35,7 @@
 #endif
 
 /* ---------------------------------------------------------------------------
- * Optional `vise-menu.asi` C11 Extension ABI v1.1
+ * Optional `vise-menu.asi` C11 Extension ABI v1.2
  *
  * Mirrors `plugins/vise-menu/src/plugin_menu_registry.hpp` so third-party
  * plugins never need to include internal trainer headers.
@@ -44,12 +45,14 @@ extern "C" {
 #endif
 
 #define VISE_MENU_EXT_ABI_MAJOR 1
-#define VISE_MENU_EXT_ABI_MINOR 1
+#define VISE_MENU_EXT_ABI_MINOR 2
 
 typedef uint64_t vise_menu_ext_handle_t;
 
 typedef void (VISE_CALL *vise_menu_action_fn)(void* user);
 typedef void (VISE_CALL *vise_menu_toggle_fn)(void* user, int32_t enabled);
+typedef void (VISE_CALL *vise_menu_int_fn)(void* user, int32_t value);
+typedef void (VISE_CALL *vise_menu_float_fn)(void* user, float value);
 
 typedef struct vise_menu_ext_v1 {
     uint32_t size;
@@ -92,6 +95,33 @@ typedef struct vise_menu_ext_v1 {
     /* Appended in ABI 1.1: 1 while the vise-menu overlay is open, 0 otherwise.
      * Safe from any thread. Check vise_menu_ext_has_is_menu_open() first. */
     int32_t (VISE_CALL *is_menu_open)(void);
+
+    /* Appended in ABI 1.2: number, list and heading rows. */
+    vise_status_t (VISE_CALL *register_int)(
+        const char* page_id, const char* label, const char* description,
+        int32_t initial_value, int32_t min_value, int32_t max_value, int32_t step,
+        vise_menu_int_fn fn, void* user, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *register_float)(
+        const char* page_id, const char* label, const char* description,
+        float initial_value, float min_value, float max_value, float step,
+        vise_menu_float_fn fn, void* user, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *register_list)(
+        const char* page_id, const char* label, const char* description,
+        const char* const* options, uint32_t option_count, int32_t initial_index,
+        vise_menu_int_fn fn, void* user, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *register_header)(
+        const char* page_id, const char* label, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *set_int)(vise_menu_ext_handle_t handle, int32_t value);
+    vise_status_t (VISE_CALL *set_float)(vise_menu_ext_handle_t handle, float value);
+    vise_status_t (VISE_CALL *set_list_index)(vise_menu_ext_handle_t handle, int32_t index);
+
+    /* Appended after set_list_index, same ABI 1.2. */
+    vise_status_t (VISE_CALL *register_info)(
+        const char* page_id, const char* label, const char* text, vise_menu_ext_handle_t* out_handle);
+    vise_status_t (VISE_CALL *set_info_text)(vise_menu_ext_handle_t handle, const char* text);
+    vise_status_t (VISE_CALL *set_label)(vise_menu_ext_handle_t handle, const char* label);
+    vise_status_t (VISE_CALL *set_description)(vise_menu_ext_handle_t handle, const char* description);
+    vise_status_t (VISE_CALL *set_visible)(vise_menu_ext_handle_t handle, int32_t visible);
 } vise_menu_ext_v1;
 
 typedef const vise_menu_ext_v1* (VISE_CALL *vise_menu_get_ext_v1_fn)(void);
@@ -112,6 +142,20 @@ static inline int vise_menu_ext_has_is_menu_open(const vise_menu_ext_v1* ext)
     return ext &&
            ext->size >= offsetof(vise_menu_ext_v1, is_menu_open) + sizeof(ext->is_menu_open) &&
            ext->is_menu_open != NULL;
+}
+
+/* True when the table has the number and list rows (menu extension ABI 1.2 or later). */
+static inline int vise_menu_ext_has_value_items(const vise_menu_ext_v1* ext)
+{
+    return ext &&
+           ext->size >= offsetof(vise_menu_ext_v1, set_list_index) + sizeof(ext->set_list_index);
+}
+
+/* True when the table has info rows and the label, description and visibility setters. */
+static inline int vise_menu_ext_has_item_updates(const vise_menu_ext_v1* ext)
+{
+    return ext &&
+           ext->size >= offsetof(vise_menu_ext_v1, set_visible) + sizeof(ext->set_visible);
 }
 
 #ifdef __cplusplus
@@ -142,6 +186,11 @@ struct PluginState {
     // on_script_tick (script thread).
     std::atomic<bool> turbo_enabled{false};
     std::atomic<uint32_t> pending_resets{0};
+    std::atomic<int32_t> power{5};
+    std::atomic<int32_t> mode{0};
+    // Rows the callbacks change later; 0 until registered.
+    std::atomic<vise_menu_ext_handle_t> status_row{0};
+    std::atomic<vise_menu_ext_handle_t> power_row{0};
     double active_seconds = 0.0;
 };
 
@@ -197,6 +246,12 @@ void VISE_CALL on_turbo_toggle(void* user, int32_t enabled)
     }
     const bool is_on = (enabled != 0);
     st->turbo_enabled.store(is_on, std::memory_order_relaxed);
+    // Power only matters while Turbo is on, so hide its row otherwise.
+    const vise_menu_ext_v1* ext = resolve_menu_ext();
+    const vise_menu_ext_handle_t power = st->power_row.load(std::memory_order_relaxed);
+    if (ext && power != 0 && vise_menu_ext_has_item_updates(ext)) {
+        ext->set_visible(power, is_on ? 1 : 0);
+    }
     log_msg(st->host, VISE_LOG_INFO,
             is_on ? "[custom-menu-sample] Turbo Mode toggled ON"
                   : "[custom-menu-sample] Turbo Mode toggled OFF");
@@ -211,6 +266,26 @@ void VISE_CALL on_reset_action(void* user)
     }
     st->pending_resets.fetch_add(1u, std::memory_order_acq_rel);
     log_msg(st->host, VISE_LOG_INFO, "[custom-menu-sample] Reset requested from menu");
+}
+
+void VISE_CALL on_power_changed(void* user, int32_t value)
+{
+    if (auto* st = static_cast<PluginState*>(user)) {
+        st->power.store(value, std::memory_order_relaxed);
+    }
+}
+
+void VISE_CALL on_mode_changed(void* user, int32_t index)
+{
+    if (auto* st = static_cast<PluginState*>(user)) {
+        st->mode.store(index, std::memory_order_relaxed);
+        static const char* const kNames[] = {"Calm", "Normal", "Wild"};
+        const vise_menu_ext_v1* ext = resolve_menu_ext();
+        const vise_menu_ext_handle_t status = st->status_row.load(std::memory_order_relaxed);
+        if (ext && status != 0 && index >= 0 && index < 3 && vise_menu_ext_has_item_updates(ext)) {
+            ext->set_info_text(status, kNames[index]);
+        }
+    }
 }
 
 bool try_attach_menu(PluginState& st) noexcept
@@ -260,6 +335,29 @@ bool try_attach_menu(PluginState& st) noexcept
         return false;
     }
 
+    // Optional rows for a newer vise-menu. unregister_submenu removes them too.
+    if (vise_menu_ext_has_value_items(ext)) {
+        static const char* const kModes[] = {"Calm", "Normal", "Wild"};
+        vise_menu_ext_handle_t row = 0;
+        ext->register_header(kSubmenuId, "Tuning", &row);
+        ext->register_int(kSubmenuId, "Power", "A whole number from 0 to 10.",
+                          st.power.load(std::memory_order_relaxed), 0, 10, 1,
+                          &on_power_changed, &st, &row);
+        if (vise_menu_ext_has_item_updates(ext)) {
+            st.power_row.store(row, std::memory_order_relaxed);
+            ext->set_visible(row, st.turbo_enabled.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+        ext->register_list(kSubmenuId, "Mode", "One of a few choices.", kModes, 3u,
+                           st.mode.load(std::memory_order_relaxed), &on_mode_changed, &st, &row);
+        if (vise_menu_ext_has_item_updates(ext)) {
+            vise_menu_ext_handle_t info = 0;
+            if (ext->register_info(kSubmenuId, "Current mode",
+                                   kModes[st.mode.load(std::memory_order_relaxed)], &info) == VISE_OK) {
+                st.status_row.store(info, std::memory_order_relaxed);
+            }
+        }
+    }
+
     st.menu_ext = ext;
     st.submenu_handle = sub_h;
     st.toggle_handle = tog_h;
@@ -292,6 +390,8 @@ void detach_menu(PluginState& st) noexcept
     }
 
     st.menu_ext = nullptr;
+    st.status_row.store(0, std::memory_order_relaxed);
+    st.power_row.store(0, std::memory_order_relaxed);
     st.submenu_handle = 0;
     st.toggle_handle = 0;
     st.action_handle = 0;
@@ -327,6 +427,11 @@ void VISE_CALL on_script_tick(void* user, double dt_seconds)
         if (st->menu_attached && st->toggle_handle != 0) {
             if (const vise_menu_ext_v1* ext = resolve_menu_ext(); ext && ext == st->menu_ext) {
                 ext->set_toggle_state(st->toggle_handle, 0);
+                // Turbo is off again, so Power is hidden again.
+                const vise_menu_ext_handle_t power = st->power_row.load(std::memory_order_relaxed);
+                if (power != 0 && vise_menu_ext_has_item_updates(ext)) {
+                    ext->set_visible(power, 0);
+                }
             }
         }
         log_msg(st->host, VISE_LOG_INFO, "[custom-menu-sample] State reset complete");
@@ -345,8 +450,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (!vise_host_compatible(host)) {
         return VISE_ERR_ABI_MISMATCH;
     }
-    if (!info || info->size < sizeof(vise_plugin_info_v1) ||
-        !host->register_tick || !host->unregister_tick) {
+    // The host passes a zeroed info; info->size is an output, set below.
+    if (!info || !host->register_tick || !host->unregister_tick) {
         return VISE_ERR_INVALID_ARG;
     }
     if (g_state.host != nullptr) {
