@@ -1798,13 +1798,40 @@ def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None
                     print(f"Warning: could not remove snapshot {backup}: {cleanup_error}", file=sys.stderr)
 
 
-def _read_installed_hashes(manifest_path: Path) -> Dict[str, str]:
-    """path -> sha256 that the previous install wrote; empty if there is no readable manifest."""
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return {str(e["path"]): str(e["sha256"]).lower() for e in data["files"]}
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
+def _manifest_hashes(path: Path, platform: str) -> Tuple[Dict[str, str], List[str]]:
+    """Keep unambiguous records for upgrades, but never certify a partial manifest."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != MANIFEST_SCHEMA:
+        raise ValueError("unrecognized install manifest schema")
+    if data.get("platform") != platform:
+        raise ValueError(f"install manifest does not describe a {platform} runner")
+    if not isinstance(data.get("files"), list) or not data["files"]:
+        raise ValueError("empty or missing 'files' list")
+
+    hashes: Dict[str, str] = {}
+    seen: Dict[str, str] = {}
+    errors: List[str] = []
+    for index, row in enumerate(data["files"], 1):
+        rel = row.get("path") if isinstance(row, dict) else None
+        if (not isinstance(rel, str) or normalize_archive_relpath(rel) != rel
+                or not _is_installable_vise_file(rel, platform)):
+            errors.append(f"invalid file path at entry {index}")
+            continue
+        key = rel.lower() if platform == "windows" else rel
+        if key in seen:
+            errors.append(f"duplicate file '{rel}'")
+            hashes.pop(seen[key], None)
+            continue
+        seen[key] = rel
+        digest = row.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+            errors.append(f"invalid SHA-256 for '{rel}'")
+            continue
+        hashes[rel] = digest.lower()
+    core = "vise_core.dll" if platform == "windows" else "libvise_core.so"
+    if core not in hashes:
+        errors.append(f"missing valid core entry '{core}'")
+    return hashes, errors
 
 
 def _install_rel(target_dir: Path, rel: str) -> str:
@@ -1929,7 +1956,12 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     unchanged = set()
     manifest_path = ensure_safe_write_target(target_dir, target_dir / MANIFEST_FILE_NAME)
-    installed = _read_installed_hashes(manifest_path)
+    try:
+        installed, _ = _manifest_hashes(manifest_path, platform)
+        if platform == "windows":
+            installed = {name.lower(): digest for name, digest in installed.items()}
+    except (OSError, ValueError, RecursionError):
+        installed = {}
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
     backups: List[Tuple[Path, Path, str]] = []
@@ -1949,9 +1981,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             actions.append({"action": "unchanged", "path": rel, "detail": f"already up to date{note}"})
             continue
         is_script = rel.lower().startswith("scripts/")
-        changed_since_install = rel in installed and current != installed[rel]
-        if is_script and changed_since_install:
-            kept[rel] = installed[rel]
+        previous = installed.get(rel.lower() if platform == "windows" else rel)
+        changed_since_install = previous is not None and current != previous
+        if is_script and previous is not None and changed_since_install:
+            kept[rel] = previous
             actions.append(
                 {
                     "action": "keep",
@@ -1963,8 +1996,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         # Preserve local builds and same-named third-party plugins. The incoming
         # binaries still upgrade together so the core and plugins stay compatible.
         is_binary = rel in (core_name, "xinput1_4.dll") or rel.lower().startswith("plugins/")
-        if (is_binary and (rel not in installed or changed_since_install)) or (
-            is_script and rel not in installed
+        if (is_binary and (previous is None or changed_since_install)) or (
+            is_script and previous is None
         ):
             backup = _pre_vise_backup_path(target_dir, dest, current)
             backups.append((dest, backup, current))
@@ -3852,44 +3885,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     }
     if manifest_path.is_file():
         try:
-            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("files"), list):
-                raise ValueError("missing 'files' list")
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            manifest_info["error"] = str(exc)
+            ensure_safe_write_target(target_dir, manifest_path)
+            hashes, problems = _manifest_hashes(manifest_path, platform)
+        except (OSError, ValueError, RecursionError, CliError) as exc:
+            hashes, problems = {}, [str(exc)]
+        if problems:
+            manifest_info["error"] = "; ".join(problems[:5])
             add_check(
                 "manifest.integrity",
                 "warn",
-                f"{MANIFEST_FILE_NAME} is unreadable or malformed: {exc}",
+                f"{MANIFEST_FILE_NAME} is unreadable or malformed: {manifest_info['error']}",
                 "Re-run 'vise-manage install' to regenerate the install manifest.",
             )
-        else:
+        if hashes:
             missing_files: List[str] = []
             modified_files: List[str] = []
-            checked_files = 0
-            for entry in manifest_data["files"]:
-                if not isinstance(entry, dict):
-                    continue
-                rel = entry.get("path")
-                expected_sha = entry.get("sha256")
-                if not isinstance(rel, str) or not isinstance(expected_sha, str):
-                    continue
-                norm_rel = normalize_archive_relpath(rel)
-                if not norm_rel:
-                    modified_files.append(rel)
-                    continue
-                checked_files += 1
+            for norm_rel, expected_sha in hashes.items():
                 try:
                     actual_rel = _install_rel(target_dir, norm_rel)
                     file_path = ensure_safe_write_target(target_dir, target_dir / actual_rel)
-                except CliError:
-                    modified_files.append(rel)
-                    continue
-                if not file_path.is_file():
-                    missing_files.append(norm_rel)
-                elif sha256_file(file_path).lower() != expected_sha.lower():
+                    if not file_path.is_file():
+                        missing_files.append(norm_rel)
+                    elif sha256_file(file_path) != expected_sha:
+                        modified_files.append(norm_rel)
+                except (CliError, OSError):
                     modified_files.append(norm_rel)
-            manifest_info["checked"] = checked_files
+            manifest_info["checked"] = len(hashes)
             manifest_info["missing"] = missing_files
             manifest_info["modified"] = modified_files
             if missing_files:
@@ -3906,11 +3927,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     f"Install manifest reports {len(modified_files)} modified file(s): {', '.join(modified_files)}",
                     "Verify intentional edits. To restore a file, delete it and re-run 'vise-manage install'.",
                 )
-            if not missing_files and not modified_files:
+            if not problems and not missing_files and not modified_files:
                 add_check(
                     "manifest.integrity",
                     "ok",
-                    f"Install manifest verified ({checked_files} file(s) match SHA-256)",
+                    f"Install manifest verified ({len(hashes)} file(s) match SHA-256)",
                 )
 
     # 5c. mods/ Layer 1 loose overrides & mods/stream/ Layer 2 streaming assets

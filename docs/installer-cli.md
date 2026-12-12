@@ -76,6 +76,8 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 
 When a bundle contains `SHA256SUMS.txt`, even a dry run verifies every listed file and requires a checksum for each installable payload. If a check fails, extract a fresh copy from a trusted release. The list detects corrupted or incomplete bundles. It cannot establish who published them. Local builds and older bundles without a list still work.
 
+`doctor` warns when the install manifest is empty, belongs to another platform, has an unknown schema, lacks a valid core record, or contains malformed or duplicate entries. It still checks unambiguous records in a damaged list. The installer uses those records to preserve edited scripts, including Windows filenames whose capitalization changed.
+
 Before applying an upgrade, `vise-manage` saves temporary copies of changed files next to their originals. Allow enough disk space for those copies. Unchanged payloads stay in place. If a write fails or you press Ctrl+C while applying the update, the CLI restores replaced files and removes newly installed files in reverse order. It updates the manifest last. If a restore fails, the error identifies the affected path and any retained `.vise-old-*` copy. Close the runner and restore that copy before trying again. Permanent backups and empty directories may remain after a failed install. A power loss or forced process termination can interrupt recovery.
 
 The standalone Windows `Install-VISE.cmd` also checks the list when copying from a separate extracted bundle. It skips this check for in-place installs where the folder can contain user edits. Automatic rollback across files is specific to `vise-manage`.

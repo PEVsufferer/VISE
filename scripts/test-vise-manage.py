@@ -1027,6 +1027,52 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(res_plain.returncode, 2)
             self.assertIn("Error:", res_plain.stderr)
 
+    def test_doctor_rejects_empty_partial_or_ambiguous_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            path = target / ".vise-manage-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            files = manifest["files"]
+            core = next(row for row in files if row["path"] == "vise_core.dll")
+            for change in (
+                {"files": []},
+                {"files": [core, None]},
+                {"files": [*files, dict(core, path="VISE_CORE.DLL")]},
+                {"files": [dict(core, sha256="short")]},
+                {"files": [row for row in files if row != core]},
+                {"platform": "linux"},
+                {"schema": "unknown"},
+            ):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**manifest, **change}), encoding="utf-8")
+                    result = run_cli("doctor", "--target", str(target), "--json")
+                    report = json.loads(result.stdout)
+                    integrity = [c["status"] for c in report["checks"] if c["id"] == "manifest.integrity"]
+                    self.assertEqual(integrity, ["warn"])
+                    self.assertTrue(report["manifest"]["error"])
+
+    def test_partial_manifest_still_protects_known_script_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            path = target / ".vise-manage-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["files"].append(None)
+            script = target / "scripts/trainer.luau"
+            script.write_bytes(b"-- local edit")
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertIn("scripts/trainer.luau", report["manifest"]["modified"])
+            self.assertTrue(report["manifest"]["error"])
+            row = next(r for r in manifest["files"] if r and r["path"] == "scripts/trainer.luau")
+            row["path"] = "scripts/Trainer.luau"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            self._install_version(root, target, "2")
+            self.assertEqual(script.read_bytes(), b"-- local edit")
+
     def test_doctor_manifest_sha256_and_scripts_directory_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
