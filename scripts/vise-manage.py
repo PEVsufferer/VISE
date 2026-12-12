@@ -1585,6 +1585,14 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                     break
             break
 
+    if ("vise_core.dll" if platform == "windows" else "libvise_core.so") not in entries:
+        names = ("build", "build/luau-x64", "build-release") if platform == "windows" else ("build-linux", "build")
+        raise CliError(
+            f"No --bundle provided and no {platform} VISE build or runner bundle archive was found under: "
+            + ", ".join(str(repo_root / n) for n in names)
+            + ". Build VISE first or pass --bundle <dir_or_zip_or_tar.gz>."
+        )
+
     # Always pull profiles from repo if present
     profiles_dir = repo_root / "profiles"
     if profiles_dir.is_dir():
@@ -1593,11 +1601,6 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
             if p.is_file():
                 entries[f"profiles/{prof_name}"] = p.read_bytes()
 
-    if not entries:
-        raise CliError(
-            "No --bundle provided and no local VISE build or runner bundle archive was found. "
-            "Pass --bundle <dir_or_zip_or_tar.gz>."
-        )
     return entries
 
 
@@ -1858,6 +1861,17 @@ def cmd_install(args: argparse.Namespace) -> int:
     ]
 
     if not args.dry_run:
+        if os.name == "nt":  # a running game keeps its DLLs open; find out before changing anything
+            for rel in sorted(selected):
+                dest = target_dir / destinations.get(rel, rel)
+                if rel not in kept and dest.is_file():
+                    try:
+                        with open(dest, "r+b"):
+                            pass
+                    except OSError as exc:
+                        raise CliError(
+                            f"Cannot write '{dest}': {exc.strerror}. Close the game and retry; nothing was changed."
+                        ) from exc
         target_dir.mkdir(parents=True, exist_ok=True)
         for source, backup in backups:
             if not backup.exists():
@@ -1867,30 +1881,40 @@ def cmd_install(args: argparse.Namespace) -> int:
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
 
         manifest_files: List[Dict[str, str]] = []
-        for rel, payload in sorted(selected.items()):
-            if rel in kept:
-                manifest_files.append({"path": rel, "sha256": kept[rel]})
-                continue
-            dest = ensure_safe_write_target(target_dir, target_dir / destinations.get(rel, rel))
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write(dest, payload)
-            if platform == "linux" and (rel == "libvise_core.so" or rel.endswith(".so")):
-                try:
-                    os.chmod(dest, 0o755)
-                except OSError:
-                    pass
-            manifest_files.append({"path": rel, "sha256": sha256_bytes(payload)})
 
-        # Ensure standard VISE subdirectories exist
-        for sub_path in standard_subdirs:
-            sub_path.mkdir(parents=True, exist_ok=True)
+        def write_manifest() -> None:
+            manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
+            _atomic_write(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
-        manifest = {
-            "schema": MANIFEST_SCHEMA,
-            "platform": platform,
-            "files": manifest_files,
-        }
-        _atomic_write(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+        try:
+            for rel, payload in sorted(selected.items()):
+                if rel in kept:
+                    manifest_files.append({"path": rel, "sha256": kept[rel]})
+                    continue
+                dest = ensure_safe_write_target(target_dir, target_dir / destinations.get(rel, rel))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(dest, payload)
+                if platform == "linux" and (rel == "libvise_core.so" or rel.endswith(".so")):
+                    try:
+                        os.chmod(dest, 0o755)
+                    except OSError:
+                        pass
+                manifest_files.append({"path": rel, "sha256": sha256_bytes(payload)})
+
+            # Ensure standard VISE subdirectories exist
+            for sub_path in standard_subdirs:
+                sub_path.mkdir(parents=True, exist_ok=True)
+
+            write_manifest()
+        except OSError as exc:
+            # Keep the manifest true to the disk, or the next upgrade takes VISE's own files for user edits.
+            done = {entry["path"] for entry in manifest_files}
+            manifest_files += [{"path": r, "sha256": h} for r, h in installed.items() if r not in done]
+            try:
+                write_manifest()
+            except OSError:
+                pass
+            raise CliError(f"Install stopped partway: {exc}. Close the game and retry.") from exc
 
     result = {
         "schema": "vise.install.v1",
