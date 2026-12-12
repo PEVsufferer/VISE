@@ -8,6 +8,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace vise::luau {
 
@@ -51,6 +52,7 @@ private:
     std::size_t max_scripts_ = default_max_scripts;
     std::size_t max_source_bytes_ = default_max_source_bytes;
     std::optional<Snapshot> observed_;
+    std::vector<char> read_buffer_;
     double until_poll_ = 0;
     bool pending_ = false;
     Unavailable unavailable_ = Unavailable::no;

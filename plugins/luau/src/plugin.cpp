@@ -3521,19 +3521,19 @@ struct Runtime {
             const bool running = entry.loaded_source == source;
             const bool rejected_edit = entry.rejected_source == source;
             if (running || rejected_edit) {
-                ModuleVersions observed;
+                auto version_for = [&](const std::string& key) {
+                    auto [it, inserted] = current.try_emplace(key);
+                    if (inserted && !read_module(directory->directory(), key,
+                                                 limits.max_source_bytes, buffer))
+                        it->second = std::hash<std::string>{}(buffer);
+                    return it->second;
+                };
                 auto matches = [&](const ModuleVersions& dependencies) {
-                    bool same = true;
                     for (const auto& [key, version] : dependencies) {
-                        auto [it, inserted] = current.try_emplace(key);
-                        if (inserted && !read_module(directory->directory(), key,
-                                                     limits.max_source_bytes, buffer))
-                            it->second = std::hash<std::string>{}(buffer);
-                        observed.emplace(key, it->second);
-                        if (it->second != version)
-                            same = false;
+                        if (version_for(key) != version)
+                            return false;
                     }
-                    return same;
+                    return true;
                 };
                 if (running && matches(entry.active->dependencies)) {
                     entry.rejected_source.reset();
@@ -3545,6 +3545,16 @@ struct Runtime {
                     entry.pending_modules.clear();
                     continue;
                 }
+                // Only edits need a private snapshot for the second poll.
+                ModuleVersions observed;
+                auto remember = [&](const ModuleVersions& dependencies) {
+                    for (const auto& dependency : dependencies)
+                        observed.emplace(dependency.first, version_for(dependency.first));
+                };
+                if (running)
+                    remember(entry.active->dependencies);
+                if (rejected_edit)
+                    remember(entry.rejected_modules);
                 if (entry.pending_modules != observed) {
                     entry.pending_modules = std::move(observed);
                     continue;

@@ -4968,6 +4968,16 @@ bool directory_watch_unit_tests()
         CHECK(watch.oversized().contains(u8"too_big.luau"));
         CHECK(watch.poll(0.25) == nullptr);
 
+        // Content changes must be detected even when metadata is identical.
+        const auto modified = std::filesystem::last_write_time(dir.path / "ok.luau");
+        CHECK(dir.write("ok.luau", "return 2\n"));
+        std::filesystem::last_write_time(dir.path / "ok.luau", modified);
+        CHECK(watch.poll(0.25, true) == nullptr);
+        snapshot = watch.poll(0.25, true);
+        CHECK(snapshot && snapshot->at(u8"ok.luau") == "return 2\n");
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.poll(0.25) == nullptr);
+
         // Still oversized at another size: the same snapshot, nothing new to report.
         CHECK(dir.write("too_big.luau", std::string(vise::luau::min_max_source_bytes + 64u, 'y')));
         CHECK(watch.poll(0.25) == nullptr);
