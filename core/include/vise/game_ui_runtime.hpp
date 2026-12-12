@@ -626,6 +626,10 @@ extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* ev
 extern "C" void VISE_CALL game_ui_phone_item_source_request(
     void* base, uint32_t start, uint32_t end) noexcept;
 
+// Notifies the UI that a script field changed, under the UI lock, the way the
+// phone's writes do; false while the phone hooks are not ready.
+bool game_ui_notify_field(uint64_t field) noexcept;
+
 } // namespace vise::core
 
 #endif /* VISE_GAME_UI_RUNTIME_HPP */

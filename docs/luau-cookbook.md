@@ -1143,3 +1143,31 @@ end)
 ```
 
 Living World does exactly this: the records and the simulation cover the whole city, and only the three nemeses nearest the player are peds. When the player leaves, the ped is deleted and the record keeps its last position. That is enough for a world that feels alive without simulating a hundred actors at once.
+
+---
+
+## Money
+
+1.0.2.1 has no `MONEY::` natives. `VISE::_ADD_CASH` adds to one of the player's money buckets, or takes from it, and returns the new balance:
+
+```luau
+local WALLET = 0x96F2DE61 -- PATHSET_PLAYER_CURRENCY
+local BANK = 0x545AA73A   -- PATHSET_PLAYER_CURRENCY_BANK
+local STASH = 0xA1768710  -- PATHSET_PLAYER_CURRENCY_STASH
+
+local paid = false
+
+vise.on_tick(function()
+    if paid then return end
+    local balance = vise.native.call("VISE::_ADD_CASH", "u32,i64->i64", WALLET, 250)
+    if balance >= 0 then
+        paid = true
+        vise.log("wallet: $" .. balance)
+    end
+end)
+```
+
+- `delta` may be negative; a balance never goes below 0 or above 999,999,999. A `delta` of 0 only reads the balance.
+- It returns -1 when the bucket or the player's inventory is not there (for example while a save loads).
+- The money on the HUD, the map and the wheel menu is the HUD script's own copy of the wallet and bank totals. After a booking VISE puts the new totals there too, when the display still shows the totals from before it; otherwise the display catches up at the game's next own booking or save load.
+- Registered only on build `1.0.2.1`, after the inventory code it calls is checked byte for byte; else absent. Check `vise.native.resolve("VISE::_ADD_CASH")`.

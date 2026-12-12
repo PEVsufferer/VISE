@@ -124,6 +124,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534547505331",
         "signature": "i32,u32,u32,v3,h->i32",
     },
+    "VISE::_ADD_CASH": {
+        "name": "VISE::_ADD_CASH",
+        "hash": "0x5649534543415331",
+        "signature": "u32,i64->i64",
+    },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {
     entry["hash"].upper(): entry for entry in VISE_BUILTIN_NATIVES.values()

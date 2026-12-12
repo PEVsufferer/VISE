@@ -85,11 +85,12 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_TIMECYCLE_VAR_OVERRIDE", "u32,f32->bool", var, 0)
             pcall(vise.native.call, "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE", "u32->b", var)
             pcall(vise.native.call, "VISE::_GET_TIMECYCLE_VAR", "u32->f32", var)
+            pcall(vise.native.call, "VISE::_ADD_CASH", "u32,i64->i64", pathset, 250)
         end)
         """
         diags, _, names_checked = self._validate(src)
         self.assertEqual(diags, [])
-        self.assertEqual(names_checked, 16)
+        self.assertEqual(names_checked, 17)
 
     def test_vise_natives_flag_wrong_signature_and_unknown_name(self) -> None:
         src = """

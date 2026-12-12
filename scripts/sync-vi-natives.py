@@ -597,6 +597,7 @@ def build_luau_definitions(
             '    | "VISE::_SHOW_OBJECTIVE"',
             '    | "VISE::_CLEAR_OBJECTIVE"',
             '    | "VISE::_START_GPS_ROUTE"',
+            '    | "VISE::_ADD_CASH"',
             "",
             "-- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,",
             "-- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').",
@@ -1149,6 +1150,7 @@ VISE_BUILTIN_NATIVE_NAMES: tuple[str, ...] = (
     "VISE::_SHOW_OBJECTIVE",
     "VISE::_CLEAR_OBJECTIVE",
     "VISE::_START_GPS_ROUTE",
+    "VISE::_ADD_CASH",
 )
 
 
