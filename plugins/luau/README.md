@@ -51,7 +51,7 @@ copy the example into a fresh project directory:
 ```powershell
 $kit = 'C:\your path\VISE-Offline-Luau-0.1.0-windows-x64'
 Copy-Item -LiteralPath "$kit\examples\sdk-consumer" -Destination '.\my consumer' -Recurse
-cmake -S 'my consumer' -B 'my consumer build' -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$kit"
+cmake -S 'my consumer' -B 'my consumer build' -A x64 "-DCMAKE_PREFIX_PATH=$kit"
 cmake --build 'my consumer build' --config Release
 $modules = (Resolve-Path -LiteralPath '.\my consumer build\modules\Release').Path
 & "$kit\bin\vise-sdk-host.exe" "$modules\sdk_c.asi"
@@ -266,7 +266,7 @@ excluded. The safepoint budget applies to interpreted execution.
 From the repository root with Visual Studio 2022 and CMake:
 
 ```powershell
-cmake -S . -B build/package -G "Visual Studio 17 2022" -A x64 -DVISE_BUILD_LUAU_PLUGIN=ON
+cmake -S . -B build/package -A x64 -DVISE_BUILD_LUAU_PLUGIN=ON
 cmake --build build/package --config Release --parallel 4
 cpack --config build/package/CPackConfig.cmake -C Release -B build/package/dist
 ```

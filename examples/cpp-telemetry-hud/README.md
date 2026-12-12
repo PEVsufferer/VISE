@@ -31,7 +31,7 @@ examples/cpp-telemetry-hud/
 
 ```powershell
 cmake -S examples/cpp-telemetry-hud -B build/telemetry-hud `
-    -G "Visual Studio 17 2022" -A x64 `
+    -A x64 `
     -DVISE_SDK_ROOT=sdk
 cmake --build build/telemetry-hud --config Release
 ctest --test-dir build/telemetry-hud -C Release --output-on-failure
@@ -49,7 +49,7 @@ Then build `examples/cpp-telemetry-hud` from anywhere on disk:
 
 ```powershell
 cmake -S examples/cpp-telemetry-hud -B build/telemetry-hud `
-    -G "Visual Studio 17 2022" -A x64 `
+    -A x64 `
     -DCMAKE_PREFIX_PATH=C:\VISE-SDK
 cmake --build build/telemetry-hud --config Release
 ctest --test-dir build/telemetry-hud -C Release --output-on-failure

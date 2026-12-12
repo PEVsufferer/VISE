@@ -424,7 +424,7 @@ ABI: **VISE C ABI 1.1** (``<vise_game.hpp>`` + ``<vise.hpp>`` + ``<vise_natives.
 ### Windows x64 (Visual Studio / MSVC)
 
 ``````powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+cmake -S . -B build -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 cmake --build build --config Release
 ``````
 
@@ -699,7 +699,7 @@ ABI: **VISE C ABI 1.1** (``<vise.h>``)
 ### Windows x64 (Visual Studio / MSVC)
 
 ``````powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+cmake -S . -B build -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 cmake --build build --config Release
 ``````
 

@@ -55,7 +55,7 @@ if ($LASTEXITCODE -ne 0) { throw 'External SDK version check failed' }
 $sample = Join-Path $kit 'examples/sdk-consumer'
 Copy-Item -LiteralPath $sample -Destination $source -Recurse
 
-cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_PREFIX_PATH=$kit" -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+cmake -S $source -B $build -A x64 "-DCMAKE_PREFIX_PATH=$kit" -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 if ($LASTEXITCODE -ne 0) { throw 'External SDK configure failed' }
 $cache = Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt')
 $found = @($cache | Where-Object { $_.StartsWith('VISE_DIR:PATH=') })

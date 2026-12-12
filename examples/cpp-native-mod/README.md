@@ -29,7 +29,7 @@ A standalone, zero-dependency **C++20 `.asi` plugin template** using VISE's head
 ### Option A: Build directly against this repository's `sdk/include`
 
 ```powershell
-cmake -S examples/cpp-native-mod -B build/cpp-native-mod -G "Visual Studio 17 2022" -A x64
+cmake -S examples/cpp-native-mod -B build/cpp-native-mod -A x64
 cmake --build build/cpp-native-mod --config Release
 ```
 
@@ -41,7 +41,7 @@ The built plugin is emitted to:
 Copy `examples/cpp-native-mod/` anywhere on disk and point `CMAKE_PREFIX_PATH` at your installed SDK prefix (or pass `-DVISE_SDK_INCLUDE_DIR=C:/path/to/sdk/include`):
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=C:\path\to\VISE-SDK"
+cmake -S . -B build -A x64 "-DCMAKE_PREFIX_PATH=C:\path\to\VISE-SDK"
 cmake --build build --config Release
 ```
 

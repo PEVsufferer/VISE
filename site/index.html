@@ -1391,8 +1391,8 @@ python scripts/vise-manage.py doctor --target "/path/to/xmem" --platform linux -
                   </div>
                   <pre><code id="code-cli-manage"># Inspect installed mods, toggle plugins/scripts, and tune vise-mnk.ini
 python scripts/vise-manage.py mods   --target "F:\path\to\runner"
-python scripts/vise-manage.py toggle --target "F:\path\to\runner" --name vise-mnk.asi --off
-python scripts/vise-manage.py mnk    --target "F:\path\to\runner" --sensitivity 1.4 --aim-mult 0.6
+python scripts/vise-manage.py plugins disable vise-mnk.asi --target "F:\path\to\runner"
+python scripts/vise-manage.py mnk    --target "F:\path\to\runner" --sens 1.4 --aim-sens 0.6
 
 # Scaffold a ready-to-build C++20, C11, or Luau mod in one command
 python scripts/vise-manage.py new-mod --name ViceCruise --lang cpp  --out .\vice-cruise
@@ -1558,7 +1558,7 @@ end</code></pre>
                     <span>PowerShell</span>
                     <button class="copy-code-btn" type="button" data-copy-target="code-win-build">Copy</button>
                   </div>
-                  <pre><code id="code-win-build">cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+                  <pre><code id="code-win-build">cmake -S . -B build -A x64 `
   -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON `
   -DVISE_BUILD_ADAPTERS=ON -DVISE_BUILD_LUAU_PLUGIN=ON `
   -DVISE_BUILD_LUAU_TESTS=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
