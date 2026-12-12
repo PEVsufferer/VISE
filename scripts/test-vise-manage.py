@@ -3063,6 +3063,25 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual((target / "xinput1_4.dll.pre-vise.bak").read_bytes(), b"FIRST-FOREIGN")
             self.assertEqual((target / "xinput1_4.dll.pre-vise.bak-2").read_bytes(), b"SECOND-FOREIGN")
 
+    def test_install_keeps_vise_toggled_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            res = run_cli("toggle", "--off", "--target", str(target))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (target / "xinput1_4.dll.off").write_bytes(b"old proxy")
+
+            self._install_version(root, target, "2")
+
+            self.assertFalse((target / "xinput1_4.dll").exists())
+            self.assertEqual(
+                (target / "xinput1_4.dll.off").read_bytes(), build_minimal_pe64(["XInputGetState"])
+            )
+            res = run_cli("toggle", "--on", "--target", str(target))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue((target / "xinput1_4.dll").is_file())
+
     @unittest.skipUnless(os.name == "nt", "only Windows locks a file another process holds open")
     def test_install_changes_nothing_when_a_target_is_locked(self) -> None:
         import ctypes
