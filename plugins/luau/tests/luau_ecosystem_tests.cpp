@@ -6027,6 +6027,20 @@ bool ui_kit_tests()
             assert(UI.is_open(home), "the newest of two opened in one tick stays")
             UI.close_all()
         end)
+        local wordy = nil
+        run(function()
+            -- A description far longer than the screen can show.
+            wordy = UI.page({ title = "Settings", tabs = { { name = "One", rows = {
+                UI.action("Long", nil, { desc = string.rep("words and more words ", 100) }),
+            } } } })
+            wordy:open()
+        end)
+        idle()
+        idle()
+        run(function()
+            assert(UI.is_open(wordy), "a long description must not stop the page")
+            UI.close_all()
+        end)
         local page, thumb = nil, 0
         run(function()
             -- The purple page: tabs (LB/RB), headings, value rows, a 40-row tab.

@@ -385,7 +385,9 @@ says where each one is.
   letter is one sprite. The kit stops at 360 and logs how close it came. A
   page as full as the game's own Settings page (a long list, a detail text
   and the hints) comes to about 625, and in game its lower part goes
-  missing. The examples need 105 to 351; keep yours in that range.
+  missing. The examples need 105 to 351; keep yours in that range. A row
+  description or detail body stops drawing at the 360th sprite, so keep it to
+  about 200 characters.
 - **Pictures.** `picture_load` holds 16 pictures for all scripts together, up
   to 2048 pixels a side. The kit's own atlas takes one and the game atlas
   another. Both are 2048x1024: in game a 2048x2048 picture was refused (the
