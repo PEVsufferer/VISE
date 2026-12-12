@@ -1,4 +1,5 @@
 #include <vise.hpp>
+#include <vise/text_labels.hpp>
 #include <vise_luau.h>
 
 #include "directory_watch.hpp"
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -401,14 +403,14 @@ std::string_view check_lua_pad_name(lua_State* vm, int idx)
 }
 
 bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::size_t depth,
-                       std::size_t& nodes, std::size_t max_string_bytes,
+                       std::size_t& nodes, std::size_t max_nodes, std::size_t max_string_bytes,
                        const char*& err_msg)
 {
     if (depth > vise::luau::max_data_depth) {
         err_msg = "table nesting depth limit exceeded";
         return false;
     }
-    if (++nodes > vise::luau::max_data_nodes) {
+    if (++nodes > max_nodes) {
         err_msg = "value exceeds node limit";
         return false;
     }
@@ -460,7 +462,7 @@ bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::
             } else if (kt == LUA_TNUMBER) {
                 const double k = lua_tonumber(vm, -2);
                 if (!std::isfinite(k) || std::trunc(k) != k || k < 1.0 ||
-                    k > static_cast<double>(vise::luau::max_data_nodes)) {
+                    k > static_cast<double>(max_nodes)) {
                     lua_pop(vm, 2);
                     err_msg = "table keys must be strings or 1..N array indices";
                     return false;
@@ -497,7 +499,7 @@ bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::
             for (std::size_t i = 0; i < int_count; ++i) {
                 lua_rawgeti(vm, abs_idx, static_cast<int>(i + 1u));
                 vise::luau::DataValue elem;
-                const bool ok = lua_to_data_value(vm, -1, elem, depth + 1u, nodes,
+                const bool ok = lua_to_data_value(vm, -1, elem, depth + 1u, nodes, max_nodes,
                                                   max_string_bytes, err_msg);
                 lua_pop(vm, 1);
                 if (!ok)
@@ -520,7 +522,7 @@ bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::
             }
             std::string key(kstr, klen);
             vise::luau::DataValue val;
-            const bool ok = lua_to_data_value(vm, -1, val, depth + 1u, nodes,
+            const bool ok = lua_to_data_value(vm, -1, val, depth + 1u, nodes, max_nodes,
                                               max_string_bytes, err_msg);
             lua_pop(vm, 1);
             if (!ok) {
@@ -806,16 +808,134 @@ private:
     std::vector<Subscription> subs_;
 };
 
+// Fingerprint the bytes actually compiled, including equal-size edits on filesystems
+// with coarse timestamps. A missing or unreadable dependency can later become usable.
+using ModuleVersion = std::optional<std::size_t>;
+using ModuleVersions = std::map<std::string, ModuleVersion>;
+constexpr std::size_t max_watched_modules_per_script = 64;
+
+const char* read_module(const std::filesystem::path& directory, std::string_view name,
+                        std::size_t limit, std::string& source)
+{
+    const auto path = vise::luau::resolve_module_path(directory, name);
+    if (!path)
+        return "require() rejected invalid or missing module";
+    std::ifstream file(*path, std::ios::binary);
+    if (!file)
+        return "require() could not open module";
+    source.clear();
+    char block[8192];
+    do {
+        file.read(block, sizeof(block));
+        if (file.bad() || (file.fail() && !file.eof()))
+            return "require() failed to read module";
+        const auto count = static_cast<std::size_t>(file.gcount());
+        if (count > limit - source.size())
+            return "require() module exceeds source size limit";
+        source.append(block, count);
+    } while (!file.eof());
+    return nullptr;
+}
+
+// All VMs in a runtime share one mailbox. A script replaces only its own
+// pages. Use the chunk name so a successful reload inherits the owner's slot.
+class MenuRegistry {
+    using Pages = vise::luau::DataArray;
+    std::map<std::string, Pages> owners_;
+    std::map<std::string, std::string> page_owners_;
+
+public:
+    bool accepts(const std::string& owner, std::string_view command) const
+    {
+        using namespace vise::luau;
+        DataValue root;
+        if (!parse_json(command, root, max_menu_bridge_bytes) || !root.is_object())
+            return false;
+        const auto& fields = std::get<DataObject>(root.value);
+        const auto id = fields.find("menu_id");
+        if (id == fields.end() || !id->second.is_string())
+            return false;
+        const auto match = page_owners_.find(std::get<std::string>(id->second.value));
+        return match != page_owners_.end() && match->second == owner;
+    }
+
+    bool update(const std::string& owner, const Pages& pages, bool preview)
+    {
+        using namespace vise::luau;
+        auto next = owners_;
+        if (pages.empty())
+            next.erase(owner);
+        else
+            next[owner] = pages;
+
+        DataArray combined;
+        std::map<std::string, std::string> ids;
+        for (const auto& entry : next) {
+            for (const auto& page : entry.second) {
+                if (!page.is_object() || combined.size() >= 64u)
+                    return false;
+                const auto& fields = std::get<DataObject>(page.value);
+                const auto it = fields.find("id");
+                if (it == fields.end() || !it->second.is_string())
+                    return false;
+                const auto& raw = std::get<std::string>(it->second.value);
+                // Match vise-menu's ID filtering before checking ownership.
+                std::string id;
+                for (char c : raw) {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+                        id.push_back(c);
+                    if (id.size() == 64u)
+                        break;
+                }
+                if (id.empty() || !ids.emplace(id, entry.first).second)
+                    return false;
+                combined.push_back(page);
+            }
+        }
+        DataObject root;
+        root.emplace("menus", std::move(combined));
+        std::string json;
+        if (!serialize_json(DataValue(std::move(root)), json, max_menu_bridge_bytes))
+            return false;
+        if (preview) {
+            DataValue checked;
+            return parse_json(json, checked, max_menu_bridge_bytes);
+        }
+        if (!write_menu_bridge_json(json))
+            return false;
+        owners_.swap(next);
+        page_owners_.swap(ids);
+        return true;
+    }
+
+    void release(const std::string& owner, vise::Host host) noexcept
+    {
+        if (!owners_.contains(owner))
+            return;
+        try {
+            if (update(owner, {}, false))
+                return;
+        } catch (...) {
+        }
+        owners_.erase(owner);
+        std::erase_if(page_owners_, [&](const auto& entry) { return entry.second == owner; });
+        host.log(VISE_LOG_WARN, "Could not remove unloaded script pages from custom_menu.json");
+    }
+};
+
 class Script {
 public:
-    Script(vise::Host host, const Runtime* runtime_owner,
+    ModuleVersions dependencies;
+
+    Script(vise::Host host, const Runtime* runtime_owner, MenuRegistry& menus,
            const std::optional<vise_luau_ui_bridge_v1>* ui_bridge_slot,
            EventBus* event_bus, vise::luau::ScriptStorage* shared_storage,
            std::optional<std::filesystem::path> owned_storage_path,
            bool storage_path_rejected = false,
            std::size_t max_storage_bytes = vise::luau::default_max_storage_bytes,
            bool enable_require = false)
-        : host_(host), runtime_(runtime_owner), ui_bridge_slot_(ui_bridge_slot),
+        : host_(host), runtime_(runtime_owner), menus_(menus), ui_bridge_slot_(ui_bridge_slot),
           event_bus_(event_bus), storage_path_rejected_(storage_path_rejected),
           enable_require_(enable_require),
           vm_(lua_newstate(allocate, this))
@@ -836,6 +956,9 @@ public:
 
     ~Script() noexcept
     {
+        // Failed initializers never enter unload().
+        release_texture_sets();
+        release_gameui_entries();
         release_owned_canvases();
         if (event_bus_)
             event_bus_->unsubscribe_owner(this);
@@ -853,6 +976,19 @@ public:
     void tick(double dt);
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
+    void release_gameui_entries() noexcept;
+    vise_status_t release_radio_station(uint32_t id, bool discard) noexcept;
+    void release_texture_sets() noexcept;
+    void detach_gameui() noexcept
+    {
+        release_gameui_entries();
+        release_texture_sets();
+        for (const auto& row : gameui_setting_rows_) {
+            if (row.callback != LUA_NOREF)
+                lua_unref(vm_.get(), row.callback);
+        }
+        gameui_setting_rows_.clear();
+    }
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -871,7 +1007,8 @@ public:
     }
     const std::filesystem::path* storage_path() const noexcept
     {
-        return storage_ ? &storage_->file_path() : nullptr;
+        // The temporary initialization store has no file path.
+        return owned_storage_ ? &owned_storage_->file_path() : nullptr;
     }
 
 private:
@@ -989,6 +1126,7 @@ private:
     static int ui_pop_clip_rect(lua_State*);
     static int ui_draw_rect_outline(lua_State*);
     static int gameui_available(lua_State*);
+    static int gameui_generation(lua_State*);
     static int gameui_status(lua_State*);
     static int gameui_notice(lua_State*);
     static int gameui_cancel(lua_State*);
@@ -1004,8 +1142,14 @@ private:
     static int gameui_page_close(lua_State*);
     static int gameui_page_update(lua_State*);
     static int gameui_page_poll(lua_State*);
+    static int gameui_mission_flag(lua_State*);
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
+    static int gameui_phone_app_poll(lua_State*);
+    static int gameui_phone_app_lock(lua_State*);
+    static int gameui_phone_contact_add(lua_State*);
+    static int gameui_phone_contact_remove(lua_State*);
+    static int gameui_phone_contact_poll(lua_State*);
     static int gameui_phone_reminder_add(lua_State*);
     static int gameui_phone_message_send(lua_State*);
     static int gameui_phone_feed_post(lua_State*);
@@ -1049,6 +1193,9 @@ private:
 
     vise::Host host_;
     const Runtime* runtime_ = nullptr;
+    MenuRegistry& menus_;
+    std::optional<vise::luau::DataArray> pending_pages_;
+    bool menu_publisher_ = false;
     const std::optional<vise_luau_ui_bridge_v1>* ui_bridge_slot_ = nullptr;
     const vise_luau_ui_bridge_v1* ui_bridge_active_ = nullptr;
     EventBus* event_bus_ = nullptr;
@@ -1079,6 +1226,12 @@ private:
     int clip_stack_depth_ = 0;
     int clip_stack_floor_ = 0;
     std::vector<uint32_t> owned_canvases_;
+    std::vector<uint32_t> owned_prompts_;
+    std::vector<uint32_t> owned_pause_rows_;
+    std::vector<uint32_t> owned_groups_;
+    std::vector<uint64_t> owned_pages_;
+    std::vector<uint32_t> owned_phone_apps_;
+    std::vector<uint32_t> owned_phone_contacts_;
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
@@ -1092,13 +1245,13 @@ private:
     uint64_t next_timer_id_ = 0;
     bool iterating_timers_ = false;
     struct GameUiSettingCallback {
+        uint32_t section = 0u;
         uint32_t id = 0u;
         int callback = LUA_NOREF;
     };
     std::vector<GameUiSettingCallback> gameui_setting_rows_;
     std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
-    bool forget_texture_set(uint64_t key); // true when no other script uses it
-    void release_texture_sets();
+    vise_status_t release_texture_set(uint64_t key, bool discard) noexcept;
     std::array<LogLine, log_limit> init_logs_{};
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
@@ -1219,10 +1372,20 @@ bool Script::load(const std::string& source, const char* chunk)
     callbacks->userdata = this;
     callbacks->interrupt = interrupt;
     reset_execution();
-    if (lua_cpcall(vm, install_api, nullptr) != LUA_OK ||
-        luau_load(vm, chunk, bytecode.get(), length, 0) != LUA_OK ||
-        lua_pcall(vm, 0, 0, 0) != LUA_OK) {
+    // Module initializers and self-delivered events see the same staged writes
+    // as the entry script. No failed candidate can overwrite the running save.
+    auto staged = storage_->stage();
+    auto* destination = std::exchange(storage_, &staged);
+    const bool initialized = lua_cpcall(vm, install_api, nullptr) == LUA_OK &&
+                             luau_load(vm, chunk, bytecode.get(), length, 0) == LUA_OK &&
+                             lua_pcall(vm, 0, 0, 0) == LUA_OK;
+    storage_ = destination;
+    if (!initialized) {
         report(vm, "Luau reload rejected");
+        return false;
+    }
+    if (!storage_->commit(std::move(staged))) {
+        host_.log(VISE_LOG_ERROR, "Luau reload rejected: failed to commit script storage");
         return false;
     }
     loading_ = false;
@@ -1231,6 +1394,15 @@ bool Script::load(const std::string& source, const char* chunk)
 
 void Script::activate()
 {
+    if (pending_pages_) {
+        if (!menus_.update(chunk_, *pending_pages_, false)) {
+            host_.log(VISE_LOG_WARN, "Could not publish initial Luau menus");
+            menus_.release(chunk_, host_);
+        }
+        pending_pages_.reset();
+    } else {
+        menus_.release(chunk_, host_);
+    }
     if (!event_bus_)
         return;
     event_bus_->activate_owner(this);
@@ -1433,6 +1605,8 @@ int Script::install_api(lua_State* vm)
     lua_createtable(vm, 0, 9);
     lua_pushcfunction(vm, gameui_available, "vise.gameui.available");
     lua_setfield(vm, -2, "available");
+    lua_pushcfunction(vm, gameui_generation, "vise.gameui.generation");
+    lua_setfield(vm, -2, "generation");
     lua_pushcfunction(vm, gameui_status, "vise.gameui.status");
     lua_setfield(vm, -2, "status");
     lua_pushcfunction(vm, gameui_notice, "vise.gameui.notice");
@@ -1463,12 +1637,24 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "page_update");
     lua_pushcfunction(vm, gameui_page_poll, "vise.gameui.page_poll");
     lua_setfield(vm, -2, "page_poll");
+    lua_pushcfunction(vm, gameui_mission_flag, "vise.gameui.mission_flag");
+    lua_setfield(vm, -2, "mission_flag");
+    lua_pushcfunction(vm, gameui_phone_contact_add, "vise.gameui.phone_contact_add");
+    lua_setfield(vm, -2, "phone_contact_add");
+    lua_pushcfunction(vm, gameui_phone_contact_remove, "vise.gameui.phone_contact_remove");
+    lua_setfield(vm, -2, "phone_contact_remove");
+    lua_pushcfunction(vm, gameui_phone_contact_poll, "vise.gameui.phone_contact_poll");
+    lua_setfield(vm, -2, "phone_contact_poll");
 
     lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
     lua_setfield(vm, -2, "app_add");
     lua_pushcfunction(vm, gameui_phone_app_remove, "vise.gameui.phone.app_remove");
     lua_setfield(vm, -2, "app_remove");
+    lua_pushcfunction(vm, gameui_phone_app_poll, "vise.gameui.phone.app_poll");
+    lua_setfield(vm, -2, "app_poll");
+    lua_pushcfunction(vm, gameui_phone_app_lock, "vise.gameui.phone.app_lock");
+    lua_setfield(vm, -2, "app_lock");
     lua_pushcfunction(vm, gameui_phone_reminder_add, "vise.gameui.phone.reminder_add");
     lua_setfield(vm, -2, "reminder_add");
     lua_pushcfunction(vm, gameui_phone_message_send, "vise.gameui.phone.message_send");
@@ -1719,8 +1905,9 @@ struct BufferCopies {
     std::array<Copy, VISE_NATIVE_MAX_ARGS> items{};
     std::size_t count = 0;
 
-    // The copy already made for this buffer, if it came before in the same call: one buffer
-    // passed twice must stay one address, or the second copy would undo writes to the first.
+    // The address already passed for this buffer, if it came before in the same call (a copy,
+    // or the buffer itself when it needed none): one buffer passed twice must stay one
+    // address, or the second copy would undo writes to the first.
     [[nodiscard]] const void* find(const void* luau) const noexcept
     {
         for (std::size_t i = 0; i < count; ++i) {
@@ -1732,8 +1919,10 @@ struct BufferCopies {
 
     void copy_back() const noexcept
     {
-        for (std::size_t i = 0; i < count; ++i)
-            std::memcpy(items[i].luau, items[i].passed, items[i].len);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (items[i].passed != items[i].luau)
+                std::memcpy(items[i].luau, items[i].passed, items[i].len);
+        }
     }
 };
 
@@ -1851,25 +2040,38 @@ void pack_native_args(lua_State* vm, const ParsedSignature& sig, int first_arg,
             arg_idx += 3;
             break;
         }
-        case NativeSlotType::buffer: {
+        case NativeSlotType::buffer:
+        case NativeSlotType::script_struct: {
             // The buffer is an argument on the Luau stack, so it stays alive (and Luau's
             // collector never moves it) until the native returns.
+            // A script struct starts with an 8-byte header and its fields are 16-byte aligned
+            // after it (TASK_FOLLOW_NAV_MESH_TO_COORD reads its target with vmovaps at +0x08).
+            const std::uintptr_t offset =
+                sig.args[i] == NativeSlotType::script_struct ? 8u : 0u;
             std::size_t len = 0;
             void* bytes = luaL_checkbuffer(vm, arg_idx, &len);
             if (len == 0u || !bytes)
                 luaL_argerror(vm, arg_idx, "buf argument must not be empty");
             auto address = reinterpret_cast<std::uintptr_t>(bytes);
-            if (const void* copied = copies.find(bytes)) {
+            const void* copied = copies.find(bytes);
+            if (copied != nullptr &&
+                reinterpret_cast<std::uintptr_t>(copied) % native_buffer_alignment == offset) {
                 address = reinterpret_cast<std::uintptr_t>(copied);
-            } else if (address % native_buffer_alignment != 0u) {
+            } else if (copied != nullptr) {
+                luaL_argerror(vm, arg_idx, "one buffer passed as buf and sbuf");
+            } else if (address % native_buffer_alignment == offset) {
+                copies.items[copies.count] = {bytes, bytes, len};
+                copies.count += 1u;
+            } else {
                 // The copy is a Luau buffer left on the stack, like a str argument's copy: it
                 // stays alive and in place until the native returns, and it counts against
                 // the script's memory limit.
                 luaL_checkstack(vm, 1, "native buf argument");
                 auto* room = static_cast<char*>(
-                    lua_newbuffer(vm, len + native_buffer_alignment - 1u));
-                address = (reinterpret_cast<std::uintptr_t>(room) + native_buffer_alignment - 1u) &
-                          ~(native_buffer_alignment - 1u);
+                    lua_newbuffer(vm, len + native_buffer_alignment - 1u + offset));
+                address = ((reinterpret_cast<std::uintptr_t>(room) + native_buffer_alignment - 1u) &
+                           ~(native_buffer_alignment - 1u)) +
+                          offset;
                 auto* aligned = reinterpret_cast<void*>(address);
                 std::memcpy(aligned, bytes, len);
                 copies.items[copies.count] = {bytes, aligned, len};
@@ -1955,6 +2157,7 @@ int push_native_returns(lua_State* vm, const ParsedSignature& sig, const vise::N
             break;
         }
         case NativeSlotType::buffer:
+        case NativeSlotType::script_struct:
             // parse_signature() rejects buf returns.
             slot += 1u;
             break;
@@ -2012,6 +2215,21 @@ int Script::native_call(lua_State* vm)
 
     if (self.loading_ || (!self.current_ && !self.in_tick_event_))
         luaL_errorL(vm, "vise.native.call failed: %s", vise_status_name(VISE_ERR_UNAVAILABLE));
+
+    // The host receives a pointer and a size, so validate the size against the
+    // real Luau buffer before calling the getter by name or by hash.
+    if (hash == vise::core::text_label_get_native_hash) {
+        if (sig.arg_type_count != vise::core::text_label_get_native_args ||
+            sig.args[0] != NativeSlotType::u32 || sig.args[1] != NativeSlotType::buffer ||
+            sig.args[2] != NativeSlotType::i32) {
+            luaL_argerror(vm, 2, "VISE::_GET_TEXT_LABEL requires u32,buf,i32 arguments");
+        }
+        std::size_t capacity = 0u;
+        (void)luaL_checkbuffer(vm, 4, &capacity);
+        const auto size = static_cast<int32_t>(static_cast<uint32_t>(call.ctx.args[2]));
+        if (size < 1 || static_cast<std::size_t>(size) > capacity)
+            luaL_argerror(vm, 5, "text label size must be within the output buffer length");
+    }
 
     const vise_status_t status = self.host_.invoke_native(hash, call);
     copies.copy_back();
@@ -2272,8 +2490,8 @@ int Script::events_emit(lua_State* vm)
     if (!lua_isnoneornil(vm, 2)) {
         std::size_t nodes = 0;
         const char* err_msg = nullptr;
-        if (!lua_to_data_value(vm, 2, payload, 0u, nodes, vise::luau::max_event_string_bytes,
-                               err_msg)) {
+        if (!lua_to_data_value(vm, 2, payload, 0u, nodes, vise::luau::max_data_nodes,
+                               vise::luau::max_event_string_bytes, err_msg)) {
             luaL_argerror(vm, 2, err_msg ? err_msg : "invalid event payload");
         }
     }
@@ -2424,7 +2642,8 @@ int Script::storage_set(lua_State* vm)
     vise::luau::DataValue value;
     std::size_t nodes = 0;
     const char* err_msg = nullptr;
-    if (!lua_to_data_value(vm, 2, value, 0u, nodes, vise::luau::max_data_string_bytes, err_msg))
+    if (!lua_to_data_value(vm, 2, value, 0u, nodes, vise::luau::max_storage_value_nodes,
+                           vise::luau::max_data_string_bytes, err_msg))
         luaL_argerror(vm, 2, err_msg ? err_msg : "invalid storage value");
 
     const bool ok = self.storage_->set(key, std::move(value));
@@ -2474,15 +2693,38 @@ int Script::menu_sync(lua_State* vm)
 {
     std::size_t len = 0;
     const char* text = luaL_checklstring(vm, 1, &len);
-    const bool ok = vise::luau::write_menu_bridge_json(std::string_view(text, len));
+    auto& self = script(vm);
+    self.menu_publisher_ = true;
+    bool ok = false;
+    try {
+        using namespace vise::luau;
+        DataValue root;
+        if (!self.unloading_ && parse_json({text, len}, root, max_menu_bridge_bytes) &&
+            root.is_object()) {
+            auto& fields = std::get<DataObject>(root.value);
+            const auto it = fields.find("menus");
+            if (it != fields.end() && it->second.is_array()) {
+                auto& pages = std::get<DataArray>(it->second.value);
+                ok = self.menus_.update(self.chunk_, pages, self.loading_);
+                if (ok && self.loading_)
+                    self.pending_pages_ = std::move(pages);
+            }
+        }
+    } catch (...) {
+        ok = false;
+    }
     lua_pushboolean(vm, ok ? 1 : 0);
     return 1;
 }
 
 int Script::menu_poll_cmd(lua_State* vm)
 {
+    const auto& self = script(vm);
     const auto cmd = vise::luau::read_menu_bridge_cmd_json();
-    if (!cmd) {
+    // Read-only listeners and initial stale-click snapshots see the raw mailbox.
+    // Once live, publishers only receive commands for pages they actually own.
+    if (!cmd || (self.menu_publisher_ && !self.loading_ &&
+                 !self.menus_.accepts(self.chunk_, *cmd))) {
         lua_pushnil(vm);
         return 1;
     }
@@ -3090,6 +3332,8 @@ void Script::unload(UnloadReason reason)
     if (!vm_ || loading_ || unloading_)
         return;
     unloading_ = true;
+    if (reason != UnloadReason::reload)
+        menus_.release(chunk_, host_);
 
     std::string_view reason_name = "shutdown";
     if (reason == UnloadReason::reload)
@@ -3123,6 +3367,7 @@ void Script::unload(UnloadReason reason)
         lua_unref(vm, fn_ref);
     }
     unload_handler_count_ = 0;
+    release_gameui_entries();
     release_texture_sets();
 
     // The cleanup is done, but the VM lives until every script leaving in this pass has
@@ -3166,23 +3411,39 @@ void Script::pump_gameui_settings()
     const auto* bridge = gameui_bridge(vm);
     if (!bridge || !bridge->settings_row_poll)
         return;
-    for (auto& entry : gameui_setting_rows_) {
+    // A handler can remove itself, close a section or append rows. Removals
+    // invalidate refs in place until the pass ends. Never retain a vector
+    // reference across a callback, even when it reports an error.
+    const auto count = gameui_setting_rows_.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto entry = gameui_setting_rows_[i];
+        if (entry.callback == LUA_NOREF)
+            continue;
         int32_t value = 0;
         int32_t changed = 0;
-        if (bridge->settings_row_poll(bridge->ctx, entry.id, &value, &changed) != VISE_OK)
-            continue;
-        if (!changed || entry.callback == LUA_NOREF)
+        const auto status = bridge->settings_row_poll(bridge->ctx, entry.id, &value, &changed);
+        if (status == VISE_ERR_NOT_FOUND) {
+            lua_unref(vm, entry.callback);
+            gameui_setting_rows_[i].callback = LUA_NOREF;
+        }
+        if (status != VISE_OK || !changed)
             continue;
         const int saved_top = lua_gettop(vm);
+        reset_execution();
         lua_getref(vm, entry.callback);
-        lua_pushinteger(vm, value);
-        if (lua_pcall(vm, 1, 0, 0) != LUA_OK) {
+        lua_pushboolean(vm, value != 0);
+        const bool previous = std::exchange(in_tick_event_, true);
+        const int result = lua_pcall(vm, 1, 0, 0);
+        in_tick_event_ = previous;
+        if (result != LUA_OK) {
             report(vm, "settings row callback failed");
-            lua_unref(vm, entry.callback);
-            entry.callback = LUA_NOREF;
+            auto& ref = gameui_setting_rows_[i].callback;
+            if (ref != LUA_NOREF)
+                lua_unref(vm, std::exchange(ref, LUA_NOREF));
         }
         lua_settop(vm, saved_top);
     }
+    std::erase_if(gameui_setting_rows_, [](const auto& entry) { return entry.callback == LUA_NOREF; });
 }
 
 void Script::release_owned_canvases() noexcept
@@ -3300,7 +3561,8 @@ struct Runtime {
         out.active_listeners = event_bus.active_listener_count();
 
         if (!directory) {
-            out.storage_keys = queued_storage.size();
+            out.storage_keys = caller && caller->is_loading() ? caller->storage_key_count()
+                                                              : queued_storage.size();
         } else {
             const std::filesystem::path* caller_path =
                 (caller && caller->is_loading()) ? caller->storage_path() : nullptr;
@@ -3375,13 +3637,16 @@ struct Runtime {
     bool replace(std::unique_ptr<Script>& script, const std::string& source, const char* chunk,
                  vise::luau::ScriptStorage* shared_storage,
                  std::optional<std::filesystem::path> owned_storage_path,
-                 bool storage_path_rejected)
+                 bool storage_path_rejected, ModuleVersions* rejected_modules = nullptr)
     {
         auto candidate = std::make_unique<Script>(
-            host, this, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
+            host, this, menus, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
             storage_path_rejected, limits.max_storage_bytes, directory.has_value());
-        if (!candidate->load(source, chunk))
+        if (!candidate->load(source, chunk)) {
+            if (rejected_modules)
+                *rejected_modules = std::move(candidate->dependencies);
             return false;
+        }
 
         // The candidate initialized, so the running version is going away: let it clean up
         // while its VM, timers and event subscriptions are still intact.
@@ -3400,7 +3665,7 @@ struct Runtime {
     void poll_directory(double dt)
     {
         const bool was_unavailable = directory->unavailable();
-        const auto* sources = directory->poll(dt);
+        const auto* sources = directory->poll(dt, true);
         if (!was_unavailable && directory->unavailable())
             report_directory_unavailable();
         if (!sources)
@@ -3430,14 +3695,55 @@ struct Runtime {
                 return false;
             return !(keep_oversized && entry.second.active && oversized.contains(entry.first));
         });
+        // Resolve shared dependencies once per poll. Keep failed candidates separate
+        // so fixing a newly introduced import retries the edit without losing the live VM.
+        ModuleVersions current;
+        std::string buffer;
         for (const auto& [name, source] : *sources) {
             auto& entry = watched[name];
-            if (entry.loaded_source == source) {
-                entry.rejected_source.reset();
-                continue;
+            const bool running = entry.loaded_source == source;
+            const bool rejected_edit = entry.rejected_source == source;
+            if (running || rejected_edit) {
+                auto version_for = [&](const std::string& key) {
+                    auto [it, inserted] = current.try_emplace(key);
+                    if (inserted && !read_module(directory->directory(), key,
+                                                 limits.max_source_bytes, buffer))
+                        it->second = std::hash<std::string>{}(buffer);
+                    return it->second;
+                };
+                auto matches = [&](const ModuleVersions& dependencies) {
+                    for (const auto& [key, version] : dependencies) {
+                        if (version_for(key) != version)
+                            return false;
+                    }
+                    return true;
+                };
+                if (running && matches(entry.active->dependencies)) {
+                    entry.rejected_source.reset();
+                    entry.rejected_modules.clear();
+                    entry.pending_modules.clear();
+                    continue;
+                }
+                if (rejected_edit && matches(entry.rejected_modules)) {
+                    entry.pending_modules.clear();
+                    continue;
+                }
+                // Only edits need a private snapshot for the second poll.
+                ModuleVersions observed;
+                auto remember = [&](const ModuleVersions& dependencies) {
+                    for (const auto& dependency : dependencies)
+                        observed.emplace(dependency.first, version_for(dependency.first));
+                };
+                if (running)
+                    remember(entry.active->dependencies);
+                if (rejected_edit)
+                    remember(entry.rejected_modules);
+                if (entry.pending_modules != observed) {
+                    entry.pending_modules = std::move(observed);
+                    continue;
+                }
             }
-            if (entry.rejected_source == source)
-                continue;
+            entry.pending_modules.clear();
 
             std::string candidate_source = source;
             const std::string chunk = "@" + std::string(name.begin(), name.end());
@@ -3446,7 +3752,8 @@ struct Runtime {
             auto storage_path = vise::luau::resolve_storage_path(directory->directory(), stem);
             const bool rejected = !storage_path.has_value();
             if (replace(entry.active, source, chunk.c_str(), nullptr, std::move(storage_path),
-                        rejected)) {
+                        rejected, &entry.rejected_modules)) {
+                entry.rejected_modules.clear();
                 entry.loaded_source = std::move(candidate_source);
                 entry.rejected_source.reset();
             } else {
@@ -3531,6 +3838,16 @@ struct Runtime {
         }
     }
 
+    void release_gameui_resources() noexcept
+    {
+        if (active)
+            active->detach_gameui();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->detach_gameui();
+        }
+    }
+
     void unload_all(Script::UnloadReason reason) noexcept
     {
         if (active)
@@ -3544,6 +3861,8 @@ struct Runtime {
     struct WatchedScript {
         std::optional<std::string> loaded_source;
         std::optional<std::string> rejected_source;
+        ModuleVersions rejected_modules;
+        ModuleVersions pending_modules;
         std::unique_ptr<Script> active;
     };
 
@@ -3556,10 +3875,16 @@ struct Runtime {
     double max_tick_us = 0.0;
     std::optional<vise_luau_ui_bridge_v1> ui_bridge;
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
+    uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
     mutable std::mutex texture_set_users_mutex;
     mutable std::map<uint64_t, uint32_t> texture_set_users;
+    // The host deduplicates stations by name. A candidate and the outgoing
+    // script may both hold the same ID. Access is serialized by runtime_mutex.
+    using StationOwner = std::pair<const Script*, uint32_t>;
+    mutable std::vector<StationOwner> station_owners;
+    MenuRegistry menus;
     EventBus event_bus;
     vise::luau::ScriptStorage queued_storage;
     std::optional<std::string> pending;
@@ -4014,11 +4339,6 @@ int Script::require_module(lua_State* vm)
         return 1;
     }
 
-    const auto resolved =
-        vise::luau::resolve_module_path(self.runtime_->directory->directory(), name_view);
-    if (!resolved)
-        luaL_errorL(vm, "require() rejected invalid or missing module");
-
     for (const auto& loading_name : self.module_loading_stack_) {
         if (loading_name == module_key)
             luaL_errorL(vm, "circular require detected: %s", module_key.c_str());
@@ -4026,19 +4346,19 @@ int Script::require_module(lua_State* vm)
     if (self.module_loading_stack_.size() >= vise::luau::max_require_depth)
         luaL_errorL(vm, "require() nesting depth limit exceeded");
 
-    const std::size_t max_bytes = self.runtime_->limits.max_source_bytes;
     std::string source;
     try {
-        std::ifstream file(*resolved, std::ios::binary);
-        if (!file.is_open())
-            luaL_errorL(vm, "require() could not open module");
-        std::vector<char> buffer(max_bytes + 1u);
-        file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        if (file.bad())
-            luaL_errorL(vm, "require() failed to read module");
-        if (!file.eof() || file.gcount() > static_cast<std::streamsize>(max_bytes))
-            luaL_errorL(vm, "require() module exceeds source size limit");
-        source.assign(buffer.data(), static_cast<std::size_t>(file.gcount()));
+        const char* error = read_module(self.runtime_->directory->directory(), name_view,
+                                        self.runtime_->limits.max_source_bytes, source);
+        if (name_len <= vise::luau::max_module_name_bytes &&
+            self.dependencies.size() < max_watched_modules_per_script) {
+            ModuleVersion version;
+            if (!error)
+                version = std::hash<std::string>{}(source);
+            self.dependencies.try_emplace(module_key, version);
+        }
+        if (error)
+            luaL_errorL(vm, "%s", error);
     } catch (const std::bad_alloc&) {
         luaL_errorL(vm, "require() out of memory");
     }
@@ -4205,13 +4525,14 @@ const char* optional_gameui_text(lua_State* vm, int index)
     return lua_isnoneornil(vm, index) ? "" : luaL_checkstring(vm, index);
 }
 
-// Reads an array of 0..4 strings (answers or choices). `storage` keeps the
+// Answers and groups allow four labels, pages allow five. `storage` keeps the
 // bytes alive while `pointers` are passed to the bridge.
 bool read_gameui_strings(
     lua_State* vm,
     int index,
     std::vector<std::string>& storage,
-    std::vector<const char*>& pointers)
+    std::vector<const char*>& pointers,
+    int limit = 4)
 {
     storage.clear();
     pointers.clear();
@@ -4220,7 +4541,7 @@ bool read_gameui_strings(
     if (lua_type(vm, index) != LUA_TTABLE)
         return false;
     const auto count = static_cast<int>(lua_objlen(vm, index));
-    if (count > 4)
+    if (count > limit)
         return false;
     storage.reserve(static_cast<std::size_t>(count));
     for (int i = 1; i <= count; ++i) {
@@ -4245,6 +4566,13 @@ int Script::gameui_available(lua_State* vm)
     return 1;
 }
 
+int Script::gameui_generation(lua_State* vm)
+{
+    const auto* runtime = script(vm).owner_runtime();
+    lua_pushnumber(vm, runtime ? runtime->gameui_generation : 0u);
+    return 1;
+}
+
 int Script::gameui_status(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -4265,6 +4593,8 @@ int Script::gameui_notice(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->notice_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     int32_t kind = 0;
     if (!read_gameui_kind(vm, 1, kind)) {
         lua_pushboolean(vm, 0);
@@ -4301,6 +4631,8 @@ int Script::gameui_hud(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->hud_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto type = static_cast<int32_t>(luaL_checkinteger(vm, 1));
     const char* title = optional_gameui_text(vm, 2);
     const char* body = optional_gameui_text(vm, 3);
@@ -4332,6 +4664,8 @@ int Script::gameui_hud_poll(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->hud_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     int32_t answer = 0;
     const vise_status_t status = bridge->hud_poll(bridge->ctx, id, &answer);
@@ -4346,8 +4680,52 @@ int Script::gameui_cancel(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->notice_cancel)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     return push_gameui_ok(vm, bridge->notice_cancel(bridge->ctx, id));
+}
+
+bool read_gameui_id(lua_State* vm, int index, uint32_t& id)
+{
+    uint64_t value = 0u;
+    if (lua_type(vm, index) != LUA_TNUMBER || !read_gameui_u64(vm, index, value) ||
+        value == 0u || value > (std::numeric_limits<uint32_t>::max)())
+        return false;
+    id = static_cast<uint32_t>(value);
+    return true;
+}
+
+// Reserve before making a host call so allocation failure cannot orphan a handle.
+template <typename Add, typename... Args>
+int add_gameui_entry(lua_State* vm, std::vector<uint32_t>& owned, Add add, void* ctx, Args... args)
+{
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
+    uint32_t id = 0u;
+    const auto status = add(ctx, args..., &id);
+    if (status != VISE_OK || id == 0u)
+        return push_gameui_status(vm, status == VISE_OK ? VISE_ERR_INTERNAL : status);
+    owned.push_back(id);
+    return push_gameui_id(vm, status, id);
+}
+
+template <typename Remove>
+int remove_gameui_entry(lua_State* vm, std::vector<uint32_t>& owned, Remove remove, void* ctx)
+{
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    const auto status = remove(ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
 }
 
 int Script::gameui_prompt(lua_State* vm)
@@ -4355,10 +4733,11 @@ int Script::gameui_prompt(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->prompt_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* desc = luaL_checkstring(vm, 1);
-    uint32_t id = 0u;
-    const vise_status_t status = bridge->prompt_show(bridge->ctx, desc, &id);
-    return push_gameui_id(vm, status, id);
+    return add_gameui_entry(vm, script(vm).owned_prompts_, bridge->prompt_show, bridge->ctx,
+                            desc);
 }
 
 int Script::gameui_prompt_pressed(lua_State* vm)
@@ -4366,9 +4745,19 @@ int Script::gameui_prompt_pressed(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
+    if (!bridge->prompt_pressed)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& owned = script(vm).owned_prompts_;
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     int32_t pressed = 0;
     const vise_status_t status = bridge->prompt_pressed(bridge->ctx, id, &pressed);
+    if (status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
     if (status != VISE_OK)
         return push_gameui_status(vm, status);
     lua_pushboolean(vm, pressed != 0 ? 1 : 0);
@@ -4380,8 +4769,10 @@ int Script::gameui_prompt_hide(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->prompt_hide(bridge->ctx, id));
+    if (!bridge->prompt_hide)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    return remove_gameui_entry(vm, script(vm).owned_prompts_, bridge->prompt_hide,
+                               bridge->ctx);
 }
 
 int Script::gameui_group(lua_State* vm)
@@ -4389,6 +4780,8 @@ int Script::gameui_group(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->group_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* heading = optional_gameui_text(vm, 1);
     std::vector<std::string> storage;
     std::vector<const char*> choices;
@@ -4397,11 +4790,8 @@ int Script::gameui_group(lua_State* vm)
         lua_pushliteral(vm, "choices must be an array of 1 to 4 strings");
         return 2;
     }
-    uint32_t id = 0u;
-    const vise_status_t status =
-        bridge->group_show(bridge->ctx, heading, choices.data(),
-                           static_cast<uint32_t>(choices.size()), &id);
-    return push_gameui_id(vm, status, id);
+    return add_gameui_entry(vm, script(vm).owned_groups_, bridge->group_show, bridge->ctx,
+                            heading, choices.data(), static_cast<uint32_t>(choices.size()));
 }
 
 int Script::gameui_group_poll(lua_State* vm)
@@ -4409,9 +4799,19 @@ int Script::gameui_group_poll(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
+    if (!bridge->group_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& owned = script(vm).owned_groups_;
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     int32_t choice = 0;
     const vise_status_t status = bridge->group_poll(bridge->ctx, id, &choice);
+    if (status == VISE_ERR_NOT_FOUND || (status == VISE_OK && choice > 0))
+        owned.erase(it);
     if (status != VISE_OK)
         return push_gameui_status(vm, status);
     lua_pushnumber(vm, static_cast<double>(choice));
@@ -4423,8 +4823,10 @@ int Script::gameui_group_close(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->group_close(bridge->ctx, id));
+    if (!bridge->group_close)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    return remove_gameui_entry(vm, script(vm).owned_groups_, bridge->group_close,
+                               bridge->ctx);
 }
 
 int Script::gameui_page(lua_State* vm)
@@ -4432,26 +4834,36 @@ int Script::gameui_page(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* heading = luaL_checkstring(vm, 1);
     const char* body = luaL_checkstring(vm, 2);
     std::vector<std::string> storage;
     std::vector<const char*> buttons;
-    if (!read_gameui_strings(vm, 3, storage, buttons) || buttons.empty() ||
-        buttons.size() > 5u) {
+    if (!read_gameui_strings(vm, 3, storage, buttons, 5) || buttons.empty()) {
         lua_pushboolean(vm, 0);
         lua_pushliteral(vm, "buttons must be an array of 1 to 5 strings");
         return 2;
     }
-    const auto priority = static_cast<uint32_t>(
-        std::max<lua_Integer>(0, luaL_optinteger(vm, 4, 0)));
-    const auto background = static_cast<uint32_t>(
-        std::max<lua_Integer>(0, luaL_optinteger(vm, 5, 0)));
+    uint64_t priority = 0u;
+    uint64_t background = 0u;
+    if (!read_gameui_u64(vm, 4, priority) || priority > 255u ||
+        !read_gameui_u64(vm, 5, background) || background > 6u)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
     uint64_t handle = 0u;
+    auto& owned = script(vm).owned_pages_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     const vise_status_t status =
         bridge->page_show(bridge->ctx, heading, body, buttons.data(),
-                          static_cast<uint32_t>(buttons.size()), priority, background, &handle);
-    if (status != VISE_OK)
-        return push_gameui_status(vm, status);
+                          static_cast<uint32_t>(buttons.size()), static_cast<uint32_t>(priority),
+                          static_cast<uint32_t>(background), &handle);
+    if (status != VISE_OK || handle == 0u)
+        return push_gameui_status(vm, status == VISE_OK ? VISE_ERR_INTERNAL : status);
+    owned.push_back(handle);
     std::array<char, 19> text{};
     std::snprintf(text.data(), text.size(), "0x%016llX",
                   static_cast<unsigned long long>(handle));
@@ -4464,13 +4876,22 @@ int Script::gameui_page_close(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_close)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t handle = 0u;
     if (!read_gameui_u64(vm, 1, handle) || handle == 0u) {
         lua_pushboolean(vm, 0);
         lua_pushliteral(vm, "handle must be a non-zero 64-bit key");
         return 2;
     }
-    return push_gameui_ok(vm, bridge->page_close(bridge->ctx, handle));
+    auto& owned = script(vm).owned_pages_;
+    const auto it = std::find(owned.begin(), owned.end(), handle);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    const auto status = bridge->page_close(bridge->ctx, handle);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
 }
 
 int Script::gameui_page_update(lua_State* vm)
@@ -4478,12 +4899,18 @@ int Script::gameui_page_update(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_update)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t handle = 0u;
     if (!read_gameui_u64(vm, 1, handle) || handle == 0u) {
         lua_pushboolean(vm, 0);
         lua_pushliteral(vm, "handle must be a non-zero 64-bit key");
         return 2;
     }
+    auto& owned = script(vm).owned_pages_;
+    const auto it = std::find(owned.begin(), owned.end(), handle);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     const char* heading = lua_isnoneornil(vm, 2) ? "" : luaL_checkstring(vm, 2);
     const char* body = luaL_checkstring(vm, 3);
     return push_gameui_ok(vm, bridge->page_update(bridge->ctx, handle, heading, body));
@@ -4494,12 +4921,18 @@ int Script::gameui_page_poll(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t handle = 0u;
     if (!read_gameui_u64(vm, 1, handle) || handle == 0u) {
         lua_pushboolean(vm, 0);
         lua_pushliteral(vm, "handle must be a non-zero 64-bit key");
         return 2;
     }
+    auto& owned = script(vm).owned_pages_;
+    const auto it = std::find(owned.begin(), owned.end(), handle);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     int32_t slot = 0;
     const vise_status_t status = bridge->page_poll(bridge->ctx, handle, &slot);
     if (status != VISE_OK)
@@ -4513,16 +4946,48 @@ int Script::gameui_phone_app_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const char* name = luaL_checkstring(vm, 1);
-    const char* label = optional_gameui_text(vm, 2);
+    if (!bridge->phone_app_add || !bridge->phone_app_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
     uint64_t icon = 0u;
-    if (!read_gameui_u64(vm, 3, icon)) {
-        lua_pushboolean(vm, 0);
-        lua_pushliteral(vm, "icon must be a 64-bit key");
-        return 2;
+    uint64_t stock_id = 0u;
+    if (!read_gameui_u64(vm, 3, icon) || lua_type(vm, 1) != LUA_TSTRING ||
+        (!lua_isnoneornil(vm, 2) && lua_type(vm, 2) != LUA_TSTRING) ||
+        (!lua_isnoneornil(vm, 4) && lua_type(vm, 4) != LUA_TNUMBER) ||
+        !read_gameui_u64(vm, 4, stock_id) || stock_id > (std::numeric_limits<uint32_t>::max)())
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    // A 4th argument makes the tile a clone of that stock app.
+    if (stock_id != 0u &&
+        (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_app_add_clone),
+                            sizeof(bridge->phone_app_add_clone)) ||
+         !bridge->phone_app_add_clone))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    std::size_t name_size = 0u;
+    std::size_t label_size = 0u;
+    const char* name = lua_tolstring(vm, 1, &name_size);
+    const char* label = lua_tolstring(vm, 2, &label_size);
+    if (!name_size || std::memchr(name, '\0', name_size) ||
+        (label && std::memchr(label, '\0', label_size)))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    auto& owned = script(vm).owned_phone_apps_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
     }
     uint32_t id = 0u;
-    const vise_status_t status = bridge->phone_app_add(bridge->ctx, name, label, icon, &id);
+    const auto status =
+        stock_id != 0u
+            ? bridge->phone_app_add_clone(bridge->ctx, name, label, icon,
+                                          static_cast<uint32_t>(stock_id), &id)
+            : bridge->phone_app_add(bridge->ctx, name, label, icon, &id);
+    if (id != 0u && (status == VISE_OK || status == VISE_ERR_UNAVAILABLE)) {
+        // The core returns the allocated id even when the home grid is closed.
+        if (std::find(owned.begin(), owned.end(), id) == owned.end())
+            owned.push_back(id);
+        return push_gameui_id(vm, VISE_OK, id);
+    }
     return push_gameui_id(vm, status, id);
 }
 
@@ -4531,8 +4996,195 @@ int Script::gameui_phone_app_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->phone_app_remove(bridge->ctx, id));
+    if (!bridge->phone_app_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& owned = script(vm).owned_phone_apps_;
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    const auto status = bridge->phone_app_remove(bridge->ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
+}
+
+int Script::gameui_phone_app_poll(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_app_poll),
+                           sizeof(bridge->phone_app_poll)) || !bridge->phone_app_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_phone_apps_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    uint32_t opened_id = 0u;
+    const auto status = bridge->phone_app_poll(bridge->ctx, id, &opened_id);
+    return push_gameui_id(vm, status, opened_id);
+}
+
+// vise.gameui.phone.app_lock(id, locked) -> true | false, reason
+int Script::gameui_phone_app_lock(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_app_lock),
+                           sizeof(bridge->phone_app_lock)) || !bridge->phone_app_lock)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id) || lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_phone_apps_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    return push_gameui_ok(vm, bridge->phone_app_lock(bridge->ctx, id, lua_toboolean(vm, 2) ? 1 : 0));
+}
+
+bool gameui_contacts_present(const vise_gameui_api_v1& bridge) noexcept
+{
+    return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, phone_contact_poll),
+                             sizeof(bridge.phone_contact_poll)) &&
+           bridge.phone_contact_add && bridge.phone_contact_remove && bridge.phone_contact_poll;
+}
+
+int Script::gameui_phone_contact_add(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_contacts_present(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t requested_id = 0u;
+    uint64_t picture = 0u;
+    if ((!lua_isnoneornil(vm, 4) && !read_gameui_id(vm, 4, requested_id)) ||
+        !read_gameui_u64(vm, 3, picture) || lua_type(vm, 1) != LUA_TSTRING ||
+        (!lua_isnoneornil(vm, 2) && lua_type(vm, 2) != LUA_TSTRING))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    std::size_t name_size = 0u;
+    std::size_t subtitle_size = 0u;
+    const char* name = lua_tolstring(vm, 1, &name_size);
+    const bool has_subtitle = lua_type(vm, 2) == LUA_TSTRING;
+    const char* subtitle = has_subtitle ? lua_tolstring(vm, 2, &subtitle_size) : "";
+    if (std::memchr(name, '\0', name_size) || std::memchr(subtitle, '\0', subtitle_size))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    auto& owned = script(vm).owned_phone_contacts_;
+    if (requested_id != 0u &&
+        std::find(owned.begin(), owned.end(), requested_id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    uint32_t id = 0u;
+    if (requested_id == 0u) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_UNAVAILABLE);
+        }
+    }
+    const auto status = bridge->phone_contact_add(
+        bridge->ctx, requested_id, name, subtitle, picture, &id);
+    if (status == VISE_OK && requested_id == 0u)
+        owned.push_back(id);
+    return push_gameui_id(vm, status, id);
+}
+
+int Script::gameui_phone_contact_remove(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_contacts_present(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& owned = script(vm).owned_phone_contacts_;
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    const auto status = bridge->phone_contact_remove(bridge->ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
+}
+
+int Script::gameui_phone_contact_poll(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_contacts_present(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_phone_contacts_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    uint32_t called_id = 0u;
+    const auto status = bridge->phone_contact_poll(bridge->ctx, id, &called_id);
+    return push_gameui_id(vm, status, called_id);
+}
+
+void Script::release_gameui_entries() noexcept
+{
+    if (runtime_ && vm_) {
+        const auto& owners = runtime_->station_owners;
+        for (std::size_t i = owners.size(); i-- > 0;) {
+            if (owners[i].first == this)
+                (void)release_radio_station(owners[i].second, true);
+        }
+    }
+    if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
+                 owned_groups_.empty() && owned_pages_.empty() &&
+                 owned_phone_contacts_.empty() && owned_phone_apps_.empty()))
+        return;
+    const auto* bridge = gameui_bridge(vm_.get());
+    if (bridge && bridge->prompt_hide) {
+        for (const auto id : owned_prompts_)
+            (void)bridge->prompt_hide(bridge->ctx, id);
+    }
+    owned_prompts_.clear();
+    if (bridge && bridge->pause_row_remove) {
+        for (const auto id : owned_pause_rows_)
+            (void)bridge->pause_row_remove(bridge->ctx, id);
+    }
+    owned_pause_rows_.clear();
+    if (bridge && bridge->group_close) {
+        for (const auto id : owned_groups_)
+            (void)bridge->group_close(bridge->ctx, id);
+    }
+    owned_groups_.clear();
+    if (bridge && bridge->page_close) {
+        for (const auto handle : owned_pages_)
+            (void)bridge->page_close(bridge->ctx, handle);
+    }
+    owned_pages_.clear();
+    if (bridge && bridge->phone_app_remove) {
+        for (const auto id : owned_phone_apps_)
+            (void)bridge->phone_app_remove(bridge->ctx, id);
+    }
+    owned_phone_apps_.clear();
+    if (bridge && gameui_contacts_present(*bridge)) {
+        for (const auto id : owned_phone_contacts_)
+            (void)bridge->phone_contact_remove(bridge->ctx, id);
+    }
+    owned_phone_contacts_.clear();
 }
 
 int Script::gameui_phone_reminder_add(lua_State* vm)
@@ -4540,6 +5192,8 @@ int Script::gameui_phone_reminder_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_reminder_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* title = luaL_checkstring(vm, 1);
     const char* body = optional_gameui_text(vm, 2);
     uint32_t id = 0u;
@@ -4552,6 +5206,8 @@ int Script::gameui_phone_message_send(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_message_send)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* thread = luaL_checkstring(vm, 1);
     const char* body = luaL_checkstring(vm, 2);
     uint32_t id = 0u;
@@ -4564,6 +5220,8 @@ int Script::gameui_phone_feed_post(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_feed_post)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* title = luaL_checkstring(vm, 1);
     const char* body = optional_gameui_text(vm, 2);
     uint64_t picture = 0u;
@@ -4583,6 +5241,8 @@ int Script::gameui_phone_wallpaper_set(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_wallpaper_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 1, picture) || picture == 0u) {
         lua_pushboolean(vm, 0);
@@ -4597,6 +5257,8 @@ int Script::gameui_phone_picture_set(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_picture_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 1, picture) || picture == 0u) {
         lua_pushboolean(vm, 0);
@@ -4669,10 +5331,11 @@ int Script::gameui_pause_row_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->pause_row_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* label = luaL_checkstring(vm, 1);
-    uint32_t id = 0u;
-    const vise_status_t status = bridge->pause_row_add(bridge->ctx, label, &id);
-    return push_gameui_id(vm, status, id);
+    return add_gameui_entry(vm, script(vm).owned_pause_rows_, bridge->pause_row_add, bridge->ctx,
+                            label);
 }
 
 int Script::gameui_pause_row_remove(lua_State* vm)
@@ -4680,8 +5343,10 @@ int Script::gameui_pause_row_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->pause_row_remove(bridge->ctx, id));
+    if (!bridge->pause_row_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    return remove_gameui_entry(vm, script(vm).owned_pause_rows_, bridge->pause_row_remove,
+                               bridge->ctx);
 }
 
 int Script::gameui_settings_section_add(lua_State* vm)
@@ -4689,6 +5354,8 @@ int Script::gameui_settings_section_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->settings_section_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* name = luaL_checkstring(vm, 1);
     uint32_t id = 0u;
     const vise_status_t status = bridge->settings_section_add(bridge->ctx, name, &id);
@@ -4700,15 +5367,15 @@ int Script::gameui_settings_section_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->settings_section_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
-    if (status == VISE_OK) {
-        auto& rows = script(vm).gameui_setting_rows_;
-        for (auto& entry : rows) {
-            if (entry.callback != LUA_NOREF)
-                lua_unref(vm, entry.callback);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        for (auto& entry : script(vm).gameui_setting_rows_) {
+            if (entry.section == id && entry.callback != LUA_NOREF)
+                lua_unref(vm, std::exchange(entry.callback, LUA_NOREF));
         }
-        rows.clear();
     }
     return push_gameui_ok(vm, status);
 }
@@ -4721,21 +5388,16 @@ int Script::gameui_settings_row_add(lua_State* vm)
     const auto section = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const char* label = luaL_checkstring(vm, 2);
 
-    int32_t kind = 0;
-    if (!lua_isnoneornil(vm, 3)) {
-        if (lua_isnumber(vm, 3)) {
-            kind = static_cast<int32_t>(lua_tointeger(vm, 3));
-        } else if (const char* text = lua_tostring(vm, 3); text && std::strcmp(text, "bool") == 0) {
-            kind = 0;
-        } else {
-            lua_pushboolean(vm, 0);
-            lua_pushliteral(vm, "kind must be 0 or \"bool\" (the lent row is a switch)");
-            return 2;
-        }
-    }
-    if (kind != 0) {
+    if (!bridge->settings_row_add_ex || (!lua_isnoneornil(vm, 5) && !bridge->settings_row_poll))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    constexpr int32_t kind = 0;
+    if (!lua_isnoneornil(vm, 3) &&
+        !(lua_type(vm, 3) == LUA_TNUMBER && lua_tonumber(vm, 3) == 0) &&
+        !(lua_type(vm, 3) == LUA_TSTRING && lua_objlen(vm, 3) == 4u &&
+          std::strcmp(lua_tostring(vm, 3), "bool") == 0)) {
         lua_pushboolean(vm, 0);
-        lua_pushliteral(vm, "not_supported: only bool switch rows are lent");
+        lua_pushliteral(vm, "kind must be 0 or \"bool\" (the lent row is a switch)");
         return 2;
     }
 
@@ -4743,9 +5405,10 @@ int Script::gameui_settings_row_add(lua_State* vm)
     if (!lua_isnoneornil(vm, 4)) {
         if (lua_isboolean(vm, 4))
             value = lua_toboolean(vm, 4) ? 1 : 0;
-        else if (lua_isnumber(vm, 4))
-            value = static_cast<int32_t>(lua_tointeger(vm, 4));
-        if (value != 0 && value != 1) {
+        else if (lua_type(vm, 4) == LUA_TNUMBER &&
+                 (lua_tonumber(vm, 4) == 0 || lua_tonumber(vm, 4) == 1))
+            value = lua_tonumber(vm, 4) == 1 ? 1 : 0;
+        else {
             lua_pushboolean(vm, 0);
             lua_pushliteral(vm, "value must be false/0 or true/1");
             return 2;
@@ -4758,6 +5421,12 @@ int Script::gameui_settings_row_add(lua_State* vm)
             lua_pushboolean(vm, 0);
             lua_pushliteral(vm, "on_change must be a function");
             return 2;
+        }
+        auto& rows = script(vm).gameui_setting_rows_;
+        try {
+            rows.reserve(rows.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
         }
         lua_pushvalue(vm, 5);
         callback_ref = lua_ref(vm, -1);
@@ -4773,7 +5442,7 @@ int Script::gameui_settings_row_add(lua_State* vm)
         return push_gameui_status(vm, status);
     }
     if (callback_ref != LUA_NOREF)
-        script(vm).gameui_setting_rows_.push_back({id, callback_ref});
+        script(vm).gameui_setting_rows_.push_back({section, id, callback_ref});
     return push_gameui_id(vm, status, id);
 }
 
@@ -4782,17 +5451,14 @@ int Script::gameui_settings_row_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->settings_row_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_row_remove(bridge->ctx, id);
-    if (status == VISE_OK) {
-        auto& rows = script(vm).gameui_setting_rows_;
-        for (auto it = rows.begin(); it != rows.end(); ++it) {
-            if (it->id != id)
-                continue;
-            if (it->callback != LUA_NOREF)
-                lua_unref(vm, it->callback);
-            rows.erase(it);
-            break;
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        for (auto& entry : script(vm).gameui_setting_rows_) {
+            if (entry.id == id && entry.callback != LUA_NOREF)
+                lua_unref(vm, std::exchange(entry.callback, LUA_NOREF));
         }
     }
     return push_gameui_ok(vm, status);
@@ -4803,6 +5469,8 @@ int Script::gameui_radio_station_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->radio_station_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* label = luaL_checkstring(vm, 1);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 2, picture)) {
@@ -4810,10 +5478,43 @@ int Script::gameui_radio_station_add(lua_State* vm)
         lua_pushliteral(vm, "picture must be a 64-bit key");
         return 2;
     }
+    auto& self = script(vm);
+    auto& owners = self.runtime_->station_owners;
+    try {
+        owners.reserve(owners.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
-    const vise_status_t status =
-        bridge->radio_station_add(bridge->ctx, label, picture, &id);
+    const auto status = bridge->radio_station_add(bridge->ctx, label, picture, &id);
+    if (status != VISE_OK || id == 0u)
+        return push_gameui_status(vm, status == VISE_OK ? VISE_ERR_INTERNAL : status);
+    const Runtime::StationOwner owner{&self, id};
+    if (std::find(owners.begin(), owners.end(), owner) == owners.end())
+        owners.push_back(owner);
     return push_gameui_id(vm, status, id);
+}
+
+vise_status_t Script::release_radio_station(uint32_t id, bool discard) noexcept
+{
+    auto& owners = runtime_->station_owners;
+    const auto it = std::find(owners.begin(), owners.end(), Runtime::StationOwner{this, id});
+    if (it == owners.end())
+        return VISE_ERR_NOT_FOUND;
+
+    vise_status_t status = VISE_OK;
+    const bool shared = std::any_of(owners.begin(), owners.end(), [this, id](const auto& owner) {
+        return owner.first != this && owner.second == id;
+    });
+    if (!shared) {
+        const auto* bridge = gameui_bridge(vm_.get());
+        status = bridge && bridge->radio_station_remove
+                     ? bridge->radio_station_remove(bridge->ctx, id)
+                     : VISE_ERR_NOT_SUPPORTED;
+    }
+    if (discard || status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owners.erase(it);
+    return status;
 }
 
 int Script::gameui_radio_station_remove(lua_State* vm)
@@ -4821,8 +5522,12 @@ int Script::gameui_radio_station_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->radio_station_remove(bridge->ctx, id));
+    if (!bridge->radio_station_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    return push_gameui_ok(vm, script(vm).release_radio_station(id, false));
 }
 
 int Script::gameui_radio_tile_set(lua_State* vm)
@@ -4830,7 +5535,15 @@ int Script::gameui_radio_tile_set(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    const auto station = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
+    if (!bridge->radio_tile_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t station = 0u;
+    if (!read_gameui_id(vm, 1, station))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& self = script(vm);
+    const auto& owners = self.runtime_->station_owners;
+    if (std::find(owners.begin(), owners.end(), Runtime::StationOwner{&self, station}) == owners.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 2, picture) || picture == 0u) {
         lua_pushboolean(vm, 0);
@@ -4845,6 +5558,8 @@ int Script::gameui_picture_load(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->picture_load)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* path = luaL_checkstring(vm, 1);
     const char* name = lua_isnoneornil(vm, 2) ? nullptr : luaL_checkstring(vm, 2);
     uint64_t key = 0u;
@@ -4869,6 +5584,8 @@ int Script::gameui_picture_release(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->picture_release)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t key = 0u;
     if (!read_gameui_u64(vm, 1, key) || key == 0u) {
         lua_pushboolean(vm, 0);
@@ -4878,17 +5595,44 @@ int Script::gameui_picture_release(lua_State* vm)
     return push_gameui_ok(vm, bridge->picture_release(bridge->ctx, key));
 }
 
+// vise.gameui.mission_flag() -> true while a mission holds the flag
+// SET_MISSION_FLAG sets, false when not, or nil and why.
+int Script::gameui_mission_flag(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, mission_flag_get),
+                           sizeof(bridge->mission_flag_get)) ||
+        !bridge->mission_flag_get) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(VISE_ERR_UNAVAILABLE));
+        return 2;
+    }
+    int32_t on = 0;
+    const vise_status_t status = bridge->mission_flag_get(bridge->ctx, &on);
+    if (status != VISE_OK) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, on != 0);
+    return 1;
+}
+
 int Script::gameui_picture_bind(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->picture_bind)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t asset_key = 0u;
     uint64_t picture_key = 0u;
+    // No picture (nil or 0) removes the asset's alias.
     if (!read_gameui_u64(vm, 1, asset_key) || !read_gameui_u64(vm, 2, picture_key) ||
-        asset_key == 0u || picture_key == 0u) {
+        asset_key == 0u) {
         lua_pushboolean(vm, 0);
-        lua_pushliteral(vm, "asset and picture must be non-zero 64-bit keys");
+        lua_pushliteral(vm, "asset must be a non-zero 64-bit key, picture a 64-bit key or nil");
         return 2;
     }
     return push_gameui_ok(
@@ -4904,7 +5648,7 @@ int Script::gameui_texture_set(lua_State* vm)
     if (!bridge ||
         !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, texture_set_request),
                            sizeof(bridge->texture_set_request)) ||
-        !bridge->texture_set_request) {
+        !bridge->texture_set_request || !bridge->texture_set_release) {
         lua_pushnil(vm);
         lua_pushliteral(vm, "game ui bridge unavailable");
         return 2;
@@ -4935,37 +5679,43 @@ int Script::gameui_texture_set(lua_State* vm)
     return 1;
 }
 
-bool Script::forget_texture_set(uint64_t key)
+vise_status_t Script::release_texture_set(uint64_t key, bool discard) noexcept
 {
     const auto it = std::find(texture_sets_used_.begin(), texture_sets_used_.end(), key);
     if (it == texture_sets_used_.end())
-        return false;
-    texture_sets_used_.erase(it);
-    if (const Runtime* runtime = owner_runtime()) {
+        return VISE_ERR_NOT_FOUND;
+
+    const Runtime* runtime = owner_runtime();
+    if (runtime) {
         std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
         const auto users = runtime->texture_set_users.find(key);
-        if (users != runtime->texture_set_users.end()) {
-            if (users->second > 1u) {
-                --users->second;
-                return false;
-            }
-            runtime->texture_set_users.erase(users);
+        if (users != runtime->texture_set_users.end() && users->second > 1u) {
+            --users->second;
+            texture_sets_used_.erase(it);
+            return VISE_OK;
         }
     }
-    return true;
+
+    // The host can temporarily refuse an off-thread release. Keep the final
+    // owner for a later tick unless the script or bridge is going away.
+    const auto* bridge = gameui_bridge(vm_.get());
+    const auto status = bridge && bridge->texture_set_release
+                            ? bridge->texture_set_release(bridge->ctx, key)
+                            : VISE_ERR_UNAVAILABLE;
+    if (discard || status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        texture_sets_used_.erase(it);
+        if (runtime) {
+            std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
+            runtime->texture_set_users.erase(key);
+        }
+    }
+    return status;
 }
 
-// Unloading: the sets this script held go back, unless another script uses them.
-void Script::release_texture_sets()
+void Script::release_texture_sets() noexcept
 {
-    if (texture_sets_used_.empty() || !vm_)
-        return;
-    const auto* bridge = gameui_bridge(vm_.get());
-    const auto keys = texture_sets_used_;
-    for (const uint64_t key : keys) {
-        if (forget_texture_set(key) && bridge && bridge->texture_set_release)
-            (void)bridge->texture_set_release(bridge->ctx, key);
-    }
+    while (!texture_sets_used_.empty())
+        (void)release_texture_set(texture_sets_used_.back(), true);
 }
 
 int Script::gameui_texture_set_release(lua_State* vm)
@@ -4982,22 +5732,7 @@ int Script::gameui_texture_set_release(lua_State* vm)
         lua_pushliteral(vm, "key must be a non-zero 64-bit key (number or 0x string)");
         return 2;
     }
-    auto& self = script(vm);
-    const bool mine = std::find(self.texture_sets_used_.begin(), self.texture_sets_used_.end(), key) !=
-                      self.texture_sets_used_.end();
-    if (mine && !self.forget_texture_set(key)) {
-        lua_pushboolean(vm, 1); // another script still uses it: the hold stays
-        return 1;
-    }
-    if (!mine) {
-        // Not this script's: never release a set other scripts hold.
-        if (const Runtime* runtime = self.owner_runtime()) {
-            std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
-            if (runtime->texture_set_users.count(key) != 0u)
-                return push_gameui_ok(vm, VISE_ERR_NOT_FOUND);
-        }
-    }
-    return push_gameui_ok(vm, bridge->texture_set_release(bridge->ctx, key));
+    return push_gameui_ok(vm, script(vm).release_texture_set(key, false));
 }
 
 // vise.gameui.game_atlas() -> atlas table, or nil and why ("building" while
@@ -5162,6 +5897,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->shutting_down = true;
         runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
+        runtime->release_gameui_resources();
         runtime->gameui.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
     }
@@ -5245,7 +5981,11 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
             bridge->version != VISE_GAMEUI_API_VERSION || !bridge->ctx)
             return VISE_ERR_ABI_MISMATCH;
     }
-    runtime->gameui.store(bridge, std::memory_order_release);
+    if (runtime->gameui.load(std::memory_order_acquire) != bridge) {
+        runtime->release_gameui_resources();
+        ++runtime->gameui_generation;
+        runtime->gameui.store(bridge, std::memory_order_release);
+    }
     return VISE_OK;
 }
 

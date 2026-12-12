@@ -87,10 +87,9 @@
 --     two are on screen).
 --   * The game's idle camera (after about 30 s without input) hides the list
 --     until the player presses any button.
---   * Words a reload left on the pool's labels go back on the module's first
---     update, but a list left open stays on screen with gameplay input off until
---     a script opens and closes it again: close it in a vise.on_unload handler,
---     or before you save a script that has one open.
+--   * Reloading or removing the script closes its list and restores lent
+--     labels on hosts with vise.on_unload. Close it yourself when disabling
+--     the feature while the script stays loaded.
 
 local ListMenu = {}
 
@@ -470,6 +469,18 @@ end
 -- closes, the row that was highlighted last (to open it there again).
 function ListMenu.highlighted(): number
     return highlight + 1
+end
+
+-- Shutdown runs outside the script tick, where native calls are unavailable.
+if type(vise.on_unload) == "function" then
+    local registered, why = pcall(vise.on_unload, function(reason: string)
+        if reason ~= "shutdown" then
+            ListMenu.close()
+        end
+    end)
+    if not registered then
+        vise.log("ListMenu: could not register unload cleanup: " .. tostring(why))
+    end
 end
 
 return ListMenu

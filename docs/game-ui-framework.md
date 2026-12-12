@@ -81,7 +81,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | :--- | :--- | :--- | :--- |
 | Hint box (`hint`, `notice("hint")`) | **Luau** | - | 7 |
 | Notice kinds `tip`, `toast`, `banner`, `big`, `card`, `choice` | - | **Native** (`notice`) | 7 |
-| HUD message types/cards (`hud.show`, `hud.clear`, `hud.status`, `hud.empty`) | - | **Native** | 7 |
+| HUD message types/cards (`hud.show`, `hud.clear`) | - | **Native** | 7 |
 | Interaction prompt (`prompt`, `prompt_at`, `prompt_on`) | **Luau** | Optional (`prompt`) | 4 |
 | Interaction group / menu beside a thing (`group`) | - | **Native** | 4 |
 | List menu (`menu`, `close_menu`, `is_menu_open`) | **Luau** | Optional (`menu`) | 5 |
@@ -89,6 +89,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | Own page in the title UI (`page`, `close_page`) | - | **Native** | 3 |
 | Own Scaleform movie (`movie`, `close_movie`) | - | **Native** | 3 |
 | Phone apps/grid (`phone.app`, `phone.open`) | - | **Native** | 6 |
+| Phone Contacts (`phone.contact`) | - | Requires `phone_contacts=ready` | 6 |
 | Phone reminders (`phone.reminder`) | - | **Native** | 6 |
 | WhatUp/messages (`phone.message`) | - | **Native** | 6 |
 | Social feed/posts (`phone.post`) | - | **Native** | 6 |
@@ -109,7 +110,7 @@ not installed) and `capabilities.hint` is `"luau"`; with it, `capabilities.notic
 is `"native"` while `capabilities.hint` stays `"luau"`. That is deliberate: the
 hint box is not the tip/toast/banner/big/card/choice family and the native table
 has no hint kind. The detailed capability keys are
-`notice_kinds`, `phone_apps`, `phone_reminders`, `phone_messages`, `phone_feed`,
+`notice_kinds`, `phone_apps`, `phone_contacts`, `phone_reminders`, `phone_messages`, `phone_feed`,
 `phone_wallpaper`, `phone_pictures`, `pause_rows`, `settings_rows` and
 `radio_stations`. `capabilities.map` is `"luau"` while the blip natives are
 available and `false` otherwise.
@@ -155,10 +156,27 @@ GameUI.hint(title, body, seconds?) -> id | false?, err?
 `kind` is `"hint"`, `"tip"`, `"toast"`, `"banner"`, `"big"`, `"card"` or
 `"choice"`. Without the bridge only `"hint"` works, through
 `VISE::_SHOW_HINT`; every other kind returns `false, "native notice types not
-installed"`. `opts` is `{ seconds?, picture?, answers?, category? }` and is
-passed to the bridge unchanged: `picture` is an image path for `card`,
-`answers` is 1..4 `string` or `{ text = ..., enabled = ..., hold_ms = ... }`
-rows for `choice`, and `category` is an optional joaat filter.
+installed"`. The native adapter accepts a picture path or key for `card`.
+For `choice`, pass one to four answer labels as strings or `{ text = "..." }`
+rows. Native answers cannot be disabled and have no custom hold duration.
+
+```luau
+local id, reason = GameUI.notice("choice", "Route", "Pick a stop", {
+    seconds = 8,
+    answers = { "Beach", "Downtown" },
+    on_answer = function(slot, notice_id)
+        vise.log("Notice " .. notice_id .. " picked " .. slot)
+    end,
+})
+```
+
+Call `GameUI.update()` each tick. The callback receives the one-based answer
+slot and notice ID once. Clearing a notice, closing GameUI or reaching the
+timeout removes its prompts without firing the callback. Choices use one
+script timer each and default to eight seconds when `seconds` is zero or absent.
+Call `GameUI.close_all()` before clearing all script timers. Without a callback
+you can read the answer yourself with `vise.gameui.hud_poll(id)`.
+`GameUI.hud.show("choice", ...)` accepts the same options.
 
 The hint is UTF-8, at most 255 bytes per buffer, with no control characters.
 `seconds` is 0..60 (0 means leave it up); the hint default is 6. `ask` uses 8.
@@ -249,8 +267,11 @@ Bridge-only. `page` is the title's alert screen: heading, literal body, 1..5
 buttons and one of its six backgrounds, drawn by the title. `movie` is a
 Scaleform movie and is not installed yet. `page` takes
 `{ id?, title?, body?, buttons?, priority?, background?, on_button? }`; buttons
-are labels (or `{ text = ... }`), `background` is 1..6 (0 = none), and
-`on_button(slot)` gets the pressed slot 1..5; the page closes on that press.
+are labels (or `{ text = ... }`), `priority` is 0..255, `background` is 1..6 (0 = none), and
+`on_button(slot)` gets the pressed slot 1..5 and the page closes on that press.
+If the native host temporarily refuses a page or group close, `GameUI.update()`
+retries cleanup without delivering more selections. Pages and groups created
+inside selection callbacks start polling on the next update.
 `movie` takes `{ name, x?, y?, w?, h?, on_close? }`. `movie` returns
 `"native movies not installed"` today.
 
@@ -264,12 +285,15 @@ GameUI.hud.empty() -> boolean, err?
 ```
 
 Bridge-only for the HUD message manager's types and cards. `hud.show("hint", ...)`
-falls back to the hint box, the same as `GameUI.hint`.
+falls back to the hint box, the same as `GameUI.hint`. The built-in native
+adapter cannot query queue status. `hud.status` returns `nil` and `hud.empty`
+returns `false`, both with an explanation. Other providers may expose status.
 
 ### Phone (bridge-only)
 
 ```luau
 GameUI.phone.app(opts) -> id?, err?
+GameUI.phone.contact(opts) -> id?, err?
 GameUI.phone.open(app) -> boolean, err?
 GameUI.phone.reminder(opts) -> id?, err?
 GameUI.phone.message(opts) -> id?, err?
@@ -279,8 +303,24 @@ GameUI.phone.picture(opts) -> id?, err?
 GameUI.phone.remove(kind, id) -> boolean, err?
 ```
 
-`kind` for `remove` is `"app"`, `"reminder"`, `"message"`, `"post"` or
-`"picture"`. Option shapes are in the provider contract below.
+`kind` for `remove` is `"app"`, `"contact"`, `"reminder"`, `"message"`,
+`"post"` or `"picture"`. Option shapes are in the provider contract below.
+
+Check `GameUI.capabilities.phone_contacts == "native"` before registering a
+contact. The bridge advertises `phone_contacts=ready` only when the required
+symbols and hooks are available. Otherwise registration can return
+`nil, "not_supported"`. Selection events identify the custom contact row.
+[Phone Contacts findings](re-deep/phone-contacts-1.0.2.1.md)
+
+A provider that supports Contacts returns a numeric id from
+`GameUI.phone.contact({ name, subtitle?, picture?, on_call? })`. Pass that id
+as `opts.id` when updating the registration. `picture` is a picture key.
+`GameUI.update()` polls active registrations and invokes `on_call(id)` once
+per consumed event. `GameUI.phone.remove("contact", id)` and
+`GameUI.close_all()` release registrations. Raw Luau callers can use
+`vise.gameui.phone_contact_add(name, subtitle?, picture?, id?)`,
+`vise.gameui.phone_contact_remove(id)` and `vise.gameui.phone_contact_poll(id)`.
+The raw poll returns the called id or `0` while idle.
 
 ### Pause and Settings (bridge-only)
 
@@ -406,7 +446,11 @@ already has that label. `GameUI.set_label` can only rewrite labels the game
 already has.
 
 Custom POIs (default `persist = true`) are saved as JSON under the
-`gameui_map_pois` key in `vise.storage`, at most 128. Coordinates and names are
+`gameui_map_pois` key in `vise.storage`, at most 128. The script's total storage
+byte limit still applies. If a point appears but the write fails, `map.poi`
+returns its live id and a warning. A failed save after `remove_poi` or `clear`
+returns `false` and a reason. The live changes remain visible until reload.
+Points with `persist = false` require no storage writes. Coordinates and names are
 validated before anything reaches a native. Saved POIs reload when
 `game_ui.luau` is required and are added when natives are available.
 `GameUI.update` checks their blips (about every 30 updates) with
@@ -416,8 +460,9 @@ calling game script made, and VISE's ticks run under more than one script, so
 it is asked only for a blip at `0, 0, 0`, which `GET_BLIP_COORDS` cannot tell
 from a missing one. Only POIs are re-added, because their coords are
 stored; a plain `GameUI.blip` stays the caller's to keep or remove.
-`GameUI.close_all` removes the live blips but keeps the saved entries so they
-return on the next load; `map.clear` deletes them.
+`GameUI.close_all()` discards temporary points and hides saved points until the
+next load. Saved points remain in `map.list_pois()` and count toward the limit.
+New points appear immediately. Use `map.clear()` to delete saved points.
 
 `map.open` and `map.close` return `false` with a reason. There is no verified
 way to open just the Map screen: the pause menu launches app `0x8646B488`, and
@@ -438,7 +483,7 @@ error text.
 
 | Provider function | Arguments | Returns |
 | :--- | :--- | :--- |
-| `notice(kind, title, body, opts)` | `kind` is `hint` or one of the six notice kinds; `opts = { seconds?, picture?, answers?, category? }` | `id, err?` |
+| `notice(kind, title, body, opts)` | `kind` is `hint` or one of the six notice kinds; `opts = { seconds?, picture?, answers?, on_answer?, category? }` | `id, err?` |
 | `hud_show(kind, title, body, opts)` | same as `notice` | `id, err?` |
 | `hud_clear(id)` | message id | `ok, err?` |
 | `hud_status(id)` | message id | `"queued"`, `"shown"` or `"done"`, err? |
@@ -454,13 +499,14 @@ error text.
 | `movie_play(opts)` | `{ name, x?, y?, w?, h?, on_close? }` | `id, err?` |
 | `movie_close(id)` | movie id | `bool, err?` |
 | `phone_app(opts)` | `{ id, label, icon?, on_select? }` | `id, err?` |
+| `phone_contact(opts)` | `{ id?, name, subtitle?, picture?, on_call? }` | `id, err?` |
 | `phone_open(app)` | app id | `bool, err?` |
 | `phone_reminder(opts)` | `{ title, body, icon?, due? }` | `id, err?` |
 | `phone_message(opts)` | `{ conversation, sender, body, picture? }` | `id, err?` |
 | `phone_post(opts)` | `{ author, body, picture? }` | `id, err?` |
 | `phone_wallpaper(opts)` | `{ path }` or a path string | `bool, err?` |
 | `phone_picture(opts)` | `{ path, name? }` | `id, err?` |
-| `phone_remove(kind, id)` | `kind` is `app`, `reminder`, `message`, `post` or `picture` | `bool, err?` |
+| `phone_remove(kind, id)` | `kind` is `app`, `contact`, `reminder`, `message`, `post` or `picture` | `bool, err?` |
 | `pause_row(opts)` | `{ text, on_select?, enabled?, section? }` | `id, err?` |
 | `pause_remove(id)` | row id | `bool, err?` |
 | `settings_row(opts)` | `{ section, label, kind = toggle/choice/slider, value?, on_change? }` | `id, err?` |
@@ -489,6 +535,13 @@ notices, HUD types, groups, pages, phone, pause, Settings and radio) to the
 provider contract above. The facade's `provider()` builds it on every call; it is used
 only while `vise.gameui.available()` is true and the expected native functions
 are present, so offline or partial hosts keep the Luau fallbacks unchanged.
+`vise.gameui.generation()` returns a number that changes when the host clears
+or replaces its native table. Rebinding the same table leaves it unchanged.
+A mod that uses raw native IDs should compare this value across updates,
+discard stale IDs and register its controls again when it changes. GameUI
+forgets old registrations and the runtime detaches Settings callbacks, so the
+new host can reuse IDs without receiving stale poll or cleanup requests.
+
 Notice kinds, HUD types, groups, pages, phone entries, pause rows, Settings
 sections/rows and radio stations/tiles are native when the bridge is there.
 
@@ -505,9 +558,10 @@ What stays Luau even with the bridge:
 
 Native limits the adapter reports instead of faking: a group choice cannot be
 `enabled = false`, a group cannot change its text after opening, a group has no
-cancel signal (so `on_cancel` does not fire), pause/Settings rows do not report
-presses or changes and Settings rows are label-only, phone apps cannot be
-opened and only apps can be removed, and a HUD message has no status read.
+cancel signal (so `on_cancel` does not fire), pause rows do not report
+presses, and a HUD message has no status read. Settings supports boolean switches
+with an `on_change(enabled: boolean)` callback. Phone apps cannot be opened
+programmatically. Apps and contacts can be removed.
 Group positions (`at`/`entity`) are ignored because the native prompt is at the
 player. `opts.category` is documented as ignored: the native record picks its
 own category. Fields with no native counterpart are ignored too: pause row
@@ -529,14 +583,15 @@ mints an id for the facade and `phone.remove("picture", id)` returns a reason.
   a new menu survives the callback.
 - **Prompt lifecycle.** A prompt is owned by the game script VISE is ticking in
   and disappears on a save load. `update` drops prompts whose `exists()` is
-  false. Remove your own prompts when the mod turns off; VISE has no unload
-  hook.
+  false. Remove your own prompts when the mod turns off.
 - **Offline.** `vise.native.available()` is checked before every native.
   Offline, prompts/menus/hints/labels/blips return their reason; `update` is a
   no-op; image/sound return `false` if the build lacks them.
-- **Hot reload.** No natives at load time. A hot reload leaves old prompts and
-  a menu behind until `close_all` runs in the new version or the next save
-  load; call `GameUI.close_all()` from `vise.on_unload` when available.
+- **Hot reload.** GameUI calls `close_all()` on script replacement and removal.
+  It skips shutdown because native calls are unavailable then. Call `close_all()`
+  when disabling a feature while the script stays loaded. A later call retries
+  pause rows, Settings entries and radio stations the bridge could not release.
+  Cleanup during unload is best effort because the old VM gets no more ticks.
 - **Text bytes.** Every title text is UTF-8, at most 255 bytes, with no control
   characters. The facade rejects the call before a native sees it.
 - **Menu rows of your words** borrow labels from `ListMenu.LABEL_POOL` while the

@@ -240,6 +240,8 @@ VSCODE_DIR="${REPO_ROOT}/sdk/vscode"
 LUAU_TYPES_FILE="${REPO_ROOT}/sdk/luau/vise.d.luau"
 GUIDE_MD="${REPO_ROOT}/docs/linux-runner-guide.md"
 LICENSE_FILE="${REPO_ROOT}/LICENSE"
+VALIDATOR_PY="${REPO_ROOT}/scripts/validate-luau-scripts.py"
+ABI_PATCHES="${REPO_ROOT}/docs/ragetools-pr-patches.json"
 MANAGE_PY="${REPO_ROOT}/scripts/vise-manage.py"
 MANAGE_SH="${REPO_ROOT}/scripts/vise-manage.sh"
 MANAGE_PS1="${REPO_ROOT}/scripts/vise-manage.ps1"
@@ -326,6 +328,8 @@ fi
 [ -f "$LUAU_TYPES_FILE" ] || MISSING+=("sdk/luau/vise.d.luau (expected at '${LUAU_TYPES_FILE}')")
 [ -f "$GUIDE_MD" ] || MISSING+=("README.md (expected at '${GUIDE_MD}')")
 [ -f "$LICENSE_FILE" ] || MISSING+=("LICENSE (expected at '${LICENSE_FILE}')")
+[ -f "$VALIDATOR_PY" ] || MISSING+=("tools/validate-luau-scripts.py")
+[ -f "$ABI_PATCHES" ] || MISSING+=("tools/ragetools-pr-patches.json")
 [ -f "$MANAGE_PY" ] || MISSING+=("tools/vise-manage.py (expected at '${MANAGE_PY}')")
 [ -f "$MANAGE_SH" ] || MISSING+=("tools/vise-manage.sh (expected at '${MANAGE_SH}')")
 [ -f "$MANAGE_PS1" ] || MISSING+=("tools/vise-manage.ps1 (expected at '${MANAGE_PS1}')")
@@ -405,6 +409,12 @@ for example_file in "${EXAMPLE_FILES[@]}"; do
     copy_data "$example_file" "scripts/examples/${base_name}"
 done
 
+# Preserve the script-relative paths used by GameUI.picture_load and GameUI.sound.
+for asset in game_ui_quadrants.png game_ui_demo/icon.png game_ui_demo/wallpaper.png \
+             game_ui_demo/wallpaper_blurred.png game_ui_demo/click.wav; do
+    copy_data "$EXAMPLES_DIR/$asset" "scripts/examples/$asset"
+done
+
 if [ "${#EXAMPLE_PICTURE_FILES[@]}" -gt 0 ]; then
     for picture_file in "${EXAMPLE_PICTURE_FILES[@]}"; do
         base_name="$(basename "$picture_file")"
@@ -431,6 +441,8 @@ chmod 0644 "${BUNDLE_ROOT}/vise.ini"
 
 copy_data "$GUIDE_MD" "README.md"
 copy_data "$LICENSE_FILE" "LICENSE"
+copy_data "$VALIDATOR_PY" "tools/validate-luau-scripts.py"
+copy_data "$ABI_PATCHES" "tools/ragetools-pr-patches.json"
 copy_data "$MANAGE_PY" "tools/vise-manage.py"
 chmod 0755 "${BUNDLE_ROOT}/tools/vise-manage.py"
 copy_data "$MANAGE_SH" "tools/vise-manage.sh"

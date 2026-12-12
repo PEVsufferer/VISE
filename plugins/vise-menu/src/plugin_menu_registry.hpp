@@ -432,11 +432,6 @@ public:
     // re-enter the registry without deadlocking.
     bool invoke_action(vise_menu_ext_handle_t handle) {
         std::function<void()> cb;
-        bool is_luau = false;
-        std::string menu_id;
-        std::string item_id;
-        std::filesystem::path cmd_path;
-        uint64_t seq = 0u;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             auto it = std::find_if(items_.begin(), items_.end(),
@@ -444,17 +439,14 @@ public:
             if (it == items_.end() || it->kind != ExtItemKind::Action) {
                 return false;
             }
-            cb = it->on_action;
-            is_luau = (it->source == ExtSource::LuauJson);
-            if (is_luau) {
-                menu_id = it->page_id;
-                item_id = it->command_id;
-                cmd_path = cmd_json_path_;
-                seq = ++cmd_seq_;
+            // Serialize publication with sequence allocation. The mailbox has
+            // one destination and one temporary file shared by both commands.
+            if (it->source == ExtSource::LuauJson) {
+                return !cmd_json_path_.empty() &&
+                       write_luau_command(cmd_json_path_, ++cmd_seq_, it->page_id,
+                                          it->command_id, "action", false);
             }
-        }
-        if (is_luau && !cmd_path.empty()) {
-            (void)write_luau_command(cmd_path, seq, menu_id, item_id, "action", false);
+            cb = it->on_action;
         }
         if (cb) {
             try {
@@ -468,11 +460,6 @@ public:
     // Updates toggle state under lock and invokes the callback outside the lock.
     bool invoke_toggle(vise_menu_ext_handle_t handle, bool enabled) {
         std::function<void(bool)> cb;
-        bool is_luau = false;
-        std::string menu_id;
-        std::string item_id;
-        std::filesystem::path cmd_path;
-        uint64_t seq = 0u;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             auto it = std::find_if(items_.begin(), items_.end(),
@@ -480,18 +467,14 @@ public:
             if (it == items_.end() || it->kind != ExtItemKind::Toggle) {
                 return false;
             }
+            if (it->source == ExtSource::LuauJson &&
+                (cmd_json_path_.empty() ||
+                 !write_luau_command(cmd_json_path_, ++cmd_seq_, it->page_id,
+                                     it->command_id, "toggle", enabled))) {
+                return false;
+            }
             it->toggle_state = enabled;
             cb = it->on_toggle;
-            is_luau = (it->source == ExtSource::LuauJson);
-            if (is_luau) {
-                menu_id = it->page_id;
-                item_id = it->command_id;
-                cmd_path = cmd_json_path_;
-                seq = ++cmd_seq_;
-            }
-        }
-        if (is_luau && !cmd_path.empty()) {
-            (void)write_luau_command(cmd_path, seq, menu_id, item_id, "toggle", enabled);
         }
         if (cb) {
             try {
@@ -879,7 +862,7 @@ private:
             items_.end());
     }
 
-    static bool write_luau_command(const std::filesystem::path& cmd_path,
+    bool write_luau_command(const std::filesystem::path& cmd_path,
                                    uint64_t seq,
                                    std::string_view menu_id,
                                    std::string_view item_id,
@@ -887,6 +870,7 @@ private:
                                    bool value) {
         std::ostringstream os;
         os << "{\n"
+           << "  \"session\": \"" << cmd_session_ << "\",\n"
            << "  \"seq\": " << seq << ",\n"
            << "  \"menu_id\": \"" << menu_settings_detail::escape_json(menu_id) << "\",\n"
            << "  \"item_id\": \"" << menu_settings_detail::escape_json(item_id) << "\",\n"
@@ -911,6 +895,10 @@ private:
     std::filesystem::file_time_type last_json_mtime_{};
     std::uintmax_t last_json_size_ = 0u;
     bool has_json_fingerprint_ = false;
+    // A reloaded registry starts at sequence one. Keep its session opaque
+    // to Luau so timestamp precision never depends on floating point.
+    const std::string cmd_session_ = std::to_string(
+        std::chrono::system_clock::now().time_since_epoch().count());
     uint64_t cmd_seq_ = 0u;
 };
 

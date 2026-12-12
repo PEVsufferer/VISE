@@ -1,13 +1,13 @@
 --!strict
 -- Native Game UI picture example (vise.gameui.picture_load).
 --
--- Loads the 2x2 test picture shipped beside this file (top row red/green,
+-- Loads the 2x2 test picture shipped in scripts/examples/ (top row red/green,
 -- bottom row blue/white; format R,G,B,A, rows top-down), posts a card with it,
 -- then releases it. On a host where pictures are not available (offline, or a
 -- build whose TxdStore checks fail) the call returns false and a reason; the
 -- card is posted without a picture instead.
 
-local ICON = "game_ui_quadrants.png" -- 2x2, red / green / blue / white
+local ICON = "examples/game_ui_quadrants.png" -- 2x2, red / green / blue / white
 local EXPECTED = "2x2"
 
 local started = false
