@@ -157,7 +157,7 @@ Configure, build, and smoke-test against the extracted offline kit **without lau
 ```powershell
 $kit = 'C:\SDK\VISE-Offline-Luau-0.1.0-windows-x64'
 
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+cmake -S . -B build -A x64 `
     "-DCMAKE_PREFIX_PATH=$kit" `
     -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 

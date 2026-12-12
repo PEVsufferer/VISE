@@ -87,10 +87,10 @@
 --     two are on screen).
 --   * The game's idle camera (after about 30 s without input) hides the list
 --     until the player presses any button.
---   * VISE has no unload hook. Words a reload left on the pool's labels go back
---     on the module's first update, but a list left open stays on screen with
---     gameplay input off until a script opens and closes it again, so close
---     the list before you save a script that has one open.
+--   * Words a reload left on the pool's labels go back on the module's first
+--     update, but a list left open stays on screen with gameplay input off until
+--     a script opens and closes it again: close it in a vise.on_unload handler,
+--     or before you save a script that has one open.
 
 local ListMenu = {}
 

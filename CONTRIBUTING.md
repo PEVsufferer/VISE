@@ -14,7 +14,7 @@ Thanks for taking an interest in **VISE** (*VI Script Extender*). This guide cov
 Requires Windows x64, Visual Studio 2022, and CMake 3.24+:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+cmake -S . -B build -A x64 `
   -DVISE_BUILD_HOSTS=ON `
   -DVISE_BUILD_PLUGINS=ON `
   -DVISE_BUILD_LUAU_TESTS=ON `

@@ -374,7 +374,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1 *host)
 
 ```powershell
 # Windows x64 — Configure the full suite (core, adapters, hosts, vise-menu.asi, Luau, DX12 overlay)
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+cmake -S . -B build -A x64 `
   -DVISE_BUILD_HOSTS=ON `
   -DVISE_BUILD_PLUGINS=ON `
   -DVISE_BUILD_ADAPTERS=ON `

@@ -215,7 +215,7 @@ VISE ships **2** complete, standalone C++20 example mods that build cleanly out 
 
 ```powershell
 # Build & test examples/cpp-telemetry-hud directly against in-tree sdk/
-cmake -S examples/cpp-telemetry-hud -B build/telemetry-hud -G "Visual Studio 17 2022" -A x64 -DVISE_SDK_ROOT=sdk
+cmake -S examples/cpp-telemetry-hud -B build/telemetry-hud -A x64 -DVISE_SDK_ROOT=sdk
 cmake --build build/telemetry-hud --config Release
 ctest --test-dir build/telemetry-hud -C Release --output-on-failure
 ```
@@ -412,7 +412,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1 *host)
 
 - **Windows x64**: Build and run `vise-sdk-host.exe` with the absolute `.asi` path:
   ```powershell
-  cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=C:\path\to\VISE-SDK"
+  cmake -S . -B build -A x64 "-DCMAKE_PREFIX_PATH=C:\path\to\VISE-SDK"
   cmake --build build --config Release
   $mod = (Resolve-Path -LiteralPath '.\build\modules\Release\my_mod.asi').Path
   & 'C:\path\to\VISE-SDK\bin\vise-sdk-host.exe' $mod

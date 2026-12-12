@@ -67,7 +67,7 @@ status snapshots, steady-clock tick dispatch, Luau auto-watch execution in
 On Windows with Visual Studio 2022 x64 tools and CMake 3.24 or newer:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON
+cmake -S . -B build -A x64 -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON
 cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure --no-tests=error
 cmake --build build --config Release
@@ -110,7 +110,7 @@ CMake downloads Luau 0.748 at a fixed commit and checks the archive SHA-256.
 The test loads the built first-party `vise-luau.asi` through the public ABI.
 
 ```powershell
-cmake -S . -B build/luau -G "Visual Studio 17 2022" -A x64 -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON -DVISE_BUILD_LUAU_TESTS=ON
+cmake -S . -B build/luau -A x64 -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON -DVISE_BUILD_LUAU_TESTS=ON
 cmake --build build/luau --config Debug
 ctest --test-dir build/luau -C Debug --output-on-failure --no-tests=error
 ```

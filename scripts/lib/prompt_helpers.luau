@@ -31,9 +31,9 @@
 -- A prompt belongs to the game script VISE was ticking in when it was made, and
 -- goes away when that script ends or a save is loaded: check `Prompt.exists`
 -- and make it again if you need it to stay. Prompts are not removed when your
--- script reloads (VISE has no unload hook), so remove them yourself when your
--- mod turns off; after a hot reload during development the old ones stay until
--- the next save load.
+-- script reloads, so remove them yourself when your mod turns off and in a
+-- vise.on_unload handler; otherwise after a hot reload during development the
+-- old ones stay until the next save load.
 
 local Prompt = {}
 
