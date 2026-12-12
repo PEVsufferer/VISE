@@ -1154,6 +1154,9 @@ bool test_picture_insertion()
 
     const uint64_t asset_key = 0x1234567890ABCDEFull;
     CHECK(api->picture_bind(api->ctx, asset_key, key) == VISE_OK);
+    CHECK(api->picture_bind(api->ctx, asset_key, 0u) == VISE_OK); // unbind
+    CHECK(api->picture_bind(api->ctx, asset_key, 0u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->picture_bind(api->ctx, asset_key, key) == VISE_OK);
     game_ui_set_override_ready(runtime, true);
     uint64_t reference[2] = {0u, asset_key};
     CHECK(game_ui_picture_ready(reference) == 1u);
@@ -2688,6 +2691,39 @@ bool test_pause_parser_detour()
     return true;
 }
 
+// SET_MISSION_FLAG's setter, laid out as 1.0.2.1 has it, with the flag after it.
+bool test_mission_flag_get()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    int32_t on = -1;
+    CHECK(api->mission_flag_get(api->ctx, nullptr) == VISE_ERR_INVALID_ARG);
+    runtime.image_base = 0u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_ERR_UNAVAILABLE);
+
+    alignas(16) std::array<uint8_t, 48> code{};
+    const uint8_t setter[15] = {0x38, 0x0D, 0, 0, 0, 0, 0x74, 0x06, 0x88, 0x0D, 0, 0, 0, 0, 0xC3};
+    std::memcpy(code.data(), setter, sizeof(setter));
+    const int32_t cmp_disp = 32 - 6;  // rip after the cmp
+    const int32_t mov_disp = 32 - 14; // rip after the mov
+    std::memcpy(code.data() + 2u, &cmp_disp, sizeof(cmp_disp));
+    std::memcpy(code.data() + 10u, &mov_disp, sizeof(mov_disp));
+    runtime.image_base = reinterpret_cast<uintptr_t>(code.data()) - 0x3E95DE0u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_OK && on == 0);
+    code[32] = 1u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_OK && on == 1);
+
+    // Displacements that disagree, or other code: not this build.
+    const int32_t other_disp = mov_disp + 1;
+    std::memcpy(code.data() + 10u, &other_disp, sizeof(other_disp));
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_ERR_NOT_SUPPORTED && on == 0);
+    code[0] = 0x90u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_ERR_NOT_SUPPORTED);
+    return true;
+}
+
 bool test_phone_app_grid()
 {
     reset_fake();
@@ -3695,7 +3731,8 @@ int main()
         !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
-        !test_pause_parser_detour() || !test_null_ctx_and_out_param_zeroing() ||
+        !test_pause_parser_detour() || !test_mission_flag_get() ||
+        !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||
         !test_thread_gate_all_surfaces() || !test_group_capacity_no_prompt_leak() ||
         !test_text_hook_fixed_double_buffer_and_no_slot_leaks() ||

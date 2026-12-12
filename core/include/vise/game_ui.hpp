@@ -272,7 +272,8 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* picture_release)(void* ctx, uint64_t key);
     /* Answer an existing title asset id with one of our pictures. Useful for
      * replacing a stock phone icon or radio tile; the picture must be loaded
-     * and the alias is removed with its picture. */
+     * and the alias is removed with its picture. Picture key 0 removes the
+     * alias of `asset_key` (NOT_FOUND when there is none). */
     vise_status_t (VISE_CALL* picture_bind)(
         void* ctx,
         uint64_t asset_key,
@@ -341,6 +342,9 @@ typedef struct vise_gameui_api_v1 {
 
     // Consume one home-grid launch. Returns zero when no launch is pending.
     vise_status_t (VISE_CALL* phone_app_poll)(void* ctx, uint32_t id, uint32_t* out_opened_id);
+    /* The flag SET_MISSION_FLAG sets (1.0.2.1 has no getter native): 1 while
+     * a mission holds it. NOT_SUPPORTED when the setter's bytes differ. */
+    vise_status_t (VISE_CALL* mission_flag_get)(void* ctx, int32_t* out_on);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

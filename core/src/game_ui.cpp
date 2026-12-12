@@ -2756,7 +2756,7 @@ vise_status_t picture_bind_impl(
     uint64_t asset_key,
     uint64_t picture_key) noexcept
 {
-    if (asset_key == 0u || picture_key == 0u)
+    if (asset_key == 0u)
         return VISE_ERR_INVALID_ARG;
     if (!runtime.thread_ready || !runtime.thread_ready())
         return VISE_ERR_UNAVAILABLE;
@@ -2764,6 +2764,15 @@ vise_status_t picture_bind_impl(
         return VISE_ERR_NOT_SUPPORTED;
 
     std::lock_guard<std::mutex> guard(runtime.picture_mutex);
+    if (picture_key == 0u) {
+        for (auto& alias : runtime.aliases) {
+            if (alias.asset_key == asset_key) {
+                alias = {};
+                return VISE_OK;
+            }
+        }
+        return VISE_ERR_NOT_FOUND;
+    }
     bool picture_found = false;
     for (const auto& picture : runtime.pictures) {
         if (picture.key == picture_key) {
@@ -4331,6 +4340,50 @@ bool phone_write_wallpaper(GameUiRuntime& runtime, uint64_t home, uint64_t key) 
     if (!phone_store_u64(runtime, field, key))
         return false;
     return phone_notify_field(runtime, field);
+}
+
+// SET_MISSION_FLAG's setter at +0x3E95DE0 (1.0.2.1 has no getter native):
+// cmp [rip+d], cl; je +6; mov [rip+d], cl; ret. The flag's address comes
+// from the displacements, which must agree.
+constexpr uint32_t mission_flag_setter_rva = 0x3E95DE0u;
+
+struct MissionFlagCall {
+    uint64_t setter = 0u;
+    vise_status_t status = VISE_ERR_NOT_SUPPORTED;
+    int32_t on = 0;
+};
+
+void mission_flag_thunk(void* user)
+{
+    auto& call = *static_cast<MissionFlagCall*>(user);
+    const auto* code = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(call.setter));
+    if (code[0] != 0x38u || code[1] != 0x0Du || code[6] != 0x74u || code[7] != 0x06u ||
+        code[8] != 0x88u || code[9] != 0x0Du || code[14] != 0xC3u)
+        return;
+    int32_t cmp_disp = 0;
+    int32_t mov_disp = 0;
+    std::memcpy(&cmp_disp, code + 2, sizeof(cmp_disp));
+    std::memcpy(&mov_disp, code + 10, sizeof(mov_disp));
+    const uint64_t flag = call.setter + 6u + static_cast<int64_t>(cmp_disp);
+    if (flag != call.setter + 14u + static_cast<int64_t>(mov_disp))
+        return;
+    call.on = *reinterpret_cast<const volatile uint8_t*>(static_cast<uintptr_t>(flag)) != 0u ? 1 : 0;
+    call.status = VISE_OK;
+}
+
+vise_status_t VISE_CALL api_mission_flag_get(void* ctx, int32_t* out_on) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || !out_on)
+        return VISE_ERR_INVALID_ARG;
+    *out_on = 0;
+    if (runtime->image_base == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    MissionFlagCall call{runtime->image_base + mission_flag_setter_rva};
+    if (invoke_guarded(mission_flag_thunk, &call).faulted)
+        return VISE_ERR_NOT_SUPPORTED;
+    *out_on = call.on;
+    return call.status;
 }
 
 struct PhoneRegisterCall {
@@ -9411,6 +9464,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_contact_remove = &api_phone_contact_remove;
     api.phone_contact_poll = &api_phone_contact_poll;
     api.phone_app_poll = &api_phone_app_poll;
+    api.mission_flag_get = &api_mission_flag_get;
     return &api;
 }
 
