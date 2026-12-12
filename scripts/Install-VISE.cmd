@@ -94,6 +94,7 @@ $RUNNER_PROCS = @(
 )
 
 $MANIFEST_NAME = '.vise-install-manifest.json'
+$CLI_MANIFEST_NAME = '.vise-manage-manifest.json'
 $UTF8_NO_BOM   = [System.Text.UTF8Encoding]::new($false)
 
 # User config files inside plugins/ that must NEVER be overwritten on upgrade or removed on uninstall.
@@ -416,20 +417,51 @@ function Get-FileSha256Lower {
 # What the last install wrote: its file list and the SHA-256 of each file (absent in older manifests).
 function Read-InstallRecord {
     param([Parameter(Mandatory = $true)][string]$Dir)
-    $record = @{ Found = $false; Files = @(); Hashes = @{} }
+    $record = @{ Found = $false; Files = @(); Hashes = @{}; HasCli = $false }
     $path = Join-Path $Dir $MANIFEST_NAME
-    if (-not [System.IO.File]::Exists($path)) { return $record }
-    try {
-        $data = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
-        if ($data.PSObject.Properties['installed_files']) {
-            $record.Files = @($data.installed_files | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ -replace '\\', '/' })
+    if ([System.IO.File]::Exists($path)) {
+        try {
+            $data = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
+            if ($data.PSObject.Properties['installed_files']) {
+                $record.Files = @($data.installed_files | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ -replace '\\', '/' })
+            }
+            if ($data.PSObject.Properties['file_hashes']) {
+                foreach ($prop in $data.file_hashes.PSObject.Properties) { $record.Hashes[$prop.Name] = [string]$prop.Value }
+            }
+            $record.Found = $true
+        } catch {
+            Write-Warn "Could not parse $MANIFEST_NAME; falling back to standard VISE file list."
         }
-        if ($data.PSObject.Properties['file_hashes']) {
-            foreach ($prop in $data.file_hashes.PSObject.Properties) { $record.Hashes[$prop.Name] = [string]$prop.Value }
+    }
+
+    # The latest installer owns overlapping paths. Keep older hashes for files
+    # the CLI does not ship, including the bundled tools and README files.
+    $cliPath = Join-Path $Dir $CLI_MANIFEST_NAME
+    if ([System.IO.File]::Exists($cliPath)) {
+        try {
+            $cli = [System.IO.File]::ReadAllText($cliPath) | ConvertFrom-Json
+            if ($cli.schema -cne 'vise.manage-manifest.v1' -or $cli.platform -cne 'windows') {
+                return $record
+            }
+            $hashes = @{}
+            foreach ($entry in $cli.files) {
+                $rel = [string]$entry.path
+                if (-not (Test-ManagedPayload -Rel $rel) -or $hashes.ContainsKey($rel) -or
+                    $entry.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid CLI file entry' }
+                $hashes[$rel] = $entry.sha256.ToLowerInvariant()
+            }
+            if (-not $hashes['vise_core.dll']) { throw 'Missing CLI core hash' }
+            $latest = -not $record.Found -or
+                [System.IO.File]::GetLastWriteTimeUtc($cliPath) -ge [System.IO.File]::GetLastWriteTimeUtc($path)
+            foreach ($rel in $hashes.Keys) {
+                if ($latest -or -not $record.Hashes[$rel]) { $record.Hashes[$rel] = $hashes[$rel] }
+            }
+            $record.Files = @($record.Files) + @($hashes.Keys)
+            $record.HasCli = $true
+            $record.Found = $true
+        } catch {
+            Write-Warn "Could not parse $CLI_MANIFEST_NAME; ignoring the CLI record."
         }
-        $record.Found = $true
-    } catch {
-        Write-Warn "Could not parse $MANIFEST_NAME; falling back to standard VISE file list."
     }
     return $record
 }
@@ -1460,7 +1492,7 @@ function Invoke-UninstallCore {
         }
         $existingTargets.Add($liveRel)
     }
-    $hasManifest = [System.IO.File]::Exists($manifestPath)
+    $hasManifest = $record.HasCli -or [System.IO.File]::Exists($manifestPath)
     $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
     $hasBackup = [System.IO.File]::Exists($xinputBak)
 
@@ -1506,6 +1538,10 @@ function Invoke-UninstallCore {
         }
         if ($hasManifest -and [System.IO.File]::Exists($manifestPath)) {
             [System.IO.File]::Delete($manifestPath)
+        }
+
+        if ($record.HasCli) {
+            [System.IO.File]::Delete((Join-Path $TargetDir $CLI_MANIFEST_NAME))
         }
 
         # Restore the pre-existing non-VISE xinput1_4.dll, unless another one has since taken its place.

@@ -72,6 +72,11 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - Upgrading with the Windows proxy switched off updates `xinput1_4.dll.off` in place. The proxy stays off until you run `toggle --on`. The doctor checks disabled copies against their original manifest entries.
 - The CLI installs the UI kit atlas from `scripts/lib/`, UI kit example PNGs, and the GameUI demo images and sound under `scripts/examples/`. Edited pictures get the same protection as edited scripts.
 
+On Windows, `install` and `doctor` read the more recently written record from
+`vise-manage` or `Install-VISE.cmd`. The JSON report names it in `manifest.source`.
+Keep both records with the runner if you switch installers. The CLI uses the
+recorded hashes to preserve edited scripts and recognize unchanged binaries.
+
 #### Bundle integrity and recovery
 
 When a bundle contains `SHA256SUMS.txt`, even a dry run verifies every listed file and requires a checksum for each installable payload. If a check fails, extract a fresh copy from a trusted release. The list detects corrupted or incomplete bundles. It cannot establish who published them. Local builds and older bundles without a list still work.

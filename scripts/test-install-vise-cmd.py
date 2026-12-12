@@ -73,6 +73,28 @@ class InstallViseCmdTests(unittest.TestCase):
     def exists(self, rel: str) -> bool:
         return (self.runner / rel).exists()
 
+    def test_one_click_upgrade_from_cli_preserves_edits_and_retires_records(self) -> None:
+        self.make_bundle("1")
+        files = []
+        for rel in ("vise_core.dll", "xinput1_4.dll", "plugins/vise-menu.asi",
+                    "scripts/mymod.luau", "scripts/lib/util.luau"):
+            data = (self.bundle / rel).read_bytes()
+            self.write(rel, data.decode())
+            files.append({"path": rel, "sha256": hashlib.sha256(data).hexdigest()})
+        cli_record = ".vise-manage-manifest.json"
+        self.write(cli_record, json.dumps({
+            "schema": "vise.manage-manifest.v1", "platform": "windows", "files": files,
+        }))
+        self.write("scripts/lib/util.luau", "my edits")
+        self.install("2")
+        self.assertEqual(self.read("scripts/lib/util.luau"), "my edits")
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 2")
+        self.assertFalse(list(self.runner.rglob("*.pre-vise.bak")))
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("scripts/lib/util.luau"), "my edits")
+        self.assertFalse(self.exists("scripts/mymod.luau"))
+        self.assertFalse(self.exists(cli_record))
+
     def test_in_place_install_tracks_only_verified_bundle_files(self) -> None:
         self.make_bundle("1")
         sums = "".join(

@@ -1053,6 +1053,36 @@ class ViseManageTests(unittest.TestCase):
                     self.assertEqual(integrity, ["warn"])
                     self.assertTrue(report["manifest"]["error"])
 
+    def test_cli_recognizes_one_click_install_and_preserves_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            cli = target / ".vise-manage-manifest.json"
+            record = json.loads(cli.read_text(encoding="utf-8"))
+            hashes = {row["path"]: row["sha256"] for row in record["files"]}
+            tool = target / "tools/vise-manage.py"
+            tool.parent.mkdir()
+            tool.write_bytes(b"# bundled tool")
+            hashes["tools/vise-manage.py"] = hashlib.sha256(tool.read_bytes()).hexdigest()
+            one_click = target / ".vise-install-manifest.json"
+            one_click.write_text(json.dumps({
+                "schema": "vise.installer_manifest.v1", "installed_files": list(hashes),
+                "file_hashes": hashes,
+            }), encoding="utf-8")
+            cli.unlink()
+            script = target / "scripts/trainer.luau"
+            script.write_bytes(b"-- personal edit")
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertEqual(report["manifest"]["checked"], len(hashes))
+            self.assertEqual(report["manifest"]["modified"], ["scripts/trainer.luau"])
+            self._install_version(root, target, "2")
+            self.assertEqual(script.read_bytes(), b"-- personal edit")
+            self.assertEqual((target / "scripts/lib/util.luau").read_bytes(), b"-- util 2\n")
+            self.assertFalse(list(target.rglob("*.pre-vise.bak")))
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertEqual(report["manifest"]["modified"], ["scripts/trainer.luau"])
+
     def test_partial_manifest_still_protects_known_script_edits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

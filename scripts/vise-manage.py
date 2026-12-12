@@ -135,6 +135,7 @@ WINDOWS_RESERVED_NAMES = frozenset(
 
 MANIFEST_FILE_NAME = ".vise-manage-manifest.json"
 MANIFEST_SCHEMA = "vise.manage-manifest.v1"
+WINDOWS_INSTALL_RECORD = ".vise-install-manifest.json"
 
 PRIMARY_RUNNER_EXES: Tuple[str, ...] = (
     "larp.exe",
@@ -1798,11 +1799,30 @@ def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None
                     print(f"Warning: could not remove snapshot {backup}: {cleanup_error}", file=sys.stderr)
 
 
+def _latest_install_record(target: Path, platform: str) -> Path:
+    """The CLI and the one-click installer each commit their own manifest last."""
+    cli = target / MANIFEST_FILE_NAME
+    if platform == "windows":
+        other = target / WINDOWS_INSTALL_RECORD
+        if other.is_file() and (not cli.is_file() or other.stat().st_mtime_ns > cli.stat().st_mtime_ns):
+            return other
+    return cli
+
+
 def _manifest_hashes(path: Path, platform: str) -> Tuple[Dict[str, str], List[str]]:
     """Keep unambiguous records for upgrades, but never certify a partial manifest."""
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema") != MANIFEST_SCHEMA:
+    one_click = path.name == WINDOWS_INSTALL_RECORD and platform == "windows"
+    schema = "vise.installer_manifest.v1" if one_click else MANIFEST_SCHEMA
+    if not isinstance(data, dict) or data.get("schema") != schema:
         raise ValueError("unrecognized install manifest schema")
+    if one_click:
+        recorded = data.get("file_hashes")
+        if not isinstance(recorded, dict):
+            raise ValueError("missing one-click file hashes")
+        data = {"platform": "windows", "files": [
+            {"path": name, "sha256": digest} for name, digest in recorded.items()
+        ]}
     if data.get("platform") != platform:
         raise ValueError(f"install manifest does not describe a {platform} runner")
     if not isinstance(data.get("files"), list) or not data["files"]:
@@ -1813,8 +1833,12 @@ def _manifest_hashes(path: Path, platform: str) -> Tuple[Dict[str, str], List[st
     errors: List[str] = []
     for index, row in enumerate(data["files"], 1):
         rel = row.get("path") if isinstance(row, dict) else None
+        extra = one_click and isinstance(rel, str) and re.fullmatch(
+            r"(?:tools/[^/]+\.(?:py|ps1|sh|json)|mods/(?:stream/)?README\.txt|plugins/\.disabled/[^/]+\.asi)",
+            rel, re.IGNORECASE,
+        )
         if (not isinstance(rel, str) or normalize_archive_relpath(rel) != rel
-                or not _is_installable_vise_file(rel, platform)):
+                or not (extra or _is_installable_vise_file(rel, platform))):
             errors.append(f"invalid file path at entry {index}")
             continue
         key = rel.lower() if platform == "windows" else rel
@@ -1956,8 +1980,9 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     unchanged = set()
     manifest_path = ensure_safe_write_target(target_dir, target_dir / MANIFEST_FILE_NAME)
+    previous_record = ensure_safe_write_target(target_dir, _latest_install_record(target_dir, platform))
     try:
-        installed, _ = _manifest_hashes(manifest_path, platform)
+        installed, _ = _manifest_hashes(previous_record, platform)
         if platform == "windows":
             installed = {name.lower(): digest for name, digest in installed.items()}
     except (OSError, ValueError, RecursionError):
@@ -2024,7 +2049,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
-    if not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
+    if previous_record != manifest_path or not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
         writes.append((manifest_path, manifest_bytes, False))
 
     directories = set(standard_subdirs)
@@ -3876,8 +3901,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 )
 
     # 5b. Install manifest SHA-256 verification (when present)
-    manifest_path = target_dir / MANIFEST_FILE_NAME
+    manifest_path = _latest_install_record(target_dir, platform)
     manifest_info: Dict[str, Any] = {
+        "source": manifest_path.name if manifest_path.is_file() else None,
         "present": manifest_path.is_file(),
         "checked": 0,
         "modified": [],
@@ -3894,7 +3920,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             add_check(
                 "manifest.integrity",
                 "warn",
-                f"{MANIFEST_FILE_NAME} is unreadable or malformed: {manifest_info['error']}",
+                f"{manifest_path.name} is unreadable or malformed: {manifest_info['error']}",
                 "Re-run 'vise-manage install' to regenerate the install manifest.",
             )
         if hashes:
