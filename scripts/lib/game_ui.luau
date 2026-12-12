@@ -1045,13 +1045,10 @@ local pois: { MapEntry } = {}
 local next_poi_id = 1
 local poi_check = 29 -- check live blips about every 30 updates
 
-local function save_pois()
-    if type(vise.storage) ~= "table" then
-        return
-    end
-    local storage = vise.storage :: { [string]: any }
-    if type(storage.set) ~= "function" then
-        return
+local function save_pois(): (boolean, string?)
+    local write = api_function(vise.storage, "set")
+    if write == nil then
+        return false, "map POI storage is unavailable"
     end
     local rows = {}
     for _, entry in ipairs(pois) do
@@ -1066,15 +1063,15 @@ local function save_pois()
             }
         end
     end
-    local ok
-    if #rows == 0 and type(storage.remove) == "function" then
-        ok = pcall(storage.remove, POI_STORAGE_KEY)
-    else
-        ok = pcall(storage.set, POI_STORAGE_KEY, rows)
+    -- set(key, nil) also succeeds if the key is already absent.
+    local ok, saved = pcall(write, POI_STORAGE_KEY, if #rows == 0 then nil else rows)
+    if not ok or saved ~= true then
+        local why = if ok then "storage rejected the write" else tostring(saved)
+        local message = "map POIs could not be saved: " .. why
+        log(message)
+        return false, message
     end
-    if not ok then
-        log("map POIs could not be saved")
-    end
+    return true, nil
 end
 
 local function add_poi_blip(entry: MapEntry): (number?, string?)
@@ -1242,7 +1239,8 @@ function map.poi(name: string, coords: { [any]: any }, category: string,
     next_poi_id += 1
     pois[#pois + 1] = entry
     if persist then
-        save_pois()
+        local _, warning = save_pois()
+        return entry.id, warning
     end
     return entry.id, nil
 end
@@ -1273,7 +1271,10 @@ function map.remove_poi(id: number): (boolean, string?)
         end
     end
     table.remove(pois, index)
-    save_pois()
+    if entry.persist then
+        local saved, warning = save_pois()
+        return ok and saved, why or warning
+    end
     return ok, why
 end
 
@@ -1293,8 +1294,10 @@ function map.clear(category: string?): (boolean, string?)
     local ok = true
     local why: string? = nil
     local kept: { MapEntry } = {}
+    local changed = false
     for _, entry in ipairs(pois) do
         if filter == nil or entry.category == filter then
+            changed = changed or entry.persist
             if entry.blip ~= nil then
                 if blip_exists(entry.blip) then
                     local removed, reason = remove_blip_checked(entry.blip)
@@ -1311,7 +1314,10 @@ function map.clear(category: string?): (boolean, string?)
         end
     end
     pois = kept
-    save_pois()
+    if changed then
+        local saved, warning = save_pois()
+        return ok and saved, why or warning
+    end
     return ok, why
 end
 

@@ -199,7 +199,7 @@ ticks and UI dispatches internally.
   provide sandboxed per-script JSON KV persistence under
   `<scripts_dir>/.data/<script_stem>.json` with strict path-traversal
   protection, atomic file replacement, and a default 64 KiB cap. Each stored
-  value has its own 512-node write budget (a table and its values each count).
+  value has its own 1,024-node write budget (a table and its values each count).
   The file size limit and 256-key limit apply to the whole store. During initialization
   the candidate sees its own staged changes. Successful initialization commits
   them together before the previous script unloads. A script error or failed

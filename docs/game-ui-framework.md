@@ -425,7 +425,11 @@ already has that label. `GameUI.set_label` can only rewrite labels the game
 already has.
 
 Custom POIs (default `persist = true`) are saved as JSON under the
-`gameui_map_pois` key in `vise.storage`, at most 128. Coordinates and names are
+`gameui_map_pois` key in `vise.storage`, at most 128. The script's total storage
+byte limit still applies. If a point appears but the write fails, `map.poi`
+returns its live id and a warning. A failed save after `remove_poi` or `clear`
+returns `false` and a reason. The live changes remain visible until reload.
+Points with `persist = false` require no storage writes. Coordinates and names are
 validated before anything reaches a native. Saved POIs reload when
 `game_ui.luau` is required and are added when natives are available.
 `GameUI.update` checks their blips (about every 30 updates) with

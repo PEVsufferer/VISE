@@ -18,6 +18,7 @@ inline constexpr std::size_t max_storage_key_bytes = 128u;
 inline constexpr std::size_t max_storage_stem_bytes = 64u;
 inline constexpr std::size_t max_data_depth = 8u;
 inline constexpr std::size_t max_data_nodes = 512u;
+inline constexpr std::size_t max_storage_value_nodes = 1024u;
 inline constexpr std::size_t max_data_string_bytes = 16u * 1024u;
 inline constexpr std::size_t max_event_string_bytes = 4u * 1024u;
 

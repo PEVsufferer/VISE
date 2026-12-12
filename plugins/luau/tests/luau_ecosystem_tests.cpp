@@ -621,6 +621,14 @@ bool storage_persistence_and_isolation()
         assert(vise.storage.remove("ephemeral") == true)
         assert(vise.storage.remove("ephemeral") == false)
 
+        -- Storage allows 1024 nodes per value. Events keep their 512-node cap.
+        local array = table.create(1023, 0)
+        assert(vise.storage.set("large", array))
+        assert(not pcall(vise.events.emit, "large", array))
+        array[1024] = 0
+        assert(not pcall(vise.storage.set, "too_many", array))
+        assert(vise.storage.remove("large"))
+
         -- Cap check: > 64 KiB must fail cleanly without losing saved keys.
         local big = {}
         for i = 1, 6 do
@@ -6052,6 +6060,56 @@ bool game_ui_map_points_tests()
     CHECK(ticks(40));
     CHECK(title.adds == 2 && title.live.empty());
     CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+
+    // Every labelled point costs seven JSON nodes. A full list must survive
+    // both the per-value storage limit and a fresh VM reading the file.
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        local count = 0
+        vise.on_tick(function()
+            if count == 128 then return end
+            count += 1
+            local id, err = UI.map.poi("Point " .. count, {7, 8, 9}, "custom", {label = 123})
+            assert(id == count and err == nil, tostring(err))
+            if count == 128 then
+                local rows = vise.storage.get("gameui_map_pois")
+                assert(#rows == 128 and rows[128].label == 123)
+                vise.log("full map saved")
+            end
+        end)
+    )"));
+    CHECK(ticks(130));
+    CHECK(host.logs.tick_failures == 0 && has_info(host.logs, "full map saved"));
+    CHECK(dir.write("points.luau", R"(
+        local rows = require("game_ui").map.list_pois()
+        assert(#rows == 128 and rows[128].name == "Point 128")
+        vise.log("full map loaded")
+    )"));
+    CHECK(ticks(2));
+    CHECK(host.logs.reload_failures == 0 && has_info(host.logs, "full map loaded"));
+    CHECK(title.live.empty());
+
+    // A read-only store returns false without throwing. A point can still be
+    // displayed, but the caller must know it was not saved.
+    CHECK(dir.write(".data/points.json", "{broken"));
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        vise.on_tick(function()
+            local id, warning = UI.map.poi("Unsaved", {7, 8, 9}, "custom")
+            assert(id and string.find(warning, "could not be saved", 1, true))
+            local removed, err = UI.map.remove_poi(id)
+            assert(not removed and err)
+            local temp = assert(UI.map.poi("Temporary", {7, 8, 9}, "custom", {persist = false}))
+            assert(UI.map.remove_poi(temp))
+            vise.log("write failure reported")
+        end)
+    )"));
+    CHECK(ticks(2));
+    CHECK(host.logs.tick_failures == 0 && has_info(host.logs, "write failure reported"));
+    CHECK(title.live.empty());
+    std::string original;
+    CHECK(read_file_text(dir.path / ".data/points.json", original) && original == "{broken");
+    host.plugin.stop();
     return true;
 }
 

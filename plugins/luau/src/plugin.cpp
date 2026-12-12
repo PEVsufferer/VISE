@@ -402,14 +402,14 @@ std::string_view check_lua_pad_name(lua_State* vm, int idx)
 }
 
 bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::size_t depth,
-                       std::size_t& nodes, std::size_t max_string_bytes,
+                       std::size_t& nodes, std::size_t max_nodes, std::size_t max_string_bytes,
                        const char*& err_msg)
 {
     if (depth > vise::luau::max_data_depth) {
         err_msg = "table nesting depth limit exceeded";
         return false;
     }
-    if (++nodes > vise::luau::max_data_nodes) {
+    if (++nodes > max_nodes) {
         err_msg = "value exceeds node limit";
         return false;
     }
@@ -461,7 +461,7 @@ bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::
             } else if (kt == LUA_TNUMBER) {
                 const double k = lua_tonumber(vm, -2);
                 if (!std::isfinite(k) || std::trunc(k) != k || k < 1.0 ||
-                    k > static_cast<double>(vise::luau::max_data_nodes)) {
+                    k > static_cast<double>(max_nodes)) {
                     lua_pop(vm, 2);
                     err_msg = "table keys must be strings or 1..N array indices";
                     return false;
@@ -498,7 +498,7 @@ bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::
             for (std::size_t i = 0; i < int_count; ++i) {
                 lua_rawgeti(vm, abs_idx, static_cast<int>(i + 1u));
                 vise::luau::DataValue elem;
-                const bool ok = lua_to_data_value(vm, -1, elem, depth + 1u, nodes,
+                const bool ok = lua_to_data_value(vm, -1, elem, depth + 1u, nodes, max_nodes,
                                                   max_string_bytes, err_msg);
                 lua_pop(vm, 1);
                 if (!ok)
@@ -521,7 +521,7 @@ bool lua_to_data_value(lua_State* vm, int idx, vise::luau::DataValue& out, std::
             }
             std::string key(kstr, klen);
             vise::luau::DataValue val;
-            const bool ok = lua_to_data_value(vm, -1, val, depth + 1u, nodes,
+            const bool ok = lua_to_data_value(vm, -1, val, depth + 1u, nodes, max_nodes,
                                               max_string_bytes, err_msg);
             lua_pop(vm, 1);
             if (!ok) {
@@ -2332,8 +2332,8 @@ int Script::events_emit(lua_State* vm)
     if (!lua_isnoneornil(vm, 2)) {
         std::size_t nodes = 0;
         const char* err_msg = nullptr;
-        if (!lua_to_data_value(vm, 2, payload, 0u, nodes, vise::luau::max_event_string_bytes,
-                               err_msg)) {
+        if (!lua_to_data_value(vm, 2, payload, 0u, nodes, vise::luau::max_data_nodes,
+                               vise::luau::max_event_string_bytes, err_msg)) {
             luaL_argerror(vm, 2, err_msg ? err_msg : "invalid event payload");
         }
     }
@@ -2484,7 +2484,8 @@ int Script::storage_set(lua_State* vm)
     vise::luau::DataValue value;
     std::size_t nodes = 0;
     const char* err_msg = nullptr;
-    if (!lua_to_data_value(vm, 2, value, 0u, nodes, vise::luau::max_data_string_bytes, err_msg))
+    if (!lua_to_data_value(vm, 2, value, 0u, nodes, vise::luau::max_storage_value_nodes,
+                           vise::luau::max_data_string_bytes, err_msg))
         luaL_argerror(vm, 2, err_msg ? err_msg : "invalid storage value");
 
     const bool ok = self.storage_->set(key, std::move(value));

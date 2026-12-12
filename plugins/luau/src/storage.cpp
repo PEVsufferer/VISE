@@ -899,9 +899,8 @@ bool ScriptStorage::load() noexcept
             return true;
 
         DataValue parsed;
-        // Preserve the reader's historical allowance for individual values
-        // in hand-edited files. The byte limit still applies to the whole store.
-        JsonParser parser(contents, max_data_depth + 2u, max_data_nodes * 2u);
+        // The byte limit still applies to the whole store.
+        JsonParser parser(contents, max_data_depth + 2u, max_storage_value_nodes);
         if (!parser.parse_storage(parsed) || !parsed.is_object())
             return false;
         entries_ = std::move(std::get<DataObject>(parsed.value));
