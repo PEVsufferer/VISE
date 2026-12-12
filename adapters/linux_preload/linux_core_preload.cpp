@@ -720,9 +720,10 @@ public:
                     "vise.ini not found; using defaults: " + format_config_summary(config));
             }
         } else {
+            config = config_result.config; // every line that did parse; defaults for the rest
             log(VISE_LOG_WARN,
-                "failed to parse 'vise.ini' (" + config_result.error +
-                    "); falling back to defaults: " + format_config_summary(config));
+                "problem in 'vise.ini' (" + config_result.error +
+                    "); using: " + format_config_summary(config));
         }
         min_log_level_.store(static_cast<int32_t>(config.min_log_level),
                              std::memory_order_relaxed);

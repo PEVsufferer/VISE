@@ -216,6 +216,12 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
     Section active_section = Section::vise;
     std::size_t offset = 0u;
     std::size_t line_number = 0u;
+    // A bad `key = value` line is skipped, not fatal: one typo must not reset the rest.
+    std::string skipped;
+    const auto note = [&skipped](std::size_t line, const std::string& message) {
+        if (skipped.size() < 1024u)
+            skipped += (skipped.empty() ? "line " : "; line ") + std::to_string(line) + ": " + message;
+    };
 
     while (offset <= ini_text.size()) {
         ++line_number;
@@ -253,15 +259,21 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
         }
 
         const std::size_t eq_pos = line.find('=');
-        if (eq_pos == std::string_view::npos)
-            return make_error(line_number, "expected 'key = value'");
+        if (eq_pos == std::string_view::npos) {
+            note(line_number, "expected 'key = value'");
+            continue;
+        }
 
         const std::string_view raw_key = trim_ascii(line.substr(0u, eq_pos));
         const std::string_view value = trim_ascii(line.substr(eq_pos + 1u));
-        if (raw_key.empty())
-            return make_error(line_number, "empty key name");
-        if (value.empty())
-            return make_error(line_number, "empty value for key '" + std::string(raw_key) + "'");
+        if (raw_key.empty()) {
+            note(line_number, "empty key name");
+            continue;
+        }
+        if (value.empty()) {
+            note(line_number, "empty value for key '" + std::string(raw_key) + "'");
+            continue;
+        }
 
         if (active_section == Section::luau)
             continue;
@@ -269,64 +281,83 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
         const std::string key = to_ascii_lower(raw_key);
         if (key == "tick_hz") {
             uint32_t hz = 0u;
-            if (!parse_u32_in_range(value, min_tick_hz, max_tick_hz, hz))
-                return make_error(line_number, "tick_hz must be an integer in [1, 240]");
+            if (!parse_u32_in_range(value, min_tick_hz, max_tick_hz, hz)) {
+                note(line_number, "tick_hz must be an integer in [1, 240]");
+                continue;
+            }
             parsed.tick_hz = hz;
         } else if (key == "poll_interval_ms") {
             uint32_t ms = 0u;
-            if (!parse_u32_in_range(value, min_poll_interval_ms, max_poll_interval_ms, ms))
-                return make_error(line_number, "poll_interval_ms must be an integer in [5, 1000]");
+            if (!parse_u32_in_range(value, min_poll_interval_ms, max_poll_interval_ms, ms)) {
+                note(line_number, "poll_interval_ms must be an integer in [5, 1000]");
+                continue;
+            }
             parsed.poll_interval_ms = ms;
         } else if (key == "log_level") {
             vise_log_level_t level = VISE_LOG_INFO;
             if (!parse_log_level(value, level)) {
-                return make_error(
-                    line_number,
-                    "log_level must be one of trace, debug, info, warn, error");
+                note(line_number, "log_level must be one of trace, debug, info, warn, error");
+                continue;
             }
             parsed.min_log_level = level;
         } else if (key == "enable_luau_watch") {
             bool enabled = true;
-            if (!parse_bool(value, enabled))
-                return make_error(line_number, "enable_luau_watch must be true, false, 1, or 0");
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "enable_luau_watch must be true, false, 1, or 0");
+                continue;
+            }
             parsed.enable_luau_watch = enabled;
         } else if (key == "enable_plugin_watch") {
-            if (!parse_bool(value, parsed.enable_plugin_watch))
-                return make_error(line_number, "enable_plugin_watch must be true, false, 1, or 0");
+            if (!parse_bool(value, parsed.enable_plugin_watch)) {
+                note(line_number, "enable_plugin_watch must be true, false, 1, or 0");
+                continue;
+            }
         } else if (key == "enable_overlay") {
             bool enabled = false;
-            if (!parse_bool(value, enabled))
-                return make_error(line_number, "enable_overlay must be true, false, 1, or 0");
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "enable_overlay must be true, false, 1, or 0");
+                continue;
+            }
             parsed.enable_overlay = enabled;
         } else if (key == "stop_game_watchdog") {
             bool enabled = false;
-            if (!parse_bool(value, enabled))
-                return make_error(line_number, "stop_game_watchdog must be true, false, 1, or 0");
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "stop_game_watchdog must be true, false, 1, or 0");
+                continue;
+            }
             parsed.stop_game_watchdog = enabled;
         } else if (key == "profiles_dir") {
-            if (!is_safe_relative_subdir(value))
-                return make_error(line_number, "profiles_dir must be a safe relative subdirectory");
+            if (!is_safe_relative_subdir(value)) {
+                note(line_number, "profiles_dir must be a safe relative subdirectory");
+                continue;
+            }
             parsed.profiles_dir.assign(value.data(), value.size());
         } else if (key == "plugins_dir") {
-            if (!is_safe_relative_subdir(value))
-                return make_error(line_number, "plugins_dir must be a safe relative subdirectory");
+            if (!is_safe_relative_subdir(value)) {
+                note(line_number, "plugins_dir must be a safe relative subdirectory");
+                continue;
+            }
             parsed.plugins_dir.assign(value.data(), value.size());
         } else if (key == "scripts_dir") {
-            if (!is_safe_relative_subdir(value))
-                return make_error(line_number, "scripts_dir must be a safe relative subdirectory");
+            if (!is_safe_relative_subdir(value)) {
+                note(line_number, "scripts_dir must be a safe relative subdirectory");
+                continue;
+            }
             parsed.scripts_dir.assign(value.data(), value.size());
         } else if (key == "max_scripts" || key == "max_source_bytes" || key == "max_storage_bytes") {
             // Luau plugin limits, validated by that plugin's own parser.
             continue;
         } else {
-            return make_error(line_number, "unknown key '" + std::string(raw_key) + "'");
+            note(line_number, "unknown key '" + std::string(raw_key) + "'");
+            continue;
         }
     }
 
     CoreConfigResult result{};
-    result.ok = true;
+    result.ok = skipped.empty();
     result.file_found = false;
     result.config = std::move(parsed);
+    result.error = std::move(skipped);
     return result;
 }
 
