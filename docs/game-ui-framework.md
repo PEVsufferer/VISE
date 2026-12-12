@@ -439,8 +439,9 @@ calling game script made, and VISE's ticks run under more than one script, so
 it is asked only for a blip at `0, 0, 0`, which `GET_BLIP_COORDS` cannot tell
 from a missing one. Only POIs are re-added, because their coords are
 stored; a plain `GameUI.blip` stays the caller's to keep or remove.
-`GameUI.close_all` removes the live blips but keeps the saved entries so they
-return on the next load; `map.clear` deletes them.
+`GameUI.close_all()` discards temporary points and hides saved points until the
+next load. Saved points remain in `map.list_pois()` and count toward the limit.
+New points appear immediately. Use `map.clear()` to delete saved points.
 
 `map.open` and `map.close` return `false` with a reason. There is no verified
 way to open just the Map screen: the pause menu launches app `0x8646B488`, and

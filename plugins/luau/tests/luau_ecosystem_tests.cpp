@@ -6097,6 +6097,42 @@ bool game_ui_map_points_tests()
     CHECK(title.adds == 2 && title.live.empty());
     CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
 
+    // Closing a map must survive the periodic blip repair pass. New points
+    // are still live, and saving one keeps previously closed persistent rows.
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        local first = true
+        vise.on_tick(function()
+            if first then
+                first = false
+                assert(UI.map.poi("Saved", {7, 8, 9}, "custom"))
+                assert(UI.map.poi("Temp", {7, 8, 9}, "custom", {persist = false}))
+                UI.close_all()
+                assert(UI.map.poi("New", {7, 8, 9}, "custom"))
+                local rows = vise.storage.get("gameui_map_pois")
+                assert(#rows == 2 and rows[1].name == "Saved" and rows[2].name == "New")
+            end
+            UI.update()
+        end)
+    )"));
+    CHECK(ticks(65));
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    CHECK(title.adds == 5 && title.live.size() == 1u);
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        vise.on_tick(function()
+            UI.update()
+            if #UI.map.list_pois() == 2 then
+                assert(UI.map.clear())
+                vise.log("cleared restored points")
+            end
+        end)
+    )"));
+    CHECK(ticks(4));
+    CHECK(has_info(host.logs, "cleared restored points"));
+    CHECK(title.adds == 7 && title.live.empty());
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+
     // Every labelled point costs seven JSON nodes. A full list must survive
     // both the per-value storage limit and a fresh VM reading the file.
     CHECK(dir.write("points.luau", R"(

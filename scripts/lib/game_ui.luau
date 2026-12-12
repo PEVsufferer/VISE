@@ -1027,6 +1027,7 @@ type MapEntry = {
     category: string,
     label: number?,
     persist: boolean,
+    hidden: boolean?,
     blip: number?,
 }
 
@@ -1364,7 +1365,7 @@ local function sync_pois()
     end
     poi_check = 0
     for _, entry in ipairs(pois) do
-        if entry.blip == nil or not blip_exists(entry.blip) then
+        if not entry.hidden and (entry.blip == nil or not blip_exists(entry.blip)) then
             if entry.blip ~= nil then
                 blips[entry.blip] = nil
             end
@@ -1647,9 +1648,15 @@ function GameUI.close_all()
     for _, id in live_blips do
         GameUI.remove_blip(id)
     end
+    local saved: { MapEntry } = {}
     for _, entry in ipairs(pois) do
-        entry.blip = nil -- saved entries return on the next load
+        if entry.persist then
+            entry.blip = nil
+            entry.hidden = true -- skip repair until the next load
+            saved[#saved + 1] = entry
+        end
     end
+    pois = saved
 
     local live_labels: { number } = {}
     for hash in labels do
