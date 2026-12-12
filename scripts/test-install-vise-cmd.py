@@ -50,9 +50,9 @@ class InstallViseCmdTests(unittest.TestCase):
             path.write_bytes(text.encode())
         shutil.copy(INSTALLER, self.bundle / INSTALLER.name)
 
-    def run_installer(self, verb: str, expected: int = 0) -> str:
+    def run_installer(self, verb: str, expected: int = 0, *options: str) -> str:
         res = subprocess.run(
-            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), verb, str(self.runner)],
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), verb, str(self.runner), *options],
             capture_output=True,
             stdin=subprocess.DEVNULL,
             timeout=120,
@@ -60,6 +60,109 @@ class InstallViseCmdTests(unittest.TestCase):
         output = (res.stdout + res.stderr).decode("utf-8", "replace")
         self.assertEqual(res.returncode, expected, output)
         return output
+
+    def test_auto_detection_lists_americas_launcher_runner_patterns(self) -> None:
+        self.make_bundle("1")
+        sources = self.root / "local" / "AmericasLauncher" / "sources"
+        releases = []
+        for prefix in ("larp", "scarlett", "thanos", "kittygasm", "dilih", "jaxe",
+                       "vodka", "gimzzy", "minixs", "darner", "victory", "oceandrive"):
+            release = sources / prefix / "target" / "release"
+            release.mkdir(parents=True)
+            (release / f"{prefix.upper()}-custom.exe").touch()
+            releases.append(release)
+
+        # Select a raw folder first and then paste a detected target at the retry prompt.
+        raw = self.root / "raw"
+        raw.mkdir()
+        (raw / "game_scarlett_master.exe").touch()
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, LOCALAPPDATA=str(self.root / "local")),
+            input=f"1\n{raw}\n{releases[0]}\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        for release in releases:
+            self.assertIn(str(release), output)
+        self.assertIn("Raw GTA VI game data folder selected", output)
+        self.assertIn("[Y/n] Install built-in trainer menu", output)
+        self.assertTrue((releases[0] / "plugins" / "vise-menu.asi").is_file())
+        self.assertFalse((raw / "xinput1_4.dll").exists())
+
+    def test_explicit_target_rejects_raw_data_markers(self) -> None:
+        self.make_bundle("1")
+        (self.runner / "larp.exe").rename(self.runner / "unrelated.exe")
+        for marker in ("common.RPF", "game_scarlett_master.exe", "bin"):
+            with self.subTest(marker=marker):
+                path = self.runner / marker
+                if marker == "bin":
+                    path.mkdir()
+                else:
+                    path.touch()
+                output = self.run_installer("/install", 1)
+                self.assertIn("Raw GTA VI game data folder selected", output)
+                self.assertIn("Select the runner folder", output)
+                self.assertFalse(self.exists("xinput1_4.dll"))
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+
+    def test_interactive_trainer_opt_out(self) -> None:
+        self.make_bundle("1")
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(self.runner)],
+            input="n\n\n", text=True, capture_output=True, timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("[Y/n] Install built-in trainer menu", output)
+        self.assertIn("VISE INSTALLED SUCCESSFULLY", output)
+        self.assertNotIn("Press F4", output)
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertTrue(self.exists("xinput1_4.dll"))
+
+    def test_no_trainer_flag_and_install_defaults(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "vise.ini").write_text(
+            "[vise]\nlog_level = debug\nenable_overlay = false\n[luau]\nmax_scripts = 8\n",
+            encoding="utf-8",
+        )
+        output = self.run_installer("/install", 0, "--no-trainer")
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertTrue(self.exists("xinput1_4.dll"))
+        ini = self.read("vise.ini")
+        self.assertIn("log_level = debug", ini)
+        self.assertIn("enable_overlay = true", ini)
+        self.assertIn("[luau]\nmax_scripts = 32", ini)
+        self.assertNotIn("enable_overlay = false", ini)
+        self.assertNotIn("max_scripts = 8", ini)
+        self.assertIn(f"Drop .asi mods into {self.runner / 'plugins'}", output)
+        self.assertIn(f"Drop .luau scripts into {self.runner / 'scripts'}", output)
+        self.assertIn("Another loader's xinput1_4.dll", output)
+
+    def test_in_place_trainer_opt_out_disables_extracted_plugin(self) -> None:
+        self.make_bundle("1")
+        shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
+        self.bundle = self.runner
+        blocked_manifest = self.runner / ".vise-install-manifest.json"
+        blocked_manifest.mkdir()
+        self.run_installer("/install", 1, "--no-trainer")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+        blocked_manifest.rmdir()
+
+        output = self.run_installer("/install", 0, "--no-trainer")
+        self.assertIn("Moved the bundled trainer", output)
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 1")
+        ini = self.read("vise.ini")
+        self.assertIn("enable_overlay = true", ini)
+        self.assertIn("max_scripts = 32", ini)
 
     def install(self, version: str) -> str:
         self.make_bundle(version)
@@ -144,6 +247,7 @@ class InstallViseCmdTests(unittest.TestCase):
 
     def test_in_place_install_tracks_only_verified_bundle_files(self) -> None:
         self.make_bundle("1")
+        (self.bundle / "vise.ini").write_text("[vise]\nlog_level = debug\n", encoding="utf-8")
         sums = "".join(
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
             for p in self.bundle.rglob("*") if p.is_file()
@@ -159,6 +263,9 @@ class InstallViseCmdTests(unittest.TestCase):
         for path in local:
             self.write(path, "personal")
         self.run_installer("/install")
+        self.assertIn("log_level = debug", self.read("vise.ini"))
+        self.assertIn("enable_overlay = true", self.read("vise.ini"))
+        self.assertIn("max_scripts = 32", self.read("vise.ini"))
         self.run_installer("/install")
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertTrue(set(local).isdisjoint(manifest["installed_files"]))
@@ -169,6 +276,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertFalse(self.exists("scripts/mymod.luau"))
         self.assertFalse(self.exists("plugins/vise-menu.asi"))
         self.assertFalse(self.exists("vise_core.dll"))
+        self.assertFalse(self.exists("vise.ini"))
 
     def test_legacy_manifest_cannot_remove_runner_or_mod_data(self) -> None:
         self.install("1")

@@ -234,12 +234,13 @@ def sample_natives_bytes(count: int = 1200) -> bytes:
     ).encode("utf-8")
 
 
-def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+def run_cli(*cli_args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(CLI_PATH), *cli_args],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
 
 
@@ -289,13 +290,104 @@ class ViseManageTests(unittest.TestCase):
                 ti.size = len(payload)
                 tf.addfile(ti, io.BytesIO(payload))
 
+    def test_install_autodetects_americas_launcher_runner_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            sources = root / "AmericasLauncher" / "sources"
+            release = sources / "fork" / "target" / "release"
+            release.mkdir(parents=True)
+            env = dict(os.environ, LOCALAPPDATA=str(root))
+            for prefix in ("larp", "scarlett", "thanos", "kittygasm", "dilih", "jaxe",
+                           "vodka", "gimzzy", "minixs", "darner", "victory", "oceandrive"):
+                with self.subTest(prefix=prefix):
+                    exe = release / f"{prefix.upper()}-custom.exe"
+                    exe.touch()
+                    try:
+                        result = run_cli("install", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(Path(json.loads(result.stdout)["target"]), release)
+                    finally:
+                        exe.unlink()
+            result = run_cli("install", "--bundle", str(bundle), env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("No runner folder was auto-detected", result.stderr)
+            (release / "vodka.exe").touch()
+            other = sources / "other" / "target" / "release"
+            other.mkdir(parents=True)
+            (other / "dilih.exe").touch()
+            result = run_cli("install", "--bundle", str(bundle), env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Multiple runner folders found", result.stderr)
+            self.assertIn(str(release), result.stderr)
+            self.assertIn(str(other), result.stderr)
+
+    def test_install_rejects_raw_data_and_redirects_runner_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            for marker in ("common.RPF", "game_scarlett_master.exe", "bin"):
+                with self.subTest(marker=marker):
+                    target = root / marker
+                    target.mkdir()
+                    (target / "unrelated.exe").touch()
+                    marker_path = target / marker
+                    if marker == "bin":
+                        marker_path.mkdir()
+                    else:
+                        marker_path.touch()
+                    result = run_cli("install", "--target", str(target), "--bundle", str(bundle))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Raw GTA VI game data folder", result.stderr)
+                    self.assertIn("Select the runner folder", result.stderr)
+                    self.assertFalse((target / "xinput1_4.dll").exists())
+
+            runner_root = root / "bin"
+            runner_bin = runner_root / "bin"
+            (runner_bin / "kittygasm-test.exe").touch()
+            result = run_cli("install", "--target", str(runner_root), "--bundle", str(bundle))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((runner_bin / "xinput1_4.dll").is_file())
+            self.assertFalse((runner_root / "xinput1_4.dll").exists())
+            result = run_cli("uninstall", "--target", str(runner_root))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((runner_bin / "xinput1_4.dll").exists())
+
+    def test_install_no_trainer_skips_menu_and_preserves_existing_trainer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            target = root / "runner"
+            trainer = target / "plugins" / "vise-menu.asi"
+            args = ("install", "--target", str(target), "--bundle", str(bundle), "--platform", "windows")
+            result = run_cli(*args, "--no-trainer")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(trainer.exists())
+            self.assertTrue((target / "xinput1_4.dll").is_file())
+            self.assertIn(f"Drop .asi mods into {target / 'plugins'}", result.stdout)
+            self.assertIn(f"Drop .luau scripts into {target / 'scripts'}", result.stdout)
+            self.assertIn("Another loader's xinput1_4.dll", result.stdout)
+
+            result = run_cli(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            original = trainer.read_bytes()
+            result = run_cli(*args, "--without-menu")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(trainer.read_bytes(), original)
+            result = run_cli("uninstall", "--target", str(target))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(trainer.exists())
+
     def test_install_dry_run_real_preserve_config_and_saves(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bundle_zip = root / "bundle.zip"
-            # Intentionally put enable_overlay = true in bundle ini to verify safe default override!
+            # Start from a legacy bundle config to verify both defaults are updated.
             self._create_windows_bundle_zip(
-                bundle_zip, ini_override="[vise]\ntick_hz = 60\nenable_overlay = true\n"
+                bundle_zip, ini_override="[vise]\ntick_hz = 60\nenable_overlay = false\n[luau]\nmax_scripts = 8\n"
             )
 
             target = root / "runner"
@@ -344,10 +436,10 @@ class ViseManageTests(unittest.TestCase):
             self.assertTrue((target / "profiles" / "natives.1.0.2.1.json").is_file())
             self.assertTrue((target / "scripts" / "vise_trainer.luau").is_file())
 
-            # Verify enable_overlay = false enforced on new install
+            # Verify the new defaults on a fresh install.
             ini_text = (target / "vise.ini").read_text(encoding="utf-8")
-            self.assertIn("enable_overlay = false", ini_text)
-            self.assertNotIn("enable_overlay = true", ini_text)
+            self.assertIn("enable_overlay = true", ini_text)
+            self.assertIn("max_scripts = 32", ini_text)
 
             # Verify user saves & runner config untouched
             self.assertEqual(save_file.read_bytes(), save_payload)
@@ -368,7 +460,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual((target / "vise.ini").read_text(encoding="utf-8"), custom_ini)
 
-            # 4. --force-config overwrites vise.ini while enforcing enable_overlay=false
+            # 4. --force-config resets vise.ini to the current defaults.
             res3 = run_cli(
                 "install",
                 "--target",
@@ -382,7 +474,8 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(res3.returncode, 0, res3.stderr)
             forced_ini = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("tick_hz = 60", forced_ini)
-            self.assertIn("enable_overlay = false", forced_ini)
+            self.assertIn("enable_overlay = true", forced_ini)
+            self.assertIn("max_scripts = 32", forced_ini)
             self.assertEqual(save_file.read_bytes(), save_payload)
 
     def test_install_linux_tar_gz_and_directory_bundle(self) -> None:
@@ -406,7 +499,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertTrue((target / "plugins" / "libvise-luau.so").is_file())
             self.assertTrue((target / "profiles" / "1.0.2.1.json").is_file())
             self.assertTrue((target / "scripts" / "heartbeat.luau").is_file())
-            self.assertIn("enable_overlay = false", (target / "vise.ini").read_text(encoding="utf-8"))
+            self.assertIn("enable_overlay = true", (target / "vise.ini").read_text(encoding="utf-8"))
 
             self.assertIn("Verified 9 bundle SHA-256 checksums", res.stdout)
             self.assertEqual((target / "scripts/lib/ui_kit_atlas.png").read_bytes(), b"atlas")
@@ -961,8 +1054,8 @@ class ViseManageTests(unittest.TestCase):
             self.assertTrue((target / "vise.ini").is_file())
             self.assertNotIn("VISE.ini", {p.name for p in target.iterdir()})
             ini_text = (target / "vise.ini").read_text(encoding="utf-8")
-            self.assertIn("enable_overlay = false", ini_text)
-            self.assertNotIn("enable_overlay = true", ini_text)
+            self.assertIn("enable_overlay = true", ini_text)
+            self.assertIn("max_scripts = 32", ini_text)
 
             # Customize vise.ini and re-install without --force-config -> preserved
             custom_ini = "[vise]\ntick_hz = 120\nenable_overlay = false\n"
@@ -988,7 +1081,8 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(res3.returncode, 0, res3.stderr)
             forced_ini = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("tick_hz = 60", forced_ini)
-            self.assertIn("enable_overlay = false", forced_ini)
+            self.assertIn("enable_overlay = true", forced_ini)
+            self.assertIn("max_scripts = 32", forced_ini)
 
     def test_lookup_protagonist_and_landmark_kinds(self) -> None:
         res_prot = run_cli("lookup", "jason", "--kind", "protagonist", "--json")
@@ -1126,10 +1220,10 @@ class ViseManageTests(unittest.TestCase):
                 any(c["id"] == "manifest.integrity" and c["status"] == "ok" for c in rep_ok["checks"])
             )
 
-            # Modify one installed file, delete another, and exceed 64 entries in scripts/
+            # Modify one installed file, delete another, and exceed 128 entries in scripts/
             (target / "scripts" / "vise_trainer.luau").write_text("-- modified\n", encoding="utf-8")
             (target / "plugins" / "vise-menu.asi").unlink()
-            for idx in range(65):
+            for idx in range(129):
                 (target / "scripts" / f"extra_{idx:02d}.txt").write_text("x", encoding="utf-8")
 
             res_warn = run_cli("doctor", "--target", str(target), "--json")
@@ -1141,7 +1235,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(checks_by_id["manifest.modified"]["status"], "warn")
             self.assertEqual(checks_by_id["manifest.missing"]["status"], "warn")
             self.assertEqual(checks_by_id["scripts.directory_limit"]["status"], "warn")
-            self.assertIn("64", checks_by_id["scripts.directory_limit"]["message"])
+            self.assertIn("128", checks_by_id["scripts.directory_limit"]["message"])
 
     def test_toggle_item_already_enabled_and_already_disabled_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2693,7 +2787,7 @@ local api = require( --[[ shared API ]] "api")
             self.assertIn("symlink", json.loads(res_mnk.stdout)["error"].lower())
             self.assertEqual(outside_mnk.read_text(encoding="utf-8"), "KEEP-MNK")
 
-    def test_enforce_safe_default_vise_ini_deduplicates_overlay_and_bounds(self) -> None:
+    def test_apply_install_ini_defaults_deduplicates_settings_and_bounds(self) -> None:
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
@@ -2703,15 +2797,16 @@ local api = require( --[[ shared API ]] "api")
         sys.modules["vise_manage_mod"] = mod
         spec.loader.exec_module(mod)
 
-        # Duplicate enable_overlay lines (true then false, or false then true) collapse to a single false.
+        # Both defaults appear once, even when the input repeats old settings.
         for raw_ini in (
             b"[vise]\nenable_overlay = true\nenable_overlay = false\n",
-            b"[vise]\nenable_overlay = false\nenable_overlay = true\n",
+            b"[vise]\nenable_overlay = false\nenable_overlay = true\nmax_scripts = 16\n[luau]\nmax_scripts = 8\n",
         ):
-            safe = mod.enforce_safe_default_vise_ini(raw_ini).decode("utf-8")
+            safe = mod.apply_install_ini_defaults(raw_ini).decode("utf-8")
             parsed = mod.parse_vise_ini_text(safe)
             self.assertTrue(parsed.ok, parsed.errors)
-            self.assertIs(parsed.config["enable_overlay"], False)
+            self.assertIs(parsed.config["enable_overlay"], True)
+            self.assertEqual(parsed.config["max_scripts"], 32)
             self.assertEqual(parsed.duplicate_keys, [])
             self.assertEqual(safe.lower().count("enable_overlay"), 1)
 
@@ -2781,7 +2876,7 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(rep_ign["status"], "warnings")
             self.assertTrue(rep_ign["config"]["ok"])
             self.assertEqual(rep_ign["config"]["values"]["tick_hz"], 60)
-            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 8)
+            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 32)
             fixes = {
                 c["id"].rsplit(".", 1)[-1]: c["fix"]
                 for c in rep_ign["checks"]
@@ -3281,7 +3376,7 @@ local api = require( --[[ shared API ]] "api")
                             self.assertIn("SHA256SUMS.txt", report["error"])
                         if flags or checksums != good:
                             self.assertFalse(target.exists())
-            self.assertIn("enable_overlay = false", (target / "vise.ini").read_text())
+            self.assertIn("enable_overlay = true", (target / "vise.ini").read_text())
 
     def test_install_rejects_directory_conflicts_during_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

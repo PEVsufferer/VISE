@@ -45,22 +45,30 @@ It works out of the box on **CNF-Larp**, **Larp**, **LARPSLOP**, **ReVIctory**, 
 | Runner | Where to drop the files |
 | :--- | :--- |
 | **CNF-Larp / Larp** | `Larp\bin\` *(same folder as `larp.exe`)* |
+| **AmericasLauncher** | `%LOCALAPPDATA%\AmericasLauncher\sources\<runner>\target\release\` (same folder as the runner executable) |
 | **LARPSLOP** | `LARPSLOP\` *(same folder as `larp.exe`)* |
 | **ReVIctory / VIctory** | Folder containing `victory.exe` |
 | **Vesper** | `vesper\` *(same folder as `vesper.exe`)* |
 | **Linux (`xmem` / Linux Vesper)** | Next to your runner binary, launched via `LD_PRELOAD` *(see below)* |
 
    Your runner folder should now have `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` sitting next to the runner `.exe`.
-3. **Launch the game normally.** Wait for shader compilation to finish, then press **`F4`** (or **`Insert`**) to open VISE Menu.
+3. **Launch the game normally.** If you installed the trainer, wait for shader compilation to finish, then press **`F4`** or **`Insert`** to open VISE Menu.
 
-> **Verify it worked:** After launching once, a `vise.log` file appears next to your runner `.exe`. You should see `matched target image: build='1.0.2.1'` and `loaded plugin 'vise-menu.asi'`.
+Answer **N** at the trainer prompt or pass `--no-trainer` to either installer to skip copying the trainer on a fresh install. A new `vise.ini` enables the core overlay with `enable_overlay = true` and sets `max_scripts = 32` under `[luau]`.
+
+**Loader conflicts.** Keep VISE's `xinput1_4.dll` next to the runner executable. Another mod loader's `xinput1_4.dll` would replace it. Put plain `.asi` mods in the runner's `plugins/` directory and `.luau` scripts in `scripts/`.
+
+**Release assets.** Use `VISE-Runner-Bundle-<version>-windows-x64.zip` to play on Windows or with Wine/Proton. Use `VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz` for native Linux runners. The `VISE-Offline-Luau-<version>-windows-x64.zip` archive contains the SDK and offline hosts for mod development and testing.
+
+> **Verify it worked:** After launching once, a `vise.log` file appears next to your runner `.exe`. You should see `matched target image: build='1.0.2.1'` and, if you installed the trainer, `loaded plugin 'vise-menu.asi'`.
 
 ### Linux (`xmem` / Linux Vesper)
 
-1. Download **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** from [**Releases**](https://github.com/letilav0/VISE/releases/latest) and extract it next to your runner binary.
+1. Download **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** from [**Releases**](https://github.com/letilav0/VISE/releases/latest) and copy the contents of its top-level folder next to your runner binary.
 2. Launch your runner with `LD_PRELOAD`:
    ```bash
-   LD_PRELOAD=/path/to/libvise_core.so /path/to/runner ...
+   cd /path/to/native-runner
+   LD_PRELOAD="$PWD/libvise_core.so" ./xmem
    ```
    See [docs/linux-runner-guide.md](docs/linux-runner-guide.md) for Wine/Proton notes and troubleshooting.
 
@@ -182,8 +190,8 @@ Use the zero-dependency Python 3 CLI (`scripts/vise-manage.py` via `vise-manage.
 
 ```powershell
 # Windows (ReVIctory / Vesper) — preview install, install, diagnose, and lookup natives offline
-.\scripts\vise-manage.ps1 install  --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-windows-x64.zip --dry-run
-.\scripts\vise-manage.ps1 install  --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-windows-x64.zip
+.\scripts\vise-manage.ps1 install  --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-0.5.0-windows-x64.zip --dry-run
+.\scripts\vise-manage.ps1 install  --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-0.5.0-windows-x64.zip
 .\scripts\vise-manage.ps1 doctor   --target "F:\gta6\ReVIctory"
 .\scripts\vise-manage.ps1 lookup   SET_PLAYER_WANTED_LEVEL
 .\scripts\vise-manage.ps1 validate --strict --check
@@ -191,7 +199,7 @@ Use the zero-dependency Python 3 CLI (`scripts/vise-manage.py` via `vise-manage.
 
 ```bash
 # Linux (xmem / Linux Vesper) — install tarball, run diagnostics, and launch
-./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-linux-x64.tar.gz
+./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz
 ./scripts/vise-manage.sh doctor  --target /opt/xmem
 LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlett_master.exe
 ```

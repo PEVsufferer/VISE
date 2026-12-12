@@ -42,56 +42,29 @@ $ErrorActionPreference = 'Stop'
 $FLUXER_URL    = 'https://fluxer.gg/qVj9nZUv'
 $NATIVE_DB_URL = 'https://letilav0.github.io/VISE/'
 
-$PRIMARY_RUNNER_EXES = @(
-    'larp.exe',
-    'larpcity.exe',
-    'larp-city.exe',
-    'larp-dilih.exe',
-    'larpslop.exe',
-    'dilih.exe',
-    'vodka.exe',
-    'minixs.exe',
-    'jaxe.exe',
-    'jaxe-cli.exe',
+$RUNNER_PATTERNS = @(
+    'larp*.exe',
+    'scarlett*.exe',
+    'thanos*.exe',
+    'kittygasm*.exe',
+    'dilih*.exe',
+    'jaxe*.exe',
+    'vodka*.exe',
+    'gimzzy*.exe',
+    'minixs*.exe',
+    'darner*.exe',
+    'victory*.exe',
+    'oceandrive*.exe',
     'vesper.exe',
-    'victory.exe',
     'revictory.exe',
     'foxhound.exe',
-    'darner.exe',
-    'oceandrive.exe',
-    'gimzzy.exe',
     'ditto.exe',
     'xmem.exe',
     'xmem-win.exe',
-    'vice.exe',
-    'scarlett.exe'
+    'vice.exe'
 )
-$RUNNER_EXES = @($PRIMARY_RUNNER_EXES + @('game_scarlett_master.exe'))
-$RUNNER_PROCS = @(
-    'larp',
-    'larpcity',
-    'larp-city',
-    'larp-dilih',
-    'larpslop',
-    'dilih',
-    'vodka',
-    'minixs',
-    'jaxe',
-    'jaxe-cli',
-    'vesper',
-    'victory',
-    'revictory',
-    'foxhound',
-    'darner',
-    'oceandrive',
-    'gimzzy',
-    'ditto',
-    'xmem',
-    'xmem-win',
-    'vice',
-    'scarlett',
-    'game_scarlett_master'
-)
+$RUNNER_PROCS = @($RUNNER_PATTERNS | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
+$TRAINER_PLUGIN = 'plugins/vise-menu.asi'
 
 $MANIFEST_NAME = '.vise-install-manifest.json'
 $CLI_MANIFEST_NAME = '.vise-manage-manifest.json'
@@ -108,6 +81,10 @@ $DEFAULT_VISE_INI = @(
     'tick_hz = 60'
     'log_level = info'
     'enable_luau_watch = true'
+    'enable_overlay = true'
+    ''
+    '[luau]'
+    'max_scripts = 32'
 ) -join "`n"
 $DEFAULT_VISE_INI += "`n"
 
@@ -293,6 +270,8 @@ function Complete-InstallJournal {
         try {
             if ($Committed) {
                 if ($entry.Backup) { [System.IO.File]::Delete($entry.Backup) }
+            } elseif ($entry.ContainsKey('MovedTo')) {
+                [System.IO.File]::Move($entry.MovedTo, $entry.Path)
             } elseif (-not $entry.Backup) {
                 [System.IO.File]::Delete($entry.Path)
             } elseif ([System.IO.File]::Exists($entry.Path)) {
@@ -351,40 +330,51 @@ function Show-MissingPayloadMessage {
 }
 
 function Get-RunnerExesInDir {
-    param(
-        [Parameter(Mandatory = $true)][string]$Dir,
-        [switch]$PrimaryOnly
-    )
-    $found = [System.Collections.Generic.List[string]]::new()
-    if (-not [System.IO.Directory]::Exists($Dir)) {
-        return @()
-    }
-    $list = if ($PrimaryOnly) { $PRIMARY_RUNNER_EXES } else { $RUNNER_EXES }
-    foreach ($exe in $list) {
-        $candidate = Join-Path $Dir $exe
-        if ([System.IO.File]::Exists($candidate)) {
-            $found.Add($exe)
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    if (-not [System.IO.Directory]::Exists($Dir)) { return }
+    foreach ($exe in Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue) {
+        foreach ($pattern in $RUNNER_PATTERNS) {
+            if ($exe.Name -like $pattern) {
+                $exe.Name
+                break
+            }
         }
     }
-    return @($found)
 }
 
 function Test-IsPureGameDataFolder {
     param([Parameter(Mandatory = $true)][string]$Dir)
-    if (-not [System.IO.Directory]::Exists($Dir)) {
-        return $false
-    }
-    $anyExe = @(Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($anyExe.Count -gt 0) {
-        return $false
-    }
-    try {
-        $rpfFiles = @(Get-ChildItem -LiteralPath $Dir -Filter '*.rpf' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($rpfFiles.Count -gt 0) {
-            return $true
+    return ([System.IO.Directory]::Exists((Join-Path $Dir 'bin')) -or
+        [System.IO.File]::Exists((Join-Path $Dir 'game_scarlett_master.exe')) -or
+        @(Get-ChildItem -LiteralPath $Dir -Filter '*.rpf' -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1).Count -gt 0)
+}
+
+function Write-GameDataTargetError {
+    param([string]$Dir)
+    Write-Err "Raw GTA VI game data folder selected: $Dir"
+    Write-Host '      Select the runner folder containing vodka.exe, larp*.exe, dilih.exe,' -ForegroundColor Yellow
+    Write-Host '      jaxe.exe, or kittygasm.exe.' -ForegroundColor Yellow
+}
+
+function Set-BundleIniDefaults {
+    param([string]$Text)
+    $defaults = @{ '[vise]' = 'enable_overlay = true'; '[luau]' = 'max_scripts = 32' }
+    $lines = @(foreach ($line in ($Text.TrimEnd([char[]]"`r`n") -split '\r?\n')) {
+        if ($line -match '^\s*(enable_overlay|max_scripts)\s*=') { continue }
+        $line
+        if ($line -match '^\s*(\[(?:vise|luau)\])\s*(?:[#;].*)?$') {
+            $section = $Matches[1]
+            if ($defaults.ContainsKey($section)) {
+                $defaults[$section]
+                $defaults.Remove($section)
+            }
         }
-    } catch {}
-    return $false
+    })
+    foreach ($section in @('[vise]', '[luau]')) {
+        if ($defaults.ContainsKey($section)) { $lines += @('', $section, $defaults[$section]) }
+    }
+    return ($lines -join "`n") + "`n"
 }
 
 function Test-HasViseInstalled {
@@ -542,35 +532,32 @@ function Backup-PreVise {
 }
 
 function Get-RunningRunners {
+    param([switch]$IncludeGame)
+    $processNames = if ($IncludeGame) { $RUNNER_PROCS + 'game_scarlett_master' } else { $RUNNER_PROCS }
     $results = [System.Collections.Generic.List[object]]::new()
-    foreach ($procName in $RUNNER_PROCS) {
-        $procs = @()
-        try {
-            $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
-        } catch {}
-        foreach ($proc in $procs) {
-            $exePath = $null
-            try { $exePath = $proc.Path } catch {}
-            if ([string]::IsNullOrWhiteSpace($exePath)) {
-                try {
-                    $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction SilentlyContinue
-                    if ($null -ne $cim -and -not [string]::IsNullOrWhiteSpace($cim.ExecutablePath)) {
-                        $exePath = $cim.ExecutablePath
-                    }
-                } catch {}
-            }
-            $dirPath = if (-not [string]::IsNullOrWhiteSpace($exePath)) {
-                Normalize-DirPath (Split-Path -Parent $exePath)
-            } else {
-                ''
-            }
-            $results.Add([PSCustomObject]@{
-                Name    = $procName + '.exe'
-                Pid     = $proc.Id
-                ExePath = $exePath
-                DirPath = $dirPath
-            })
+    $procs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue | Sort-Object Id -Unique)
+    foreach ($proc in $procs) {
+        $exePath = $null
+        try { $exePath = $proc.Path } catch {}
+        if ([string]::IsNullOrWhiteSpace($exePath)) {
+            try {
+                $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction SilentlyContinue
+                if ($null -ne $cim -and -not [string]::IsNullOrWhiteSpace($cim.ExecutablePath)) {
+                    $exePath = $cim.ExecutablePath
+                }
+            } catch {}
         }
+        $dirPath = if (-not [string]::IsNullOrWhiteSpace($exePath)) {
+            Normalize-DirPath (Split-Path -Parent $exePath)
+        } else {
+            ''
+        }
+        $results.Add([PSCustomObject]@{
+            Name    = $proc.ProcessName + '.exe'
+            Pid     = $proc.Id
+            ExePath = $exePath
+            DirPath = $dirPath
+        })
     }
     return @($results)
 }
@@ -581,7 +568,7 @@ function Resolve-SubfolderRedirect {
         [Parameter(Mandatory = $true)][string]$Mode # 'install' or 'uninstall'
     )
 
-    $primaryHere = @(Get-RunnerExesInDir -Dir $Dir -PrimaryOnly)
+    $primaryHere = @(Get-RunnerExesInDir -Dir $Dir)
     if ($primaryHere.Count -gt 0) {
         return [PSCustomObject]@{
             DirPath    = $Dir
@@ -593,7 +580,7 @@ function Resolve-SubfolderRedirect {
     # CRITICAL CNF-Larp / GIMZZY / Ignition rule: auto-redirect <root> -> <root>\bin\ when bin\ has a runner exe.
     $binDir = Join-Path $Dir 'bin'
     if ([System.IO.Directory]::Exists($binDir)) {
-        $binExes = @(Get-RunnerExesInDir -Dir $binDir -PrimaryOnly)
+        $binExes = @(Get-RunnerExesInDir -Dir $binDir)
         if ($binExes.Count -gt 0) {
             $normBin = Normalize-DirPath $binDir
             $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
@@ -610,7 +597,7 @@ function Resolve-SubfolderRedirect {
     foreach ($sub in @('larp\bin', 'vodka\bin', 'minixs\bin', 'jaxe\bin', 'dilih\bin')) {
         $forkBinDir = Join-Path $Dir $sub
         if ([System.IO.Directory]::Exists($forkBinDir)) {
-            $forkBinExes = @(Get-RunnerExesInDir -Dir $forkBinDir -PrimaryOnly)
+            $forkBinExes = @(Get-RunnerExesInDir -Dir $forkBinDir)
             if ($forkBinExes.Count -gt 0) {
                 $normForkBin = Normalize-DirPath $forkBinDir
                 $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
@@ -628,7 +615,7 @@ function Resolve-SubfolderRedirect {
     foreach ($sub in @('target\release', 'target\diag')) {
         $subDir = Join-Path $Dir $sub
         if ([System.IO.Directory]::Exists($subDir)) {
-            $subExes = @(Get-RunnerExesInDir -Dir $subDir -PrimaryOnly)
+            $subExes = @(Get-RunnerExesInDir -Dir $subDir)
             if ($subExes.Count -gt 0) {
                 $normSub = Normalize-DirPath $subDir
                 $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
@@ -642,11 +629,9 @@ function Resolve-SubfolderRedirect {
         }
     }
 
-    # Fallback: check full runner list including game_scarlett_master.exe directly in $Dir.
-    $allHere = @(Get-RunnerExesInDir -Dir $Dir)
     return [PSCustomObject]@{
         DirPath    = $Dir
-        RunnerExes = $allHere
+        RunnerExes = @()
         Redirected = $false
     }
 }
@@ -676,7 +661,7 @@ function Find-CandidateRunnerFolders {
         param([string]$Dir, [string]$Source)
         if ([string]::IsNullOrWhiteSpace($Dir)) { return }
         if (-not [System.IO.Directory]::Exists($Dir)) { return }
-        $exes = @(Get-RunnerExesInDir -Dir $Dir -PrimaryOnly)
+        $exes = @(Get-RunnerExesInDir -Dir $Dir)
         if ($exes.Count -gt 0) {
             & $addCandidate $Dir $exes[0] $false $Source
         }
@@ -684,7 +669,7 @@ function Find-CandidateRunnerFolders {
         foreach ($sub in @('bin', 'larp\bin', 'vodka\bin', 'minixs\bin', 'jaxe\bin', 'dilih\bin', 'target\release', 'target\diag')) {
             $subDir = Join-Path $Dir $sub
             if ([System.IO.Directory]::Exists($subDir)) {
-                $subExes = @(Get-RunnerExesInDir -Dir $subDir -PrimaryOnly)
+                $subExes = @(Get-RunnerExesInDir -Dir $subDir)
                 if ($subExes.Count -gt 0) {
                     & $addCandidate $subDir $subExes[0] $false $Source
                 }
@@ -704,6 +689,10 @@ function Find-CandidateRunnerFolders {
     if (-not [string]::IsNullOrWhiteSpace($localApp)) {
         foreach ($knownRel in @('cnf-larp', 'cnf-larp\bin', 'vodka', 'vodka\bin', 'minixs', 'minixs\bin', 'jaxe', 'jaxe\bin', 'Ignition', 'Ignition\larp', 'Ignition\larp\bin', 'Ignition\vodka', 'Ignition\vodka\bin', 'Ignition\minixs', 'Ignition\minixs\bin', 'Ignition\jaxe', 'Ignition\jaxe\bin')) {
             & $inspectDir (Join-Path $localApp $knownRel) 'LocalAppData'
+        }
+        $sources = Join-Path $localApp 'AmericasLauncher\sources'
+        foreach ($source in Get-ChildItem -LiteralPath $sources -Directory -ErrorAction SilentlyContinue) {
+            & $inspectDir (Join-Path $source.FullName 'target\release') 'AmericasLauncher'
         }
         $ignRoot = Join-Path $localApp 'Ignition'
         if ([System.IO.Directory]::Exists($ignRoot)) {
@@ -755,7 +744,7 @@ function Find-CandidateRunnerFolders {
     # 5. Fixed drives: targeted scan of common runner / Games folders.
     $namePatterns = @(
         '*larp*', '*cnf*', '*gimzzy*', '*ignition*', '*vodka*', '*minixs*', '*jaxe*', '*dilih*', '*ditto*',
-        '*vesper*', '*victory*', '*foxhound*', '*darner*', '*oceandrive*', '*xmem*',
+        '*vesper*', '*victory*', '*thanos*', '*kittygasm*', '*scarlett*', '*foxhound*', '*darner*', '*oceandrive*', '*xmem*',
         '*runner*', '*gta*', '*vise*'
     )
     try {
@@ -856,8 +845,7 @@ function Resolve-ExplicitTargetPath {
     $runnerExes = @($resolved.RunnerExes)
 
     if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-IsPureGameDataFolder -Dir $targetDir)) {
-        Write-Err "Target looks like a raw GTA VI .rpf data folder with no runner executable: $targetDir"
-        Write-Host '      Select your runner folder instead (e.g. larp\bin\, vesper\, or victory\).' -ForegroundColor Yellow
+        Write-GameDataTargetError -Dir $targetDir
         return $null
     }
 
@@ -880,7 +868,7 @@ function Resolve-TargetRunnerFolder {
         [Parameter(Mandatory = $true)][string]$Mode # 'install' or 'uninstall'
     )
 
-    Write-Info 'Scanning for runner folders (larp, vodka, minixs, jaxe, dilih, vesper, victory, foxhound, darner, oceandrive, etc.)...'
+    Write-Info 'Scanning for runner folders, including AmericasLauncher builds...'
     $detected = @(Find-CandidateRunnerFolders)
 
     while ($true) {
@@ -958,22 +946,12 @@ function Resolve-TargetRunnerFolder {
         $targetDir = $resolved.DirPath
         $runnerExes = @($resolved.RunnerExes)
 
-        # Block raw .rpf-only game data folders (no runner exe).
-        if ($runnerExes.Count -eq 0 -and (Test-IsPureGameDataFolder -Dir $targetDir)) {
-            Write-Host ''
-            Write-Host '  ====================================================================' -ForegroundColor Red
-            Write-Err  'WRONG FOLDER DETECTED!'
-            Write-Host '      This looks like your GTA VI .rpf game files folder (no runner .exe).' -ForegroundColor Red
-            Write-Host '      Select your RUNNER folder instead (where larp.exe, vodka.exe, minixs.exe,' -ForegroundColor Yellow
-            Write-Host '      jaxe.exe, vesper.exe, victory.exe, or your fork .exe lives).' -ForegroundColor Yellow
-            Write-Host '  ====================================================================' -ForegroundColor Red
+        if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-IsPureGameDataFolder -Dir $targetDir)) {
+            Write-GameDataTargetError -Dir $targetDir
             continue
         }
 
         if ($runnerExes.Count -gt 0) {
-            if ($runnerExes.Count -eq 1 -and $runnerExes[0] -ieq 'game_scarlett_master.exe') {
-                Write-Warn 'Note: game_scarlett_master.exe detected. Most runners (CNF-Larp, Vesper, VIctory) use their own runner folder (e.g. larp\bin\).'
-            }
             Write-Ok "Runner verified: $($runnerExes -join ', ') in $targetDir"
             return [PSCustomObject]@{
                 DirPath    = $targetDir
@@ -992,7 +970,7 @@ function Resolve-TargetRunnerFolder {
 
         # Neither a known runner nor game folder -> warn clearly and require explicit confirmation.
         Write-Host ''
-        Write-Warn "No supported runner executable ($($RUNNER_EXES -join ', ')) was found in:"
+        Write-Warn "No supported runner executable ($($RUNNER_PATTERNS -join ', ')) was found in:"
         Write-Host "      $targetDir" -ForegroundColor White
         $otherExes = @()
         try {
@@ -1019,7 +997,7 @@ function Wait-ForRunnerClosed {
         [bool]$Interactive = $true
     )
     while ($true) {
-        $runningHere = @(Get-RunningRunners | Where-Object {
+        $runningHere = @(Get-RunningRunners -IncludeGame | Where-Object {
             -not [string]::IsNullOrWhiteSpace($_.DirPath) -and ($_.DirPath -ieq $TargetDir)
         })
         if ($runningHere.Count -eq 0) {
@@ -1065,7 +1043,8 @@ function Copy-DirectoryRecursiveTracked {
         [Parameter(Mandatory = $true)][hashtable]$OldHashes,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal,
-        [string[]]$PreserveIfExists = @()
+        [string[]]$PreserveIfExists = @(),
+        [string]$SkipFile = ''
     )
     $normSrc = Normalize-DirPath $SourceDir
     if ([string]::IsNullOrWhiteSpace($normSrc) -or -not [System.IO.Directory]::Exists($normSrc)) {
@@ -1085,6 +1064,7 @@ function Copy-DirectoryRecursiveTracked {
         $relInside = $f.FullName.Substring($normSrc.Length).TrimStart('\', '/')
         $relTarget = ($RelRoot + '/' + ($relInside -replace '\\', '/'))
         if (-not (Test-ManagedPayload -Rel $relTarget)) { continue }
+        if ($relTarget -ieq $SkipFile) { continue }
         if ($SameFolder -and -not $OldHashes[$relTarget]) { continue }
         $destRel   = Resolve-DisabledRel -Dir $DestRoot -Rel $relTarget
         $destFile  = Join-Path $DestRoot ($destRel -replace '/', '\')
@@ -1129,7 +1109,8 @@ function Invoke-InstallCore {
     param(
         [Parameter(Mandatory = $true)][string]$TargetDir,
         [string[]]$RunnerExes = @(),
-        [bool]$Interactive = $true
+        [bool]$Interactive = $true,
+        [bool]$InstallTrainer = $true
     )
 
     if (-not (Test-BundleReady)) {
@@ -1158,11 +1139,15 @@ function Invoke-InstallCore {
     try {
         if (-not $sameFolder) { Assert-BundleChecksums }
         $record = Read-InstallRecord -Dir $TargetDir
+        $listed = @{}
         if ($sameFolder) {
             # An extracted bundle can share its tree with personal scripts,
             # plugins and saves. Never infer ownership from presence alone.
             $listed = Read-BundleChecksums
-            foreach ($rel in $listed.Keys) { $record.Hashes[$rel] = $listed[$rel] }
+            foreach ($rel in $listed.Keys) {
+                if ($rel -ieq 'vise.ini' -and $record.Hashes[$rel]) { continue }
+                $record.Hashes[$rel] = $listed[$rel]
+            }
         }
         $newHashes = [ordered]@{}
 
@@ -1209,26 +1194,29 @@ function Invoke-InstallCore {
             Write-Ok 'Installed vise-bundle.json'
         }
 
-        # 3. vise.ini: preserve existing config unconditionally on upgrade; create default only if missing.
+        # Apply defaults to a new config or a verified, freshly extracted bundle config.
         $bundleIni = Join-Path $BundleDir 'vise.ini'
         $targetIni = Join-Path $TargetDir 'vise.ini'
-        $bundleIniText = if ([System.IO.File]::Exists($bundleIni)) {
-            [System.IO.File]::ReadAllText($bundleIni)
-        } else {
-            $DEFAULT_VISE_INI
-        }
+        $hasTargetIni = [System.IO.File]::Exists($targetIni)
+        $freshBundleIni = $sameFolder -and -not $record.Found -and $hasTargetIni -and
+            $listed['vise.ini'] -and (Get-FileSha256Lower -LiteralPath $targetIni) -ceq $listed['vise.ini']
 
-        if ([System.IO.File]::Exists($targetIni)) {
+        if ($hasTargetIni -and -not $freshBundleIni) {
             $iniStatus = 'preserved (existing config kept)'
             # Carry the original digest through upgrades. An existing config
             # with no digest was never ours to delete.
             if ($record.Hashes['vise.ini']) { $newHashes['vise.ini'] = $record.Hashes['vise.ini'] }
             Write-Ok 'Preserved existing vise.ini'
         } else {
+            $bundleIniText = if ([System.IO.File]::Exists($bundleIni)) {
+                Set-BundleIniDefaults -Text ([System.IO.File]::ReadAllText($bundleIni))
+            } else {
+                $DEFAULT_VISE_INI
+            }
             Write-InstallFile -Destination $targetIni -Text $bundleIniText -Journal $journal
-            $iniStatus = 'created'
+            $iniStatus = 'defaults applied'
             $newHashes['vise.ini'] = Get-FileSha256Lower -LiteralPath $targetIni
-            Write-Ok 'Created default vise.ini'
+            Write-Ok 'Applied default vise.ini settings'
         }
         if ($newHashes['vise.ini']) { $trackedFiles.Add('vise.ini') }
 
@@ -1236,7 +1224,25 @@ function Invoke-InstallCore {
         $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         Write-Ok "Installed profiles/ ($profilesCount file(s))"
 
-        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES
+        $skipPlugin = if ($InstallTrainer) { '' } else { $TRAINER_PLUGIN }
+        if (-not $InstallTrainer -and $record.Hashes[$TRAINER_PLUGIN]) {
+            $newHashes[$TRAINER_PLUGIN] = $record.Hashes[$TRAINER_PLUGIN]
+            $trackedFiles.Add($TRAINER_PLUGIN)
+        }
+        if (-not $InstallTrainer -and $sameFolder) {
+            $activeTrainer = Join-Path $TargetDir $TRAINER_PLUGIN
+            if ([System.IO.File]::Exists($activeTrainer)) {
+                $disabledTrainer = Join-Path $TargetDir 'plugins/.disabled/vise-menu.asi'
+                if ([System.IO.File]::Exists($disabledTrainer)) {
+                    throw 'Both active and disabled copies of vise-menu.asi exist. Move one copy before opting out.'
+                }
+                Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
+                [System.IO.File]::Move($activeTrainer, $disabledTrainer)
+                $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
+                Write-Ok 'Moved the bundled trainer to plugins/.disabled/vise-menu.asi'
+            }
+        }
+        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES -SkipFile $skipPlugin
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
 
         $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
@@ -1351,9 +1357,11 @@ function Invoke-InstallCore {
         if ($installedPlugins -contains 'vise-mnk.asi') {
             Write-Host '    3. PC Mouse & Keyboard (vise-mnk.asi) is active by default (F2 = Mouse Look).' -ForegroundColor Gray
         }
-        Write-Host '    4. Drop Luau scripts into scripts/ (auto hot-reload) and asset' -ForegroundColor Gray
-        Write-Host '       overrides/add-ons into mods/ or mods/stream/.' -ForegroundColor Gray
-        Write-Host '    5. Need help or want mods? Join Fluxer: https://fluxer.gg/qVj9nZUv' -ForegroundColor Gray
+        Write-Host "    Drop .asi mods into $(Join-Path $TargetDir 'plugins')\" -ForegroundColor Gray
+        Write-Host "    Drop .luau scripts into $(Join-Path $TargetDir 'scripts')\" -ForegroundColor Gray
+        Write-Warn "Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it."
+        Write-Host '    Asset overrides and add-ons go into mods/ or mods/stream/.' -ForegroundColor Gray
+        Write-Host '    Need help or want mods? Join Fluxer: https://fluxer.gg/qVj9nZUv' -ForegroundColor Gray
         Write-Host ''
         return 0
     } catch [System.UnauthorizedAccessException] {
@@ -1621,7 +1629,9 @@ function Invoke-InstallViseInteractive {
         return
     }
 
-    $null = Invoke-InstallCore -TargetDir $selection.DirPath -RunnerExes $selection.RunnerExes -Interactive $true
+    $trainerChoice = Read-PromptLine '  [Y/n] Install built-in trainer menu (vise-menu.asi)? '
+    $installTrainer = $trainerChoice -notmatch '^\s*n(o)?\s*$'
+    $null = Invoke-InstallCore -TargetDir $selection.DirPath -RunnerExes $selection.RunnerExes -Interactive $true -InstallTrainer $installTrainer
     Wait-ForEnter
 }
 
@@ -1644,7 +1654,7 @@ function Invoke-UninstallViseInteractive {
 function Show-CliUsage {
     Write-Host 'VISE 1-Click Installer CLI Usage:' -ForegroundColor Cyan
     Write-Host '  Install-VISE.cmd                           Launch interactive installer menu'
-    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" Non-interactive install / upgrade'
+    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [--no-trainer] Install / upgrade'
     Write-Host '  Install-VISE.cmd /uninstall "<runner_dir>" Non-interactive clean uninstall'
     Write-Host '  Install-VISE.cmd /help                     Show this help text'
     Write-Host ''
@@ -1669,11 +1679,16 @@ if (-not [string]::IsNullOrWhiteSpace($arg1)) {
                 Show-CliUsage
                 exit 1
             }
+            $trainerFlag = $env:VISE_ARG3
+            if ($trainerFlag -and $trainerFlag -notin @('--no-trainer', '--without-menu')) {
+                Write-Err "Unknown install option: $trainerFlag"
+                exit 1
+            }
             $sel = Resolve-ExplicitTargetPath -RawPath $arg2 -Mode 'install'
             if ($null -eq $sel) {
                 exit 1
             }
-            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false
+            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -InstallTrainer (-not $trainerFlag)
             exit $code
         }
         '^(/|\-\-?)uninstall$' {

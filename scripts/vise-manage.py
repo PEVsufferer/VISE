@@ -28,6 +28,7 @@ import time
 import zipfile
 import zlib
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -40,10 +41,12 @@ DEFAULT_VISE_INI = (
     "log_level = info\n"
     "enable_luau_watch = true\n"
     "enable_plugin_watch = false\n"
-    "enable_overlay = false\n"
+    "enable_overlay = true\n"
     "profiles_dir = profiles\n"
     "plugins_dir = plugins\n"
     "scripts_dir = scripts\n"
+    "\n[luau]\n"
+    "max_scripts = 32\n"
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -52,18 +55,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "log_level": "info",
     "enable_luau_watch": True,
     "enable_plugin_watch": False,
-    "enable_overlay": False,
+    "enable_overlay": True,
     "stop_game_watchdog": False,
     "profiles_dir": "profiles",
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
-    "max_scripts": 8,
+    "max_scripts": 32,
     "max_source_bytes": 256 * 1024,
     "max_storage_bytes": 64 * 1024,
 }
 
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
-LUAU_MAX_SCRIPT_COUNT = 8
 LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
@@ -136,32 +138,29 @@ WINDOWS_RESERVED_NAMES = frozenset(
 MANIFEST_FILE_NAME = ".vise-manage-manifest.json"
 MANIFEST_SCHEMA = "vise.manage-manifest.v1"
 WINDOWS_INSTALL_RECORD = ".vise-install-manifest.json"
+TRAINER_PLUGIN = "plugins/vise-menu.asi"
 
-PRIMARY_RUNNER_EXES: Tuple[str, ...] = (
-    "larp.exe",
-    "larpcity.exe",
-    "larp-city.exe",
-    "larp-dilih.exe",
-    "larpslop.exe",
-    "dilih.exe",
-    "vodka.exe",
-    "minixs.exe",
-    "jaxe.exe",
-    "jaxe-cli.exe",
+WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
+    "larp*.exe",
+    "scarlett*.exe",
+    "thanos*.exe",
+    "kittygasm*.exe",
+    "dilih*.exe",
+    "jaxe*.exe",
+    "vodka*.exe",
+    "gimzzy*.exe",
+    "minixs*.exe",
+    "darner*.exe",
+    "victory*.exe",
+    "oceandrive*.exe",
     "vesper.exe",
-    "victory.exe",
     "revictory.exe",
     "foxhound.exe",
-    "darner.exe",
-    "oceandrive.exe",
-    "gimzzy.exe",
     "ditto.exe",
     "xmem.exe",
     "xmem-win.exe",
     "vice.exe",
-    "scarlett.exe",
 )
-RUNNER_EXES: Tuple[str, ...] = PRIMARY_RUNNER_EXES + ("game_scarlett_master.exe",)
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "xmem",
     "vesper",
@@ -663,44 +662,32 @@ def load_vise_ini(path: Path) -> ConfigParseResult:
     return parse_vise_ini_text(text)
 
 
-def enforce_safe_default_vise_ini(raw_bytes: Optional[bytes]) -> bytes:
-    """Ensure a newly installed vise.ini is valid and has enable_overlay = false."""
+def apply_install_ini_defaults(raw_bytes: Optional[bytes]) -> bytes:
+    """Apply the current defaults to a bundle config used for a fresh or forced install."""
     if raw_bytes is None:
         return DEFAULT_VISE_INI.encode("utf-8")
 
-    text = raw_bytes.decode("utf-8", errors="replace")
-    parsed = parse_vise_ini_text(text)
-    if not parsed.ok:
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    if not parse_vise_ini_text(text).ok:
         return DEFAULT_VISE_INI.encode("utf-8")
 
-    has_duplicate_overlay = any(d["key"] == "enable_overlay" for d in parsed.duplicate_keys)
-    if (
-        "enable_overlay" in parsed.explicit_keys
-        and parsed.config["enable_overlay"] is False
-        and not has_duplicate_overlay
-    ):
-        normalized = text.replace("\r\n", "\n")
-        if not normalized.endswith("\n"):
-            normalized += "\n"
-        return normalized.encode("utf-8")
-
-    # Rebuild/patch cleanly so a single enable_overlay = false is guaranteed.
-    lines = text.replace("\r\n", "\n").splitlines()
-    out_lines: List[str] = []
-    replaced = False
-    for line in lines:
-        stripped = _strip_inline_comment(line)
-        if "=" in stripped and not stripped.startswith("["):
-            k = stripped.split("=", 1)[0].strip().lower()
-            if k == "enable_overlay":
-                if not replaced:
-                    out_lines.append("enable_overlay = false")
-                    replaced = True
-                continue
-        out_lines.append(line)
-    if not replaced:
-        out_lines.append("enable_overlay = false")
-    return ("\n".join(out_lines) + "\n").encode("utf-8")
+    defaults = {"[vise]": "enable_overlay = true", "[luau]": "max_scripts = 32"}
+    written = set()
+    lines = []
+    for line in text.splitlines():
+        content = _strip_inline_comment(line)
+        key = content.partition("=")[0].strip().lower()
+        if "=" in content and key in ("enable_overlay", "max_scripts"):
+            continue
+        lines.append(line)
+        section = content.strip().lower()
+        if section in defaults and section not in written:
+            lines.append(defaults[section])
+            written.add(section)
+    for section, setting in defaults.items():
+        if section not in written:
+            lines.extend(("", section, setting))
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1125,7 +1112,7 @@ def suggest_fix_for_log_line(level: str, message: str) -> str:
     if "vise_linux_skip_tls_check" in low:
         return "Unset VISE_LINUX_SKIP_TLS_CHECK unless your Linux runner uses a non-standard %gs TLS layout."
     if "overlay" in low or "dx12" in low:
-        return "Set enable_overlay = false in vise.ini to disable the opt-in DX12 ImGui overlay."
+        return "Set enable_overlay = false in vise.ini to disable the DX12 ImGui overlay."
     if level == "ERROR":
         return "Inspect vise.log around this error and verify installed core binaries, plugins, and profiles."
     return "Review this warning in vise.log to confirm it is expected for your runner setup."
@@ -1918,6 +1905,11 @@ def _recorded_install_hashes(target_dir: Path) -> Dict[str, str]:
 def cmd_uninstall(args: argparse.Namespace) -> int:
     target_dir = Path(args.target).resolve()
     recorded = _recorded_install_hashes(target_dir)
+    if not recorded and target_dir.is_dir():
+        resolved, _, redirected, _ = resolve_runner_dir(str(target_dir))
+        if redirected:
+            target_dir = resolved
+            recorded = _recorded_install_hashes(target_dir)
     if not recorded:
         raise CliError(f"'{target_dir}' has no install record, so nothing was removed.")
 
@@ -1976,9 +1968,18 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    target_dir = Path(args.target).resolve()
+    target_dir = Path(args.target).resolve() if args.target else _detect_install_runner(args.platform)
     if target_dir.exists() and not target_dir.is_dir():
         raise CliError(f"Target path exists and is not a directory: '{target_dir}'")
+
+    if target_dir.is_dir():
+        target_dir, _, _, runner_exes = resolve_runner_dir(str(target_dir))
+        if not runner_exes and _is_game_data_folder(target_dir):
+            raise CliError(
+                f"Raw GTA VI game data folder selected: '{target_dir}'. "
+                "Select the runner folder containing vodka.exe, larp*.exe, dilih.exe, "
+                "jaxe.exe, or kittygasm.exe."
+            )
 
     raw_entries = load_bundle_entries(args.bundle, detect_platform(args.platform, target_dir))
     platform = detect_platform(args.platform, target_dir, raw_entries.keys())
@@ -1994,6 +1995,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         else {"vise.ini", "vise-bundle.json"}
     )
     for rel, payload in sorted(raw_entries.items()):
+        if args.no_trainer and rel.lower() == TRAINER_PLUGIN:
+            continue
         if _is_installable_vise_file(rel, platform):
             dest_rel = rel.lower() if rel.lower() in canonical_root_names else rel
             selected[dest_rel] = payload
@@ -2019,14 +2022,14 @@ def cmd_install(args: argparse.Namespace) -> int:
             if not binfo.valid:
                 raise CliError(f"Bundle binary '{rel}' failed ELF64 validation: {binfo.error}")
 
-    # Prepare vise.ini with safe enable_overlay=false default (case-insensitive)
+    # Apply defaults to the bundle config used for fresh or forced installs.
     ini_dest = ensure_safe_write_target(target_dir, target_dir / "vise.ini")
     bundle_ini_bytes: Optional[bytes] = None
     for ini_key in [k for k in list(selected) if k.lower() == "vise.ini"]:
         raw_ini = selected.pop(ini_key)
         if ini_key == "vise.ini" or bundle_ini_bytes is None:
             bundle_ini_bytes = raw_ini
-    safe_ini_bytes = enforce_safe_default_vise_ini(bundle_ini_bytes)
+    safe_ini_bytes = apply_install_ini_defaults(bundle_ini_bytes)
 
     actions: List[Dict[str, str]] = []
     ini_backup: Optional[Path] = None
@@ -2063,7 +2066,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             {
                 "action": act,
                 "path": "vise.ini",
-                "detail": "enable_overlay=false default enforced",
+                "detail": "enable_overlay=true and max_scripts=32",
             }
         )
         if act != "unchanged":
@@ -2138,6 +2141,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         dest = target_dir / destinations.get(rel, rel)
         writes.append((dest, payload, platform == "linux" and rel.endswith(".so")))
 
+    if args.no_trainer and TRAINER_PLUGIN in installed:
+        manifest_files.append({"path": TRAINER_PLUGIN, "sha256": installed[TRAINER_PLUGIN]})
     manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     if previous_record != manifest_path or not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
@@ -2211,10 +2216,15 @@ def cmd_install(args: argparse.Namespace) -> int:
             if ini_backup is not None:
                 print(f"Previous vise.ini saved to {ini_backup}")
             print("Install complete. Run 'vise-manage doctor --target ...' to verify.")
-            if platform == "linux":
-                print(
-                    f"Linux launch hint: LD_PRELOAD={target_dir / 'libvise_core.so'} ./xmem ..."
-                )
+            plugins_dir = target_dir / "plugins"
+            scripts_dir = target_dir / "scripts"
+            if platform == "windows":
+                print(f"Drop .asi mods into {plugins_dir}{os.sep}")
+                print("Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it.")
+            else:
+                print(f"Drop native .so plugins into {plugins_dir}{os.sep}")
+                print(f"Linux launch hint: LD_PRELOAD={target_dir / 'libvise_core.so'} ./xmem ...")
+            print(f"Drop .luau scripts into {scripts_dir}{os.sep}")
     return 0
 
 
@@ -2227,9 +2237,6 @@ def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> 
     """Return known Windows/Linux runner executables present directly inside directory."""
     if not directory.is_dir():
         return []
-    win_targets = PRIMARY_RUNNER_EXES if primary_only else RUNNER_EXES
-    win_lookup = {name.lower(): name for name in win_targets}
-    linux_lookup = {name: name for name in LINUX_RUNNER_BINS}
     found: List[str] = []
     seen: set[str] = set()
     try:
@@ -2240,13 +2247,37 @@ def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> 
         if not entry.is_file():
             continue
         low = entry.name.lower()
-        if low in win_lookup and low not in seen:
+        if low not in seen and any(fnmatchcase(low, pattern) for pattern in WINDOWS_RUNNER_PATTERNS):
             found.append(entry.name)
             seen.add(low)
-        elif not primary_only and entry.name in linux_lookup and entry.name not in seen:
+        elif not primary_only and entry.name in LINUX_RUNNER_BINS and entry.name not in seen:
             found.append(entry.name)
             seen.add(entry.name)
     return found
+
+
+def _is_game_data_folder(directory: Path) -> bool:
+    return (directory / "bin").is_dir() or any(
+        entry.is_file() and (entry.suffix.lower() == ".rpf" or entry.name.lower() == "game_scarlett_master.exe")
+        for entry in directory.iterdir()
+    )
+
+
+def _detect_install_runner(platform: str) -> Path:
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata and platform != "linux":
+        sources = Path(local_appdata) / "AmericasLauncher" / "sources"
+        candidates = sorted({
+            path.resolve()
+            for path in sources.glob("*/target/release")
+            if _find_runner_executables(path, primary_only=True)
+        })
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            locations = "\n  ".join(str(path) for path in candidates)
+            raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {locations}")
+    raise CliError("No runner folder was auto-detected. Pass --target <runner_dir>.")
 
 
 def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
@@ -3480,7 +3511,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         add_check(
             "config.vise_ini",
             "ok",
-            "vise.ini not present (runtime will use built-in defaults; enable_overlay=false)",
+            "vise.ini not present (runtime will use built-in defaults; enable_overlay=true)",
             path=str(ini_path),
         )
     elif cfg_result.ok:
@@ -3510,9 +3541,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if cfg_result.config["enable_overlay"]:
             add_check(
                 "config.overlay_opt_in",
-                "warn",
-                "enable_overlay=true is enabled in vise.ini (opt-in DX12 overlay)",
-                "Set enable_overlay = false if you only use vise-menu.asi or hit DX12 swapchain issues.",
+                "ok",
+                "Core overlay enabled (enable_overlay=true)",
                 path=str(ini_path),
             )
         if cfg_result.config["stop_game_watchdog"]:
@@ -6313,7 +6343,12 @@ def build_parser() -> argparse.ArgumentParser:
         "install",
         help="Install or update VISE runtime, profiles, plugins, and config into a runner directory.",
     )
-    p_install.add_argument("--target", required=True, help="Target runner directory (e.g. ReVIctory or xmem dir).")
+    p_install.add_argument("--target", help="Runner directory. If omitted, detect an AmericasLauncher runner.")
+    p_install.add_argument(
+        "--no-trainer", "--without-menu",
+        action="store_true",
+        help="Skip copying the built-in F4 trainer plugin. An existing trainer is kept.",
+    )
     p_install.add_argument(
         "--bundle",
         default=None,
@@ -6333,7 +6368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--force-config",
         action="store_true",
-        help="Overwrite existing vise.ini (still enforces safe enable_overlay=false default).",
+        help="Overwrite existing vise.ini using the current defaults.",
     )
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_install.set_defaults(func=cmd_install)
