@@ -120,6 +120,7 @@ void collect_ped_tasks(PedSpawnNative& native) noexcept
         if (report.faulted) {
             // A fault after release is ambiguous. Never free that handle twice.
             holder.collector = 0u;
+            native.pending.fetch_sub(1u, std::memory_order_release);
             native.disabled.store(true, std::memory_order_release);
             if (native.on_fault)
                 native.on_fault("unpin_task", reinterpret_cast<const void*>(native.unpin_task), report);

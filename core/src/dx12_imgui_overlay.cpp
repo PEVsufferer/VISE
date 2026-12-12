@@ -141,6 +141,9 @@ bool g_overlay_resizing = false;
 SRWLOCK g_wndproc_lock = SRWLOCK_INIT;
 Dx12ImGuiOverlay* g_wndproc_overlay = nullptr;
 WNDPROC g_orig_wndproc = nullptr;
+// Calls inside detour_wndproc on any thread, and this thread's nesting in it.
+std::atomic<uint32_t> g_wndproc_inflight{0u};
+thread_local uint32_t g_wndproc_depth = 0u;
 
 std::atomic<uint64_t> g_temp_class_seq{0u};
 thread_local bool g_in_overlay_internal = false;
@@ -2369,26 +2372,40 @@ void Dx12ImGuiOverlay::hook_wndproc(HWND hwnd) noexcept
 
 void Dx12ImGuiOverlay::unhook_wndproc() noexcept
 {
-    SrwExclusiveLock lock(g_wndproc_lock);
-    if (!wndproc_hooked_.load(std::memory_order_acquire))
-        return;
+    {
+        SrwExclusiveLock lock(g_wndproc_lock);
+        if (wndproc_hooked_.load(std::memory_order_acquire)) {
+            if (hwnd_ != nullptr && original_wndproc_ != nullptr && IsWindow(hwnd_)) {
+                const LONG_PTR current = GetWindowLongPtrW(hwnd_, GWLP_WNDPROC);
+                if (current == reinterpret_cast<LONG_PTR>(&detour_wndproc)) {
+                    (void)SetWindowLongPtrW(
+                        hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original_wndproc_));
+                }
+            }
 
-    if (hwnd_ != nullptr && original_wndproc_ != nullptr && IsWindow(hwnd_)) {
-        const LONG_PTR current = GetWindowLongPtrW(hwnd_, GWLP_WNDPROC);
-        if (current == reinterpret_cast<LONG_PTR>(&detour_wndproc)) {
-            (void)SetWindowLongPtrW(
-                hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original_wndproc_));
+            // New calls skip this overlay; g_orig_wndproc stays until the drain
+            // so calls already inside still forward to the game's WndProc.
+            if (g_wndproc_overlay == this)
+                g_wndproc_overlay = nullptr;
+            wndproc_hooked_.store(false, std::memory_order_release);
         }
     }
 
-    if (g_wndproc_overlay == this) {
-        g_wndproc_overlay = nullptr;
-        g_orig_wndproc = nullptr;
+    // Wait out calls still inside the detour, even if WM_NCDESTROY unhooked
+    // first. From inside the detour the wait would count this call itself.
+    if (g_wndproc_depth == 0u) {
+        const ULONGLONG deadline = GetTickCount64() + 500u;
+        while (g_wndproc_inflight.load(std::memory_order_acquire) != 0u && GetTickCount64() < deadline)
+            Sleep(1);
     }
 
+    SrwExclusiveLock lock(g_wndproc_lock);
+    if (wndproc_hooked_.load(std::memory_order_acquire))
+        return; // hooked again meanwhile
+    if (g_wndproc_overlay == nullptr)
+        g_orig_wndproc = nullptr;
     original_wndproc_ = nullptr;
     hwnd_ = nullptr;
-    wndproc_hooked_.store(false, std::memory_order_release);
 }
 
 HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
@@ -3236,6 +3253,18 @@ LRESULT CALLBACK Dx12ImGuiOverlay::detour_wndproc(HWND hwnd,
                                                   WPARAM wparam,
                                                   LPARAM lparam)
 {
+    // Counted before the pointers are read, so uninstall sees every call that
+    // can still reach this overlay.
+    g_wndproc_inflight.fetch_add(1u, std::memory_order_acq_rel);
+    ++g_wndproc_depth;
+    struct InflightGuard {
+        ~InflightGuard()
+        {
+            --g_wndproc_depth;
+            g_wndproc_inflight.fetch_sub(1u, std::memory_order_release);
+        }
+    } inflight_guard;
+
     Dx12ImGuiOverlay* active = nullptr;
     WNDPROC orig = nullptr;
     {

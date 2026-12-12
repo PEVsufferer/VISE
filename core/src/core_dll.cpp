@@ -1666,6 +1666,16 @@ void drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds timeout) n
     }
 }
 
+void clear_script_bridge() noexcept
+{
+    g_script_bridge.active.store(false, std::memory_order_release);
+    drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
+    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+    g_script_bridge.ped_spawn = nullptr;
+    g_script_bridge.core = nullptr;
+    g_script_bridge.text_labels = nullptr;
+}
+
 // Called on the script thread while a tick is due. True when the game script
 // running now has a resource container (or when the profile names no check).
 bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
@@ -4361,6 +4371,11 @@ private:
                     std::chrono::duration<double>(1.0 / static_cast<double>(safe_tick_hz)));
 
             vise::core::InlineHook script_hook{};
+            // Declared after core and ped_spawn_state: an exception unwinding past
+            // here drops the bridge's pointers before those locals are destroyed.
+            struct ScriptBridgeTeardown {
+                ~ScriptBridgeTeardown() { clear_script_bridge(); }
+            } script_bridge_teardown;
             bool using_script_thread_hook = false;
             if (matched_profile->script_tick.has_value() &&
                 matched_profile->script_tick->rva < match->identity.image_size) {
@@ -4579,14 +4594,7 @@ private:
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {
-            g_script_bridge.active.store(false, std::memory_order_release);
-            drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
-            {
-                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                g_script_bridge.ped_spawn = nullptr;
-                g_script_bridge.core = nullptr;
-                g_script_bridge.text_labels = nullptr;
-            }
+            clear_script_bridge();
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);

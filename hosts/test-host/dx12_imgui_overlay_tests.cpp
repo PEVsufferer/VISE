@@ -25,6 +25,8 @@
 #include <vise/offline_plugin.hpp>
 #include "dx12_overlay_test_config.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -32,6 +34,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -43,6 +46,7 @@ using vise::offline::Core;
 using vise::offline::PluginLoadError;
 
 constexpr UINT kInitialWidth = 640u;
+constexpr WPARAM kFakeNcDestroy = 0x5649u; // marks the test's own WM_NCDESTROY
 constexpr UINT kInitialHeight = 360u;
 constexpr UINT kResizedWidth = 800u;
 constexpr UINT kResizedHeight = 450u;
@@ -82,6 +86,8 @@ WindowMessageCounts g_msg_counts{};
 
 LRESULT CALLBACK test_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
+    if (message == WM_NCDESTROY && wparam == kFakeNcDestroy)
+        return 0; // the window lives on; only the overlay's unhook path runs
     if (message == WM_KEYDOWN) {
         if (wparam == 'A')
             ++g_msg_counts.keydown_a;
@@ -748,9 +754,41 @@ int run()
         }
     }
 
+    // A key callback still running on another thread when the overlay tears
+    // down: uninstall must wait for it before the renderer goes. A WM_NCDESTROY
+    // unhook from inside the detour must not wait for its own call.
+    std::atomic<bool> key_entered{false};
+    std::atomic<bool> key_finished{false};
+    overlay.set_key_fn([&](uint32_t vk, bool, uint32_t) {
+        if (vk != 'K')
+            return;
+        key_entered.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        key_finished.store(true);
+    });
+    const auto hooked_proc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd, GWLP_WNDPROC));
+    std::thread key_thread([&] {
+        (void)CallWindowProcW(hooked_proc, window.hwnd, WM_KEYDOWN, 'K', 0);
+    });
+    const auto entry_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!key_entered.load() && std::chrono::steady_clock::now() < entry_deadline)
+        std::this_thread::yield();
+    const auto nested_start = std::chrono::steady_clock::now();
+    (void)SendMessageW(window.hwnd, WM_NCDESTROY, kFakeNcDestroy, 0);
+    const auto nested_wait = std::chrono::steady_clock::now() - nested_start;
+
     // Clean teardown + idempotent second uninstall.
     overlay.uninstall();
+    const bool key_drained = key_finished.load();
+    key_thread.join();
     overlay.uninstall();
+    overlay.set_key_fn({});
+    if (!key_entered.load())
+        return fail("key callback never ran on the WndProc test thread");
+    if (nested_wait >= std::chrono::milliseconds(250))
+        return fail("WM_NCDESTROY unhook inside the detour waited on its own call");
+    if (!key_drained)
+        return fail("uninstall() returned while a WndProc call was still in flight");
 
     if (overlay.installed() || overlay.stats().imgui_initialized || overlay.stats().wndproc_hooked)
         return fail("overlay did not fully tear down after uninstall()");

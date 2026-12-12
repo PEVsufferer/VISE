@@ -24,6 +24,13 @@ void release(void* holder, void*)
         ++releases;
 }
 
+volatile std::uintptr_t fault_addr = 0u; // read at run time, so no compiler sees the null write
+
+void release_faults(void*, void*)
+{
+    *reinterpret_cast<volatile int*>(fault_addr) = 1;
+}
+
 bool spawn(PedSpawnNative& state)
 {
     NativeCallContext ctx{};
@@ -65,5 +72,21 @@ int main()
     collect_ped_tasks(state);
     if (spawn(state) || state.pending != 0u || releases != pins)
         return 4;
+
+    // An unpin that faults leaves the handle alone but must not keep shutdown
+    // waiting for a task that will never be collected.
+    PedSpawnNative faulting{};
+    faulting.game = state.game;
+    faulting.thread_ready = state.thread_ready;
+    faulting.collector = state.collector;
+    faulting.finished = state.finished;
+    faulting.pin_task = &pin;
+    faulting.unpin_task = &release_faults;
+    if (!spawn(faulting) || faulting.pending != 1u)
+        return 5;
+    complete = pins;
+    collect_ped_tasks(faulting);
+    if (faulting.pending != 0u || !faulting.disabled)
+        return 6;
     return 0;
 }
