@@ -2614,6 +2614,12 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "picture_load",
         "picture_release",
         "picture_bind",
+        "game_atlas",
+        "texture_set",
+        "texture_set_release",
+        "phone_contact_add",
+        "phone_contact_remove",
+        "phone_contact_poll",
     }
 )
 
@@ -2876,7 +2882,25 @@ def check_gameui_calls(
                                 message=f"`vise.gameui.settings.row_add` value ({v_expr}) must be a boolean or 0/1.",
                             )
                         )
+        elif path == "page":
+            for index, name, maximum in ((3, "priority", 255), (4, "background", 6)):
+                if len(args) <= index:
+                    continue
+                value = _parse_numeric_literal(args[index])
+                if value is not None and not (value.is_integer() and 0 <= value <= maximum):
+                    diagnostics.append(
+                        Diagnostic(
+                            file=file_label,
+                            line=line,
+                            column=col,
+                            severity="error",
+                            rule="invalid-gameui-arg",
+                            message=f"`vise.gameui.page` {name} must be an integer in 0..{maximum}.",
+                        )
+                    )
         elif path in {
+            "texture_set",
+            "texture_set_release",
             "page_close",
             "page_update",
             "page_poll",
@@ -2886,8 +2910,10 @@ def check_gameui_calls(
             "phone.picture_set",
             "radio.tile_set",
         }:
-            key_idx = 1 if path == "radio.tile_set" else 0
-            if len(args) > key_idx and _is_zero_key_expr(args[key_idx]):
+            indices = {"radio.tile_set": (1,), "picture_bind": (0, 1)}.get(path, (0,))
+            for key_idx in indices:
+                if len(args) <= key_idx or not _is_zero_key_expr(args[key_idx]):
+                    continue
                 diagnostics.append(
                     Diagnostic(
                         file=file_label,

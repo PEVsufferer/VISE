@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -1511,6 +1512,46 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         """
         good_diags, _, _ = self._validate(good_src)
         self.assertEqual(good_diags, [])
+
+    def test_gameui_validator_matches_sdk(self) -> None:
+        sdk = (REPO_ROOT / "sdk/luau/vise.d.luau").read_text(encoding="utf-8")
+
+        def members(name: str) -> dict[str, str]:
+            body = sdk.split(f"type {name} = {{", 1)[1].split("\n}", 1)[0]
+            return dict(re.findall(r"^    (\w+): (.+),$", body, re.MULTILINE))
+
+        root = members("ViseGameUiApi")
+        nested = {k: v for k, v in root.items() if not v.startswith("(")}
+        self.assertEqual(set(root) - nested.keys(), validator.GAMEUI_TOP_FUNCS)
+        self.assertEqual(set(nested), set(validator.GAMEUI_SUBTABLES))
+        for key, name in nested.items():
+            self.assertEqual(set(members(name)), validator.GAMEUI_SUBTABLES[key])
+
+    def test_gameui_page_limits_and_texture_keys(self) -> None:
+        good = """
+        vise.on_tick(function()
+            vise.gameui.game_atlas()
+            vise.gameui.texture_set("0x1234")
+            vise.gameui.texture_set_release("0x1234")
+            local contact = vise.gameui.phone_contact_add("Demo")
+            vise.gameui.phone_contact_poll(contact)
+            vise.gameui.phone_contact_remove(contact)
+            vise.gameui.page("Title", "Body", {"a","b","c","d","e"}, 255, 6)
+            vise.gameui.page("Title", "Body", buttons, priority, background)
+        end)
+        """
+        self.assertEqual(self._validate(good)[0], [])
+        bad = """
+        vise.on_tick(function()
+            vise.gameui.page("Title", "Body", buttons, -1, 0)
+            vise.gameui.page("Title", "Body", buttons, 256, 0)
+            vise.gameui.page("Title", "Body", buttons, 1, 6.5)
+            vise.gameui.picture_bind(123, "0x0")
+            vise.gameui.texture_set(0)
+            pcall(vise.gameui.texture_set_release, "0")
+        end)
+        """
+        self.assertEqual([d.rule for d in self._validate(bad)[0]], ["invalid-gameui-arg"] * 6)
 
     def test_gameui_invalid_args_kind_seconds_settings_and_zero_keys(self) -> None:
         bad_src = """
