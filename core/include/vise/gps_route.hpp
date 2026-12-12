@@ -13,8 +13,9 @@
 //            the default
 //   x, y, z  the target point, used when `entity` is all zero or gone
 //   entity   a 16-byte entity handle the route follows, or 16 zero bytes
-//   returns  1 when the start native ran, 0 when the init or start native
-//            could not be called. The start native returns nothing, so 1 does
+//   returns  1 when the start native ran, 0 when the init or start call did
+//            not complete (not offered, or it faulted, possibly after the
+//            game had begun the route). The start native returns nothing, so 1 does
 //            not confirm that the game made a route. A slot outside 0..255
 //            raises an error.
 //

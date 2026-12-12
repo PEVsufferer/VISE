@@ -25,7 +25,7 @@ end)
 - `flags`: the params' flag word (title scripts pass 1, 4, 9 or 11). 0 keeps the default.
 - `x, y, z`: the target point, used when `entity` is 16 zero bytes or gone.
 - `entity`: a 16-byte entity handle the route follows, or 16 zero bytes.
-- Returns 1 when the game's start native ran, 0 when VISE could not call the init or start native. The start native returns nothing, so 1 does not confirm that the game made a route. A slot outside 0 to 255 raises an error.
+- Returns 1 when the game's start native ran, 0 when the init or start call did not complete (not offered, or it faulted, possibly after the game had begun the route). The start native returns nothing, so 1 does not confirm that the game made a route. A slot outside 0 to 255 raises an error.
 
 The native runs on the game script thread like every native.
 
