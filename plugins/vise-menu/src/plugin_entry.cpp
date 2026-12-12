@@ -1,4 +1,5 @@
 #include "menu_ui.hpp"
+#include "menu_settings.hpp"
 #include "menu_overlay.hpp"
 #include "plugin_menu_registry.hpp"
 #include "trainer.hpp"
@@ -156,7 +157,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->overlay_started = rt->overlay.start(&rt->ui, std::move(hud_provider), std::move(on_quick_waypoint),
                                                     std::move(on_overlay_exit));
             if (rt->overlay_started) {
-                api.log(VISE_LOG_INFO, std::string("vise-menu loaded (live ") + rt->overlay.backend() + " overlay active; press F4 or Insert)");
+                api.log(VISE_LOG_INFO, std::string("vise-menu loaded (live ") + rt->overlay.backend() + " overlay active; press " +
+                                            std::string(vise_menu::menu_toggle_key_label(rt->ui.settings().toggle_vk)) + ")");
             } else {
                 api.log(VISE_LOG_WARN, "vise-menu loaded (live natives active, overlay failed to start)");
             }

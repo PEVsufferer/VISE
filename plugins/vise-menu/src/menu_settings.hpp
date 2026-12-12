@@ -46,6 +46,27 @@ inline constexpr std::array<int, 4> kAllowedToggleKeyVks = {
     0x24, // VK_HOME
 };
 
+// The keys that open and close the menu for a toggle_vk setting: Insert is a
+// second key for the default F4 only, so a chosen key is the only one.
+[[nodiscard]] constexpr std::array<int, 2> menu_toggle_keys(int toggle_vk) noexcept {
+    const int vk = toggle_vk > 0 ? toggle_vk : 0x73;
+    return {vk, vk == 0x73 ? 0x2D : vk};
+}
+
+// Home also jumps to the top of a list, unless it is the toggle key.
+[[nodiscard]] constexpr bool menu_home_key_is_free(int toggle_vk) noexcept {
+    return toggle_vk != 0x24;
+}
+
+[[nodiscard]] constexpr std::string_view menu_toggle_key_label(int toggle_vk) noexcept {
+    switch (toggle_vk) {
+    case 0x2D: return "Insert";
+    case 0x74: return "F5";
+    case 0x24: return "Home";
+    default:   return "F4 or Insert";
+    }
+}
+
 struct QuickHotkeyChoice {
     int vk = 0;
     const char* label = "Off";
