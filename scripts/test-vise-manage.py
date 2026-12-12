@@ -292,7 +292,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_install_autodetects_americas_launcher_runner_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             bundle = root / "bundle.zip"
             self._create_windows_bundle_zip(bundle)
             sources = root / "AmericasLauncher" / "sources"
@@ -325,7 +325,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_install_rejects_raw_data_and_redirects_runner_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             bundle = root / "bundle.zip"
             self._create_windows_bundle_zip(bundle)
             for marker in ("common.RPF", "game_scarlett_master.exe", "bin"):
@@ -357,7 +357,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_install_no_trainer_skips_menu_and_preserves_existing_trainer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             bundle = root / "bundle.zip"
             self._create_windows_bundle_zip(bundle)
             target = root / "runner"
