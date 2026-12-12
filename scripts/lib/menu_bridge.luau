@@ -73,6 +73,11 @@ function MenuBridge.sanitize_text(raw: string, max_len: number?): string
     for i = 1, #raw do
         local b = string.byte(raw, i)
         if b >= 0x20 and b ~= 0x7F then
+            -- The native limit is in bytes. Keep a complete UTF-8 prefix.
+            local width = if b >= 240 then 4 elseif b >= 224 then 3 elseif b >= 192 then 2 else 1
+            if count + width > cap then
+                break
+            end
             count += 1
             out[count] = string.char(b)
             if count >= cap then
@@ -353,6 +358,9 @@ function PageMethods:add_action(
     if clean_id == "" or clean_label == "" then
         error("menu_bridge: action requires non-empty id and label")
     end
+    if self._items_by_id[clean_id] ~= nil then
+        error("menu_bridge: duplicate item id " .. clean_id)
+    end
     local item: MenuItemDef = {
         id = clean_id,
         label = clean_label,
@@ -379,6 +387,9 @@ function PageMethods:add_toggle(
     local clean_label = MenuBridge.sanitize_text(label, 80)
     if clean_id == "" or clean_label == "" then
         error("menu_bridge: toggle requires non-empty id and label")
+    end
+    if self._items_by_id[clean_id] ~= nil then
+        error("menu_bridge: duplicate item id " .. clean_id)
     end
     local item: MenuItemDef = {
         id = clean_id,
@@ -432,8 +443,7 @@ end
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
--- Menus are shared across bridge instances: a sync from one script must not
--- replace another script's registered pages. Dispatch stays per instance, so a
+-- Bridge instances in this VM share registered pages. Dispatch stays per instance, so a
 -- command is only handled by the bridge that owns its menu id.
 local shared_menus: { any } = {}
 local shared_menus_by_id: { [string]: any } = {}
@@ -443,6 +453,9 @@ function BridgeMethods:add_menu(id: string, title: string, description: string?)
     local clean_title = MenuBridge.sanitize_text(title, 80)
     if clean_id == "" or clean_title == "" then
         error("menu_bridge: menu requires non-empty id and title")
+    end
+    if shared_menus_by_id[clean_id] ~= nil then
+        error("menu_bridge: duplicate menu id " .. clean_id)
     end
     local page = setmetatable({
         id = clean_id,
@@ -454,10 +467,8 @@ function BridgeMethods:add_menu(id: string, title: string, description: string?)
     }, PageMethods)
     table.insert(self._menus, page)
     self._menus_by_id[clean_id] = page
-    if shared_menus_by_id[clean_id] == nil then
-        table.insert(shared_menus, page)
-        shared_menus_by_id[clean_id] = page
-    end
+    table.insert(shared_menus, page)
+    shared_menus_by_id[clean_id] = page
     self._dirty = true
     return page
 end

@@ -257,6 +257,11 @@ local name = vise.memory.read_string(at_of_the_text)
 
 ## 3. Registering a Submenu in `vise-menu` (`Extensions & Custom Menus`)
 
+Menu IDs must be unique across bridge instances in a script. Action and toggle
+IDs must be unique within their page. The builder keeps up to 64 ASCII letters,
+digits, underscores, dots or hyphens and rejects duplicates after filtering.
+For example, `run!` and `run` resolve to the same ID.
+
 You can mount native-looking submenus, toggles, and 1-click actions directly inside `vise-menu`'s **Extensions & Custom Menus** page using [`scripts/lib/menu_bridge.luau`](../scripts/lib/menu_bridge.luau).
 
 Under the hood, `vise.menu.sync(json)` atomically writes up to **32 KiB** of validated JSON to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` dispatches user clicks back through `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "session", "seq", "menu_id", "item_id", "type", "value" }`). `MenuBridge.new()` ignores the click already on disk. `bridge:poll()` reads the latest click and deduplicates by sequence within each menu session, including after a plugin restart. Poll every tick because a later click replaces the previous one.
