@@ -7424,6 +7424,7 @@ struct FakeSetBridge {
     int releases = 0;
     int shared_asks = 0;
     int shared_releases = 0;
+    bool refuse_release = false;
 };
 FakeSetBridge g_fake_sets;
 
@@ -7445,6 +7446,10 @@ vise_status_t VISE_CALL fake_texture_set_request(void*, uint64_t key, int32_t* o
 vise_status_t VISE_CALL fake_texture_set_release(void*, uint64_t key)
 {
     if (key == 0x4444u) {
+        if (g_fake_sets.refuse_release) {
+            g_fake_sets.refuse_release = false;
+            return VISE_ERR_UNAVAILABLE;
+        }
         ++g_fake_sets.shared_releases;
         return VISE_OK;
     }
@@ -7589,8 +7594,52 @@ bool gameui_atlas_tests()
     CHECK(g_fake_sets.asks == 2 && g_fake_sets.releases == 1);
     CHECK(has_info(host.logs, "SHARE_A_RELEASED") && has_info(host.logs, "SHARE_B_RELEASED"));
     CHECK(g_fake_sets.shared_asks == 3 && g_fake_sets.shared_releases == 1);
+
+    const auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(dir.write("owner.luau", R"(
+        local ok, err = vise.gameui.texture_set_release("0x4444")
+        assert(not ok and err == "not_found")
+        assert(vise.gameui.texture_set("0x4444"))
+    )"));
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 0 && g_fake_sets.shared_releases == 1);
+    CHECK(dir.write("owner.luau", R"(
+        assert(vise.gameui.texture_set("0x4444"))
+        error("abort replacement")
+    )"));
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 1 && g_fake_sets.shared_releases == 1);
+    CHECK(std::filesystem::remove(dir.path / "owner.luau"));
+    CHECK(settle());
+    CHECK(g_fake_sets.shared_releases == 2);
+
+    // Rebinding the same host keeps its hold. A different host must never
+    // receive a release for a key acquired through the original table.
+    CHECK(dir.write("owner.luau", "assert(vise.gameui.texture_set('0x4444'))"));
+    CHECK(settle());
+    CHECK(host.set_gameui_bridge(&fake.api) == VISE_OK && g_fake_sets.shared_releases == 2);
+    auto replacement = fake.api;
+    CHECK(host.set_gameui_bridge(&replacement) == VISE_OK && g_fake_sets.shared_releases == 3);
+    CHECK(std::filesystem::remove(dir.path / "owner.luau"));
+    CHECK(settle() && g_fake_sets.shared_releases == 3);
+    CHECK(dir.write("owner.luau", "assert(vise.gameui.texture_set('0x4444'))"));
+    CHECK(settle());
     CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK(g_fake_sets.shared_releases == 4);
+    CHECK(host.set_gameui_bridge(&fake.api) == VISE_OK);
+    g_fake_sets.refuse_release = true;
+    CHECK(dir.write("owner.luau", R"(
+        assert(vise.gameui.texture_set("0x4444"))
+        local ok, err = vise.gameui.texture_set_release("0x4444")
+        assert(not ok and err == "unavailable")
+        assert(vise.gameui.texture_set_release("0x4444"))
+        assert(vise.gameui.texture_set("0x4444"))
+    )"));
+    CHECK(settle() && host.logs.reload_failures == 1 && g_fake_sets.shared_releases == 5);
     host.plugin.stop();
+    CHECK(g_fake_sets.shared_releases == 6);
     return true;
 }
 

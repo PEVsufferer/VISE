@@ -147,4 +147,7 @@ vise.gameui.texture_set_release(key) -> true | false, reason
 - `texture_set_release` answers `false, reason`: `"not_found"`: this script holds no set by that key
   (a picture VISE added included). `"unavailable"`: called off the game thread. `"internal"`: the
   game call faulted, or was not made (the hold stays and is given back when VISE unloads).
-  When two scripts asked for one set, the game's hold goes back when the last of them releases it.
+  When two scripts ask for one set, only the last release returns the hold to the game.
+  A rejected initialization drops its own references. A release refused as `"unavailable"`
+  can be retried on the next game tick. After the host replaces its GameUI bridge,
+  request the set again before drawing with it.

@@ -955,6 +955,8 @@ public:
 
     ~Script() noexcept
     {
+        // Failed initializers never enter unload().
+        release_texture_sets();
         release_phone_entries();
         release_owned_canvases();
         if (event_bus_)
@@ -974,6 +976,7 @@ public:
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
     void release_phone_entries() noexcept;
+    void release_texture_sets() noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -1229,8 +1232,7 @@ private:
     };
     std::vector<GameUiSettingCallback> gameui_setting_rows_;
     std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
-    bool forget_texture_set(uint64_t key); // true when no other script uses it
-    void release_texture_sets();
+    vise_status_t release_texture_set(uint64_t key, bool discard) noexcept;
     std::array<LogLine, log_limit> init_logs_{};
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
@@ -3779,14 +3781,17 @@ struct Runtime {
         }
     }
 
-    void release_all_phone_entries() noexcept
+    void release_gameui_resources() noexcept
     {
-        if (active)
-            active->release_phone_entries();
-        for (auto& entry : watched) {
-            if (entry.second.active)
-                entry.second.active->release_phone_entries();
-        }
+        const auto release = [](const std::unique_ptr<Script>& script) {
+            if (script) {
+                script->release_phone_entries();
+                script->release_texture_sets();
+            }
+        };
+        release(active);
+        for (auto& entry : watched)
+            release(entry.second.active);
     }
 
     void unload_all(Script::UnloadReason reason) noexcept
@@ -5386,7 +5391,7 @@ int Script::gameui_texture_set(lua_State* vm)
     if (!bridge ||
         !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, texture_set_request),
                            sizeof(bridge->texture_set_request)) ||
-        !bridge->texture_set_request) {
+        !bridge->texture_set_request || !bridge->texture_set_release) {
         lua_pushnil(vm);
         lua_pushliteral(vm, "game ui bridge unavailable");
         return 2;
@@ -5417,37 +5422,43 @@ int Script::gameui_texture_set(lua_State* vm)
     return 1;
 }
 
-bool Script::forget_texture_set(uint64_t key)
+vise_status_t Script::release_texture_set(uint64_t key, bool discard) noexcept
 {
     const auto it = std::find(texture_sets_used_.begin(), texture_sets_used_.end(), key);
     if (it == texture_sets_used_.end())
-        return false;
-    texture_sets_used_.erase(it);
-    if (const Runtime* runtime = owner_runtime()) {
+        return VISE_ERR_NOT_FOUND;
+
+    const Runtime* runtime = owner_runtime();
+    if (runtime) {
         std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
         const auto users = runtime->texture_set_users.find(key);
-        if (users != runtime->texture_set_users.end()) {
-            if (users->second > 1u) {
-                --users->second;
-                return false;
-            }
-            runtime->texture_set_users.erase(users);
+        if (users != runtime->texture_set_users.end() && users->second > 1u) {
+            --users->second;
+            texture_sets_used_.erase(it);
+            return VISE_OK;
         }
     }
-    return true;
+
+    // The host can temporarily refuse an off-thread release. Keep the final
+    // owner for a later tick unless the script or bridge is going away.
+    const auto* bridge = gameui_bridge(vm_.get());
+    const auto status = bridge && bridge->texture_set_release
+                            ? bridge->texture_set_release(bridge->ctx, key)
+                            : VISE_ERR_UNAVAILABLE;
+    if (discard || status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        texture_sets_used_.erase(it);
+        if (runtime) {
+            std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
+            runtime->texture_set_users.erase(key);
+        }
+    }
+    return status;
 }
 
-// Unloading: the sets this script held go back, unless another script uses them.
-void Script::release_texture_sets()
+void Script::release_texture_sets() noexcept
 {
-    if (texture_sets_used_.empty() || !vm_)
-        return;
-    const auto* bridge = gameui_bridge(vm_.get());
-    const auto keys = texture_sets_used_;
-    for (const uint64_t key : keys) {
-        if (forget_texture_set(key) && bridge && bridge->texture_set_release)
-            (void)bridge->texture_set_release(bridge->ctx, key);
-    }
+    while (!texture_sets_used_.empty())
+        (void)release_texture_set(texture_sets_used_.back(), true);
 }
 
 int Script::gameui_texture_set_release(lua_State* vm)
@@ -5464,22 +5475,7 @@ int Script::gameui_texture_set_release(lua_State* vm)
         lua_pushliteral(vm, "key must be a non-zero 64-bit key (number or 0x string)");
         return 2;
     }
-    auto& self = script(vm);
-    const bool mine = std::find(self.texture_sets_used_.begin(), self.texture_sets_used_.end(), key) !=
-                      self.texture_sets_used_.end();
-    if (mine && !self.forget_texture_set(key)) {
-        lua_pushboolean(vm, 1); // another script still uses it: the hold stays
-        return 1;
-    }
-    if (!mine) {
-        // Not this script's: never release a set other scripts hold.
-        if (const Runtime* runtime = self.owner_runtime()) {
-            std::lock_guard<std::mutex> guard(runtime->texture_set_users_mutex);
-            if (runtime->texture_set_users.count(key) != 0u)
-                return push_gameui_ok(vm, VISE_ERR_NOT_FOUND);
-        }
-    }
-    return push_gameui_ok(vm, bridge->texture_set_release(bridge->ctx, key));
+    return push_gameui_ok(vm, script(vm).release_texture_set(key, false));
 }
 
 // vise.gameui.game_atlas() -> atlas table, or nil and why ("building" while
@@ -5644,7 +5640,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->shutting_down = true;
         runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
-        runtime->release_all_phone_entries();
+        runtime->release_gameui_resources();
         runtime->gameui.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
     }
@@ -5729,7 +5725,7 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
             return VISE_ERR_ABI_MISMATCH;
     }
     if (runtime->gameui.load(std::memory_order_acquire) != bridge)
-        runtime->release_all_phone_entries();
+        runtime->release_gameui_resources();
     runtime->gameui.store(bridge, std::memory_order_release);
     return VISE_OK;
 }
