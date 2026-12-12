@@ -32,7 +32,9 @@
 //     shows, words set by a mod left out) into `out` with a NUL, and returns
 //     their length in bytes; 0 when the label is not loaded, is no plain text
 //     entry, or its words do not fit `size` (at most text_label_max bytes);
-//     a size below 1 is refused with VISE_ERR_INVALID_ARG.
+//     a size below 1 is refused with VISE_ERR_INVALID_ARG. Luau also rejects
+//     a size above the buffer's length. Native plugins must supply a writable
+//     buffer of at least `size` bytes.
 // Words stay until a script clears them or the game exits, whichever script
 // set them: a script clears its own.
 

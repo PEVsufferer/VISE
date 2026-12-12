@@ -1,4 +1,5 @@
 #include <vise/offline_core.hpp>
+#include <vise/text_labels.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
 
@@ -2650,6 +2651,51 @@ bool runtime_diagnostics_and_telemetry()
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
         CHECK(host.logs.last_info() == "native_sbuf_ok");
         CHECK(struct_seen.calls == 4u && struct_seen.misplaced == 0u);
+        host.plugin.stop();
+    }
+
+    // The text label getter only receives a real buffer and an in-bounds size.
+    {
+        unsigned calls = 0u;
+        auto mock_get = [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+            ++*static_cast<unsigned*>(user);
+            constexpr char words[] = "Label";
+            if (ctx.arg_i32(2) == static_cast<int32_t>(sizeof(words))) {
+                std::memcpy(ctx.arg_ptr(1), words, sizeof(words));
+                ctx.set_return_i32(static_cast<int32_t>(sizeof(words) - 1u));
+            }
+            return VISE_OK;
+        };
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(vise::core::text_label_get_native_hash, mock_get, &calls,
+                                  vise::core::text_label_get_native_name) == VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.on_tick(function()
+                local name = "VISE::_GET_TEXT_LABEL"
+                local hash = "0x5649534554584C47"
+                local sig = "u32,buf,i32->i32"
+                local out = buffer.create(6)
+                assert(not pcall(vise.native.call, name, sig, 1, out, 7))
+                assert(not pcall(vise.native.call, hash, sig, 1, out, 7))
+                assert(not pcall(vise.native.call, name, sig, 1, out, 0))
+                assert(not pcall(vise.native.call, name, sig, 1, out, -1))
+                assert(not pcall(vise.native.call, hash, "u32,str,i32->i32", 1, "", 1))
+                for _, target in { name, hash } do
+                    assert(vise.native.call(target, sig, 1, out, buffer.len(out)) == 5)
+                    assert(buffer.readstring(out, 0, 5) == "Label")
+                    assert(buffer.readu8(out, 5) == 0)
+                end
+                vise.log("text_label_buffer_ok")
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.last_info() == "text_label_buffer_ok");
+        CHECK(calls == 2u);
         host.plugin.stop();
     }
 

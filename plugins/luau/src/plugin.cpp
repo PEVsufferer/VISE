@@ -1,4 +1,5 @@
 #include <vise.hpp>
+#include <vise/text_labels.hpp>
 #include <vise_luau.h>
 
 #include "directory_watch.hpp"
@@ -2208,6 +2209,21 @@ int Script::native_call(lua_State* vm)
 
     if (self.loading_ || (!self.current_ && !self.in_tick_event_))
         luaL_errorL(vm, "vise.native.call failed: %s", vise_status_name(VISE_ERR_UNAVAILABLE));
+
+    // The host receives a pointer and a size, so validate the size against the
+    // real Luau buffer before calling the getter by name or by hash.
+    if (hash == vise::core::text_label_get_native_hash) {
+        if (sig.arg_type_count != vise::core::text_label_get_native_args ||
+            sig.args[0] != NativeSlotType::u32 || sig.args[1] != NativeSlotType::buffer ||
+            sig.args[2] != NativeSlotType::i32) {
+            luaL_argerror(vm, 2, "VISE::_GET_TEXT_LABEL requires u32,buf,i32 arguments");
+        }
+        std::size_t capacity = 0u;
+        (void)luaL_checkbuffer(vm, 4, &capacity);
+        const auto size = static_cast<int32_t>(static_cast<uint32_t>(call.ctx.args[2]));
+        if (size < 1 || static_cast<std::size_t>(size) > capacity)
+            luaL_argerror(vm, 5, "text label size must be within the output buffer length");
+    }
 
     const vise_status_t status = self.host_.invoke_native(hash, call);
     copies.copy_back();
