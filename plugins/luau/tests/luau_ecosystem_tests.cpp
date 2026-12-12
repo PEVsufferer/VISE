@@ -3466,6 +3466,66 @@ bool gameui_pages()
     CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
     CHECK(host.logs.last_info() == "fifth button ok");
     CHECK(state.shown == 1u && state.closed == 1u);
+    CHECK(dir.write("pages.luau", R"(
+        local g = table.clone(vise.gameui)
+        local pages, groups, polls, clicks = 0, 0, 0, 0
+        g.page = function() return "123" end
+        g.page_poll = function() polls += 1 return 1 end
+        g.page_close = function()
+            pages += 1
+            if pages % 2 == 1 then return false, "unavailable" end
+            return true
+        end
+        g.group = function() return 7 end
+        g.group_poll = function() error("closing group polled") end
+        g.group_close = function()
+            groups += 1
+            if groups % 2 == 1 then return false, "unavailable" end
+            return true
+        end
+        local p = assert(require("game_ui_native").provider_from(g))
+        local opts = {on_button = function() clicks += 1 end}
+        local id = assert(p.page_show(opts))
+        local group = assert(p.group({options = {"OK"}}))
+        assert(not p.page_close(id))
+        assert(not group:remove())
+        assert(p.page_close(id))
+        assert(group:remove())
+        assert(not group:exists())
+        p.update()
+        assert(polls == 0 and clicks == 0)
+
+        assert(p.page_show(opts))
+        p.update()
+        assert(polls == 1 and clicks == 1 and pages == 3)
+        p.update()
+        assert(polls == 1 and clicks == 1 and pages == 4)
+
+        assert(p.page_show(opts))
+        assert(p.group({options = {"OK"}}))
+        p.close_all()
+        p.close_all()
+        p.close_all()
+        assert(groups == 4 and pages == 6 and clicks == 1)
+
+        -- A selection callback can register its successor. Poll it next tick.
+        local picks = 0
+        local function open()
+            assert(p.group({options = {{text = "Next", on_select = function()
+                picks += 1
+                if picks == 1 then open() end
+            end}}}))
+        end
+        g.group_poll = function() return 1 end
+        open()
+        p.update()
+        assert(picks == 1)
+        p.update()
+        assert(picks == 2)
+        vise.log("retry cleanup ok")
+    )"));
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.last_info() == "retry cleanup ok");
     host.plugin.stop();
     return true;
 }

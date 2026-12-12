@@ -251,7 +251,10 @@ buttons and one of its six backgrounds, drawn by the title. `movie` is a
 Scaleform movie and is not installed yet. `page` takes
 `{ id?, title?, body?, buttons?, priority?, background?, on_button? }`; buttons
 are labels (or `{ text = ... }`), `priority` is 0..255, `background` is 1..6 (0 = none), and
-`on_button(slot)` gets the pressed slot 1..5; the page closes on that press.
+`on_button(slot)` gets the pressed slot 1..5 and the page closes on that press.
+If the native host temporarily refuses a page or group close, `GameUI.update()`
+retries cleanup without delivering more selections. Pages and groups created
+inside selection callbacks start polling on the next update.
 `movie` takes `{ name, x?, y?, w?, h?, on_close? }`. `movie` returns
 `"native movies not installed"` today.
 

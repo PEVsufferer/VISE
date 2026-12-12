@@ -198,9 +198,10 @@ local function build(g: NativeTable): any
         if entry.closed then
             return false, "the group is gone"
         end
-        entry.closed = true
+        entry.closing = true
         local ok, err = call(g.group_close, entry.id)
-        if ok == false then
+        entry.closed = ok == true or err == "not_found"
+        if ok ~= true then
             return false, err or "the native bridge refused the close"
         end
         return true, nil
@@ -347,42 +348,54 @@ local function build(g: NativeTable): any
     end
 
     function provider.update()
-        local groups = state.groups
-        local i = 1
-        while i <= #groups do
-            local entry = groups[i]
-            if entry.closed then
-                table.remove(groups, i)
-            else
-                local pressed = call(g.group_poll, entry.id)
-                if type(pressed) == "number" and pressed >= 1 and pressed <= #entry.options then
-                    entry.closed = true
-                    table.remove(groups, i)
-                    local row = entry.options[pressed]
-                    local on_select = if type(row) == "table" then row.on_select else nil
-                    if type(on_select) == "function" then
-                        pcall(on_select, pressed)
+        -- Callbacks may close everything or open the next page/group. Take both
+        -- snapshots before dispatch so one press cannot traverse multiple menus.
+        local groups = if #state.groups > 0 then table.clone(state.groups) else nil
+        local pages = if next(state.pages) ~= nil then table.clone(state.pages) else nil
+        if groups then
+            for _, entry in ipairs(groups) do
+                if entry.closing and not entry.closed then
+                    close_group(entry)
+                elseif not entry.closed then
+                    local pressed, why = call(g.group_poll, entry.id)
+                    if type(pressed) == "number" and pressed >= 1 and pressed <= #entry.options then
+                        entry.closed = true -- native poll consumes the group
+                        local row = entry.options[pressed]
+                        local on_select = if type(row) == "table" then row.on_select else nil
+                        if type(on_select) == "function" then
+                            pcall(on_select, pressed)
+                        end
+                    elseif why == "not_found" then
+                        entry.closed = true
                     end
-                else
-                    i += 1
+                end
+            end
+            for i = #state.groups, 1, -1 do
+                if state.groups[i].closed then
+                    table.remove(state.groups, i)
                 end
             end
         end
-        for id, entry in pairs(state.pages) do
-            local slot, why = call(g.page_poll, entry.handle)
-            if type(slot) == "number" and slot >= 1 then
-                state.pages[id] = nil
-                call(g.page_close, entry.handle)
-                if type(entry.on_button) == "function" then
-                    pcall(entry.on_button, slot)
+        if pages then
+            for id, entry in pairs(pages) do
+                if state.pages[id] ~= entry then
+                    continue
                 end
-            elseif slot == false and type(why) == "string" and
-                string.find(why, "not_found", 1, true) then
-                -- Only a genuinely missing handle closes; other poll errors
-                -- keep the entry so a later poll can recover and the callback
-                -- stays attached.
-                state.pages[id] = nil
-                call(g.page_close, entry.handle)
+                if entry.closing then
+                    provider.page_close(id)
+                    continue
+                end
+                local slot, why = call(g.page_poll, entry.handle)
+                if type(slot) == "number" and slot >= 1 then
+                    local callback = entry.on_button
+                    provider.page_close(id)
+                    if type(callback) == "function" then
+                        pcall(callback, slot)
+                    end
+                elseif why == "not_found" then
+                    -- The title can still own an alert after losing its poll record.
+                    provider.page_close(id)
+                end
             end
         end
         if next(state.apps) ~= nil then
@@ -412,18 +425,17 @@ local function build(g: NativeTable): any
     end
 
     function provider.close_all()
-        local groups = state.groups
-        for i = #groups, 1, -1 do
-            local entry = groups[i]
+        for i = #state.groups, 1, -1 do
+            local entry = state.groups[i]
             if not entry.closed then
-                entry.closed = true
-                pcall(g.group_close, entry.id)
+                close_group(entry)
+            end
+            if entry.closed then
+                table.remove(state.groups, i)
             end
         end
-        state.groups = {}
-        for id, entry in pairs(state.pages) do
-            state.pages[id] = nil
-            pcall(g.page_close, entry.handle)
+        for id in pairs(state.pages) do
+            provider.page_close(id)
         end
         for id, entry in pairs(state.apps) do
             entry.on_open = nil
@@ -501,9 +513,13 @@ local function build(g: NativeTable): any
         if entry == nil then
             return false, "the page is gone"
         end
-        state.pages[id] = nil
+        entry.closing = true
+        entry.on_button = nil
         local ok, err = call(g.page_close, entry.handle)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.pages[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the page close"
         end
         return true, nil
