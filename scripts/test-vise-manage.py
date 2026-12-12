@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from typing import Iterable, List, Tuple
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CLI_PATH = SCRIPT_DIR / "vise-manage.py"
@@ -2873,6 +2875,80 @@ class ViseManageTests(unittest.TestCase):
 
             self.assertEqual((target / "xinput1_4.dll.pre-vise.bak").read_bytes(), b"FIRST-FOREIGN")
             self.assertEqual((target / "xinput1_4.dll.pre-vise.bak-2").read_bytes(), b"SECOND-FOREIGN")
+
+    def test_install_that_fails_midway_still_records_what_it_wrote(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            real_write = mod._atomic_write
+
+            def fail_on_trainer(dest, data):
+                if dest.name == "trainer.luau":
+                    raise PermissionError(13, "Access is denied", str(dest))
+                real_write(dest, data)
+
+            bundle = root / "bundle-2.zip"
+            with zipfile.ZipFile(bundle, "w") as zf:
+                zf.writestr("vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+                zf.writestr("scripts/lib/util.luau", "-- util 2\n")
+                zf.writestr("scripts/trainer.luau", "-- trainer 2\n")
+            argv = ["install", "--target", str(target), "--bundle", str(bundle), "--platform", "windows"]
+            err = io.StringIO()
+            with patch.object(mod, "_atomic_write", fail_on_trainer), contextlib.redirect_stderr(err):
+                self.assertNotEqual(mod.main(argv), 0)
+            self.assertIn("retry", err.getvalue())
+            self.assertEqual((target / "scripts" / "lib" / "util.luau").read_bytes(), b"-- util 2\n")
+
+            self._install_version(root, target, "3")
+            self.assertEqual((target / "scripts" / "lib" / "util.luau").read_bytes(), b"-- util 3\n")
+
+    @unittest.skipUnless(os.name == "nt", "only Windows locks a file another process holds open")
+    def test_install_changes_nothing_when_a_target_is_locked(self) -> None:
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            before = {p: p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+            create_file = ctypes.windll.kernel32.CreateFileW
+            create_file.restype = ctypes.c_void_p
+            # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING: what a loaded DLL looks like to us.
+            handle = create_file(str(target / "xinput1_4.dll"), 0x80000000, 1, None, 3, 0x80, None)
+            self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+            try:
+                with self.assertRaises(AssertionError) as caught:
+                    self._install_version(root, target, "2")
+            finally:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+            self.assertIn("Close the game", str(caught.exception))
+            self.assertNotIn("Traceback", str(caught.exception))
+            self.assertEqual({p: p.read_bytes() for p in target.rglob("*") if p.is_file()}, before)
+
+    def test_install_without_a_bundle_lists_the_folders_searched(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "profiles").mkdir()
+            (repo / "profiles" / "1.0.2.1.json").write_text("{}")
+            with patch.object(mod, "__file__", str(repo / "scripts" / "vise-manage.py")):
+                with self.assertRaises(mod.CliError) as caught:
+                    mod.discover_default_bundle("windows")
+            self.assertIn(str((repo / "build").resolve()), str(caught.exception))
+            self.assertIn("--bundle", str(caught.exception))
 
     def test_install_keeps_vise_toggled_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
