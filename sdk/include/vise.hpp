@@ -298,6 +298,34 @@ public:
         return api_->resolve_native_name(api_->ctx, view(name), out_hash);
     }
 
+    vise_status_t is_menu_open(int32_t *out_open) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, is_menu_open), sizeof(api_->is_menu_open)) ||
+            !api_->is_menu_open)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (!out_open)
+            return VISE_ERR_INVALID_ARG;
+        return api_->is_menu_open(api_->ctx, out_open);
+    }
+
+    [[nodiscard]] bool is_menu_open() const noexcept
+    {
+        int32_t open = 0;
+        return is_menu_open(&open) == VISE_OK && open != 0;
+    }
+
+    vise_status_t target_image(vise_target_image_info_v1 *out_info) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, target_image), sizeof(api_->target_image)) ||
+            !api_->target_image)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (!out_info)
+            return VISE_ERR_INVALID_ARG;
+        if (out_info->size == 0u)
+            out_info->size = sizeof(*out_info);
+        return api_->target_image(api_->ctx, out_info);
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

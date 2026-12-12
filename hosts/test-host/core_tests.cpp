@@ -1473,6 +1473,71 @@ bool natives_abi()
     return true;
 }
 
+bool abi_12_accessors()
+{
+    Core core;
+    CHECK(!core.menu_open());
+    CHECK(!core.has_target_image());
+
+    Core::Plugin plugin(core);
+    CHECK(plugin.start(init_first) == VISE_OK);
+    const vise::Host api(first_api);
+
+    // 1. is_menu_open reflects Core::set_menu_open and validates null output.
+    int32_t open = -1;
+    CHECK(api.is_menu_open(nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api.is_menu_open(&open) == VISE_OK && open == 0);
+    CHECK(!api.is_menu_open());
+
+    core.set_menu_open(true);
+    CHECK(core.menu_open());
+    CHECK(api.is_menu_open(&open) == VISE_OK && open == 1);
+    CHECK(api.is_menu_open());
+
+    core.set_menu_open(false);
+    CHECK(api.is_menu_open(&open) == VISE_OK && open == 0);
+    CHECK(!api.is_menu_open());
+
+    // 2. target_image is unavailable until set_target_image is called.
+    int32_t cap_present = -1;
+    CHECK(api.query_capability("target_image", &cap_present) == VISE_OK && cap_present == 0);
+    vise_target_image_info_v1 info{};
+    info.size = sizeof(info);
+    CHECK(api.target_image(&info) == VISE_ERR_UNAVAILABLE);
+    CHECK(api.target_image(nullptr) == VISE_ERR_INVALID_ARG);
+
+    // Undersized struct must be rejected with INVALID_ARG.
+    vise_target_image_info_v1 bad_info{};
+    bad_info.size = sizeof(bad_info) - 1u;
+    CHECK(first_api->target_image(first_api->ctx, &bad_info) == VISE_ERR_INVALID_ARG);
+
+    // 3. Populate target image and verify every field + capability.
+    core.set_target_image(0x00007FF712340000ULL, 184995840ULL, 0x6AF783D4u, "1.0.2.1");
+    CHECK(core.has_target_image());
+    CHECK(api.query_capability("target_image", &cap_present) == VISE_OK && cap_present == 1);
+
+    info = {};
+    CHECK(api.target_image(&info) == VISE_OK);
+    CHECK(info.size == sizeof(vise_target_image_info_v1));
+    CHECK(info.base_address == 0x00007FF712340000ULL);
+    CHECK(info.image_size == 184995840ULL);
+    CHECK(info.coff_timestamp == 0x6AF783D4u);
+    CHECK(vise::view(info.build) == "1.0.2.1");
+
+    // 4. Clearing target image returns UNAVAILABLE again.
+    core.clear_target_image();
+    CHECK(!core.has_target_image());
+    CHECK(api.query_capability("target_image", &cap_present) == VISE_OK && cap_present == 0);
+    CHECK(api.target_image(&info) == VISE_ERR_UNAVAILABLE);
+
+    // 5. Stopped plugin gets UNAVAILABLE.
+    plugin.stop();
+    CHECK(api.is_menu_open(&open) == VISE_ERR_UNAVAILABLE);
+    CHECK(api.target_image(&info) == VISE_ERR_UNAVAILABLE);
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1498,7 +1563,7 @@ int main(int argc, char** argv)
         return ui_overlay() ? 0 : 1;
 
     if (scenario == "natives_abi")
-        return natives_abi() ? 0 : 1;
+        return (natives_abi() && abi_12_accessors()) ? 0 : 1;
 
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "

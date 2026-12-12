@@ -246,6 +246,12 @@ public:
     {
     }
 
+    bool parse_storage(DataValue& out) noexcept
+    {
+        storage_root_ = true;
+        return parse(out);
+    }
+
     bool parse(DataValue& out) noexcept
     {
         try {
@@ -526,6 +532,13 @@ private:
                 if (!peek(ch) || ch != ':')
                     return false;
                 ++pos_;
+                if (storage_root_ && depth == 0u) {
+                    // Scripts write independent values. One large value must not
+                    // spend the next key's budget or make a valid save unreadable.
+                    if (obj.size() >= max_storage_keys || !is_valid_storage_key(key) || obj.contains(key))
+                        return false;
+                    nodes_ = 0u;
+                }
                 DataValue val;
                 if (!parse_value(val, depth + 1u))
                     return false;
@@ -551,6 +564,7 @@ private:
     std::size_t max_depth_ = 0;
     std::size_t max_nodes_ = 0;
     std::size_t nodes_ = 0;
+    bool storage_root_ = false;
 };
 
 std::filesystem::path normalize_dir_path(const std::filesystem::path& dir)
@@ -743,8 +757,22 @@ bool atomic_replace_file(const std::filesystem::path& tmp_path,
                          const std::filesystem::path& target_path) noexcept
 {
 #ifdef _WIN32
-    return ::MoveFileExW(tmp_path.c_str(), target_path.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    // A concurrent reader without FILE_SHARE_DELETE can briefly deny the
+    // rename even after we have closed the temporary file. Keep retries
+    // bounded on the script tick and never delete the old save to make room.
+    for (unsigned attempt = 0;; ++attempt) {
+        if (::MoveFileExW(tmp_path.c_str(), target_path.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        const DWORD error = ::GetLastError();
+        if (attempt == 8u || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION))
+            return false;
+        const DWORD attrs = ::GetFileAttributesW(target_path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+            return false;
+        ::SwitchToThread();
+    }
 #else
     std::error_code ec;
     std::filesystem::rename(tmp_path, target_path, ec);
@@ -851,6 +879,25 @@ void ScriptStorage::set_max_bytes(std::size_t max_bytes) noexcept
     max_bytes_ = std::clamp(max_bytes, std::size_t{4u * 1024u}, std::size_t{1024u * 1024u});
 }
 
+ScriptStorage ScriptStorage::stage() const
+{
+    ScriptStorage staged({}, max_bytes_);
+    staged.entries_ = entries_;
+    return staged;
+}
+
+bool ScriptStorage::commit(ScriptStorage&& staged) noexcept
+{
+    if (staged.disk_backed() || staged.max_bytes_ != max_bytes_)
+        return false;
+    if (entries_ == staged.entries_)
+        return true;
+    if (disk_backed() && !persist_locked(staged.entries_))
+        return false;
+    entries_.swap(staged.entries_);
+    return true;
+}
+
 bool ScriptStorage::load() noexcept
 {
     entries_.clear();
@@ -866,20 +913,11 @@ bool ScriptStorage::load() noexcept
             return true;
 
         DataValue parsed;
-        if (!parse_json(contents, parsed, max_bytes_))
+        // The byte limit still applies to the whole store.
+        JsonParser parser(contents, max_data_depth + 2u, max_storage_value_nodes);
+        if (!parser.parse_storage(parsed) || !parsed.is_object())
             return false;
-        if (!parsed.is_object())
-            return false;
-
-        auto& obj = std::get<DataObject>(parsed.value);
-        if (obj.size() > max_storage_keys)
-            return false;
-        for (const auto& entry : obj) {
-            if (!is_valid_storage_key(entry.first))
-                return false;
-        }
-
-        entries_ = std::move(obj);
+        entries_ = std::move(std::get<DataObject>(parsed.value));
         return true;
     } catch (...) {
         entries_.clear();
@@ -903,14 +941,14 @@ const DataValue* ScriptStorage::get(std::string_view key) const noexcept
 
 bool ScriptStorage::persist_locked(const DataObject& candidate) noexcept
 {
-    std::string serialized;
-    if (!serialize_json(DataValue(candidate), serialized, max_bytes_))
-        return false;
-
-    if (file_path_.empty())
-        return true;
-
     try {
+        std::string serialized;
+        if (!serialize_json(DataValue(candidate), serialized, max_bytes_))
+            return false;
+
+        if (file_path_.empty())
+            return true;
+
         std::error_code ec;
         const std::filesystem::path data_dir = file_path_.parent_path();
         const auto dir_status = std::filesystem::symlink_status(data_dir, ec);

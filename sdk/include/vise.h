@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 1
+#define VISE_ABI_MINOR 2
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -92,6 +92,15 @@ typedef struct vise_native_ctx_v1 {
     uint64_t returns[VISE_NATIVE_MAX_RETURNS]; /* Host-populated return slots */
 } vise_native_ctx_v1;
 
+/* Matched target game image identity reported by the host (ABI 1.2). */
+typedef struct vise_target_image_info_v1 {
+    uint32_t size;          /* Must be sizeof(vise_target_image_info_v1) */
+    uint32_t coff_timestamp;
+    uint64_t base_address;
+    uint64_t image_size;
+    vise_str_view_t build;  /* Borrowed view valid for the life of the host session */
+} vise_target_image_info_v1;
+
 /*
  * Size-tagged host vtable. Always check size, abi_major, and abi_minor
  * before calling anything. ctx is an opaque host pointer; pass it back
@@ -160,6 +169,19 @@ typedef struct vise_host_api_v1 {
         void *ctx,
         vise_str_view_t name,
         uint64_t *out_hash);
+
+    /* --- Appended in ABI 1.2 --- */
+
+    /* Sets *out_open to 1 while a VISE menu or UI capturing input is open, 0 otherwise. */
+    vise_status_t (VISE_CALL *is_menu_open)(
+        void *ctx,
+        int32_t *out_open);
+
+    /* Fills *out_info with the matched game image base, size, COFF timestamp,
+     * and build string. Returns VISE_ERR_UNAVAILABLE when no target image is matched. */
+    vise_status_t (VISE_CALL *target_image)(
+        void *ctx,
+        vise_target_image_info_v1 *out_info);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {

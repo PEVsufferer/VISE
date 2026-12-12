@@ -446,9 +446,10 @@ void poll_thread_main(MnkRuntime* rt) {
         const bool xinput_physical_pad = rt->bridge.has_physical_pad(0u);
         rt->xinput_physical_pad_detected.store(xinput_physical_pad, std::memory_order_release);
         const bool physical_pad = xinput_physical_pad || sdl_physical_pad;
-        // The XInput proxy's suppress mask is only set when the proxy is loaded;
-        // vise-menu's own report also covers the SDL3-only path.
-        const bool menu_open = (rt->bridge.suppress_mask() != 0u) ||
+        // Check core ABI 1.2 menu_open first; also fall back to XInput suppress mask and
+        // vise-menu's extension table for older hosts.
+        const bool menu_open = vise::Host(rt->host).is_menu_open() ||
+                               (rt->bridge.suppress_mask() != 0u) ||
                                rt->menu_reported_open.load(std::memory_order_acquire);
 
         const HWND fg = GetForegroundWindow();

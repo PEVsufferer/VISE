@@ -30,6 +30,8 @@ the script somewhere else, copy that folder next to it and keep the paths.
 - With `menu_bridge` loaded, open the demo from the VISE menu:
   **F4 → Extensions & Custom Menus → GameUI Demo**. `F7` shows that hint.
 - If the bridge is unavailable, `F7` opens the title's own list menu as a fallback.
+- Loading the demo leaves the radio wheel, phone grid and pause menu unchanged.
+  Use the individual actions to add a station, app or row.
 - Every action writes `game_ui_demo: ...` lines to `vise.log`.
 - The one-page demo registers under its own menu id, and the bridge now keeps
   pages registered by other scripts instead of replacing them.
@@ -45,7 +47,7 @@ the script somewhere else, copy that folder next to it and keep the paths.
 | Prompt on player | interaction prompt + press callback | yes |
 | Notice: tip / toast / banner / big / card / choice | HUD message types 4, 11, 0, 1, 12, 7 | native bridge |
 | HUD message | HUD message manager toast | native bridge |
-| Interaction group | the title's interaction menu | native bridge |
+| Interaction group | two prompts at the player, Say hello and Leave | native bridge |
 | Own page | the title's alert screen: heading, body, buttons, background | native bridge (pages) |
 | Own movie | Scaleform movie page | not installed yet |
 | Phone: app / reminder / message / post / wallpaper / picture | phone surfaces | native bridge |

@@ -40,7 +40,22 @@ own first bool row (`row_maker` `0x23A1050`), gets its label through the text ho
 grows when it is full. `settings_row_poll(id)` reports the value and a changed flag for the C ABI's
 switch rows.
 
-The Luau adapter exposes **label rows only**: `kind` and `on_change` are refused with a reason
-(`native Settings rows are labels only`), and the C ABI's `settings_row_add_ex` is the switch form
-that a later adapter pass can use. In game the section add passed; a toggle row was refused by the
-adapter, not by the core.
+Use `GameUI.settings.row` to register a toggle. The callback receives a Luau boolean
+on the script tick when the switch changes.
+
+```luau
+local id, err = GameUI.settings.row({
+    section = section_id,
+    label = "Show timer",
+    kind = "toggle",
+    value = true,
+    on_change = function(enabled: boolean)
+        show_timer = enabled
+    end,
+})
+```
+
+The raw binding is `vise.gameui.settings.row_add(section_id, label, "bool", true, callback)`.
+It also accepts kind `0` and initial values `0` or `1`. A callback may remove its own row,
+other rows or its section. Newly registered callbacks start polling on the next tick.
+An error disables only the failing callback.

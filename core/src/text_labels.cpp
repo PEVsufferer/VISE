@@ -128,7 +128,7 @@ void lock_thunk(void* user)
     call.fn(call.lock);
 }
 
-enum class Op { set, clear, keep };
+enum class Op { set, clear, keep, get };
 
 struct Work {
     TextLabelsNative* native = nullptr;
@@ -136,6 +136,7 @@ struct Work {
     uint32_t label = 0u;
     const char* ours = nullptr;
     bool result = false;
+    TextRead* read = nullptr; // Op::get: the game's words
 };
 
 Override* slot_of(TextLabelsNative& native, uint32_t label) noexcept
@@ -216,6 +217,16 @@ void work_thunk(void* user)
             write_words(entry, slot->original);
         slot->used = false;
         work.result = true;
+        return;
+    }
+    case Op::get: {
+        TextEntry* const entry = find(game, work.label);
+        if (!entry || !entry->words)
+            return;
+        const Override* const slot = slot_of(native, work.label);
+        work.read->source = (slot && entry->words == slot->ours) ? slot->original : entry->words;
+        read_text_thunk(work.read);
+        work.result = work.read->terminated;
         return;
     }
     case Op::keep:
@@ -412,6 +423,42 @@ vise_status_t text_label_clear_native(void* user, NativeCallContext& ctx) noexce
     if (status == VISE_OK)
         ctx.set_return_u64(work.result ? 1u : 0u);
     return status;
+}
+
+vise_status_t text_label_get_native(void* user, NativeCallContext& ctx) noexcept
+{
+    auto* const native = static_cast<TextLabelsNative*>(user);
+    if (!is_set_up(native))
+        return VISE_ERR_INTERNAL;
+    if (native->disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    if (ctx.arg_count != text_label_get_native_args)
+        return VISE_ERR_INVALID_ARG;
+
+    const auto label = static_cast<uint32_t>(ctx.arg_u64(0));
+    auto* const out = static_cast<char*>(ctx.arg_ptr(1));
+    const auto size = static_cast<int32_t>(static_cast<uint32_t>(ctx.arg_u64(2)));
+    if (!out || size < 1)
+        return VISE_ERR_INVALID_ARG;
+    if (!native->thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+
+    std::lock_guard<std::mutex> guard(native->mutex);
+    if (native->disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    TextRead read{};
+    Work work{native, Op::get, label, nullptr, false, &read};
+    const vise_status_t status = run_locked(*native, work);
+    if (status != VISE_OK)
+        return status;
+    if (!work.result || read.length + 1u > static_cast<std::size_t>(size)) {
+        out[0] = '\0';
+        ctx.set_return_u64(0u);
+        return VISE_OK;
+    }
+    std::memcpy(out, read.bytes.data(), read.length + 1u);
+    ctx.set_return_u64(static_cast<uint64_t>(read.length));
+    return VISE_OK;
 }
 
 void keep_text_labels(TextLabelsNative& native, std::chrono::steady_clock::time_point now) noexcept
