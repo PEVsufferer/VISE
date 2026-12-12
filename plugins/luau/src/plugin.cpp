@@ -836,18 +836,105 @@ const char* read_module(const std::filesystem::path& directory, std::string_view
     return nullptr;
 }
 
+// All VMs in a runtime share one mailbox. A script replaces only its own
+// pages. Use the chunk name so a successful reload inherits the owner's slot.
+class MenuRegistry {
+    using Pages = vise::luau::DataArray;
+    std::map<std::string, Pages> owners_;
+    std::map<std::string, std::string> page_owners_;
+
+public:
+    bool accepts(const std::string& owner, std::string_view command) const
+    {
+        using namespace vise::luau;
+        DataValue root;
+        if (!parse_json(command, root, max_menu_bridge_bytes) || !root.is_object())
+            return false;
+        const auto& fields = std::get<DataObject>(root.value);
+        const auto id = fields.find("menu_id");
+        if (id == fields.end() || !id->second.is_string())
+            return false;
+        const auto match = page_owners_.find(std::get<std::string>(id->second.value));
+        return match != page_owners_.end() && match->second == owner;
+    }
+
+    bool update(const std::string& owner, const Pages& pages, bool preview)
+    {
+        using namespace vise::luau;
+        auto next = owners_;
+        if (pages.empty())
+            next.erase(owner);
+        else
+            next[owner] = pages;
+
+        DataArray combined;
+        std::map<std::string, std::string> ids;
+        for (const auto& entry : next) {
+            for (const auto& page : entry.second) {
+                if (!page.is_object() || combined.size() >= 64u)
+                    return false;
+                const auto& fields = std::get<DataObject>(page.value);
+                const auto it = fields.find("id");
+                if (it == fields.end() || !it->second.is_string())
+                    return false;
+                const auto& raw = std::get<std::string>(it->second.value);
+                // Match vise-menu's ID filtering before checking ownership.
+                std::string id;
+                for (char c : raw) {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+                        id.push_back(c);
+                    if (id.size() == 64u)
+                        break;
+                }
+                if (id.empty() || !ids.emplace(id, entry.first).second)
+                    return false;
+                combined.push_back(page);
+            }
+        }
+        DataObject root;
+        root.emplace("menus", std::move(combined));
+        std::string json;
+        if (!serialize_json(DataValue(std::move(root)), json, max_menu_bridge_bytes))
+            return false;
+        if (preview) {
+            DataValue checked;
+            return parse_json(json, checked, max_menu_bridge_bytes);
+        }
+        if (!write_menu_bridge_json(json))
+            return false;
+        owners_.swap(next);
+        page_owners_.swap(ids);
+        return true;
+    }
+
+    void release(const std::string& owner, vise::Host host) noexcept
+    {
+        if (!owners_.contains(owner))
+            return;
+        try {
+            if (update(owner, {}, false))
+                return;
+        } catch (...) {
+        }
+        owners_.erase(owner);
+        std::erase_if(page_owners_, [&](const auto& entry) { return entry.second == owner; });
+        host.log(VISE_LOG_WARN, "Could not remove unloaded script pages from custom_menu.json");
+    }
+};
+
 class Script {
 public:
     ModuleVersions dependencies;
 
-    Script(vise::Host host, const Runtime* runtime_owner,
+    Script(vise::Host host, const Runtime* runtime_owner, MenuRegistry& menus,
            const std::optional<vise_luau_ui_bridge_v1>* ui_bridge_slot,
            EventBus* event_bus, vise::luau::ScriptStorage* shared_storage,
            std::optional<std::filesystem::path> owned_storage_path,
            bool storage_path_rejected = false,
            std::size_t max_storage_bytes = vise::luau::default_max_storage_bytes,
            bool enable_require = false)
-        : host_(host), runtime_(runtime_owner), ui_bridge_slot_(ui_bridge_slot),
+        : host_(host), runtime_(runtime_owner), menus_(menus), ui_bridge_slot_(ui_bridge_slot),
           event_bus_(event_bus), storage_path_rejected_(storage_path_rejected),
           enable_require_(enable_require),
           vm_(lua_newstate(allocate, this))
@@ -1088,6 +1175,9 @@ private:
 
     vise::Host host_;
     const Runtime* runtime_ = nullptr;
+    MenuRegistry& menus_;
+    std::optional<vise::luau::DataArray> pending_pages_;
+    bool menu_publisher_ = false;
     const std::optional<vise_luau_ui_bridge_v1>* ui_bridge_slot_ = nullptr;
     const vise_luau_ui_bridge_v1* ui_bridge_active_ = nullptr;
     EventBus* event_bus_ = nullptr;
@@ -1283,6 +1373,15 @@ bool Script::load(const std::string& source, const char* chunk)
 
 void Script::activate()
 {
+    if (pending_pages_) {
+        if (!menus_.update(chunk_, *pending_pages_, false)) {
+            host_.log(VISE_LOG_WARN, "Could not publish initial Luau menus");
+            menus_.release(chunk_, host_);
+        }
+        pending_pages_.reset();
+    } else {
+        menus_.release(chunk_, host_);
+    }
     if (!event_bus_)
         return;
     event_bus_->activate_owner(this);
@@ -2535,15 +2634,38 @@ int Script::menu_sync(lua_State* vm)
 {
     std::size_t len = 0;
     const char* text = luaL_checklstring(vm, 1, &len);
-    const bool ok = vise::luau::write_menu_bridge_json(std::string_view(text, len));
+    auto& self = script(vm);
+    self.menu_publisher_ = true;
+    bool ok = false;
+    try {
+        using namespace vise::luau;
+        DataValue root;
+        if (!self.unloading_ && parse_json({text, len}, root, max_menu_bridge_bytes) &&
+            root.is_object()) {
+            auto& fields = std::get<DataObject>(root.value);
+            const auto it = fields.find("menus");
+            if (it != fields.end() && it->second.is_array()) {
+                auto& pages = std::get<DataArray>(it->second.value);
+                ok = self.menus_.update(self.chunk_, pages, self.loading_);
+                if (ok && self.loading_)
+                    self.pending_pages_ = std::move(pages);
+            }
+        }
+    } catch (...) {
+        ok = false;
+    }
     lua_pushboolean(vm, ok ? 1 : 0);
     return 1;
 }
 
 int Script::menu_poll_cmd(lua_State* vm)
 {
+    const auto& self = script(vm);
     const auto cmd = vise::luau::read_menu_bridge_cmd_json();
-    if (!cmd) {
+    // Read-only listeners and initial stale-click snapshots see the raw mailbox.
+    // Once live, publishers only receive commands for pages they actually own.
+    if (!cmd || (self.menu_publisher_ && !self.loading_ &&
+                 !self.menus_.accepts(self.chunk_, *cmd))) {
         lua_pushnil(vm);
         return 1;
     }
@@ -3151,6 +3273,8 @@ void Script::unload(UnloadReason reason)
     if (!vm_ || loading_ || unloading_)
         return;
     unloading_ = true;
+    if (reason != UnloadReason::reload)
+        menus_.release(chunk_, host_);
 
     std::string_view reason_name = "shutdown";
     if (reason == UnloadReason::reload)
@@ -3457,7 +3581,7 @@ struct Runtime {
                  bool storage_path_rejected, ModuleVersions* rejected_modules = nullptr)
     {
         auto candidate = std::make_unique<Script>(
-            host, this, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
+            host, this, menus, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
             storage_path_rejected, limits.max_storage_bytes, directory.has_value());
         if (!candidate->load(source, chunk)) {
             if (rejected_modules)
@@ -3696,6 +3820,7 @@ struct Runtime {
     // back to the game only when the last of them releases it.
     mutable std::mutex texture_set_users_mutex;
     mutable std::map<uint64_t, uint32_t> texture_set_users;
+    MenuRegistry menus;
     EventBus event_bus;
     vise::luau::ScriptStorage queued_storage;
     std::optional<std::string> pending;

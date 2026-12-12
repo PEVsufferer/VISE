@@ -4116,6 +4116,73 @@ bool linux_evdev_input_tests()
     return true;
 }
 
+bool menu_owner_tests()
+{
+    // This scenario runs in its own process. Redirect the mailbox before loading the DLL.
+    TempDir dir("menu-owners");
+    CHECK(dir.path.is_absolute());
+#ifdef _WIN32
+    CHECK(_wputenv_s(L"LOCALAPPDATA", dir.path.c_str()) == 0);
+#else
+    CHECK(::setenv("TMPDIR", dir.path.c_str(), 1) == 0);
+#endif
+    const auto mailbox = dir.path / "VISE";
+    CHECK(vise::luau::resolve_menu_bridge_dir() == mailbox);
+    const auto file = mailbox / "custom_menu.json";
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"a","title":"Alpha"}]}'))
+    )"));
+    CHECK(dir.write("b.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"b","title":"Bravo"}]}'))
+    )"));
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    std::string json;
+    auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK &&
+               read_file_text(file, json);
+    };
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 0);
+    CHECK(json.find("Alpha") != std::string::npos && json.find("Bravo") != std::string::npos);
+    const auto both = json;
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"c","title":"Charlie"}]}'))
+        error("abort replacement")
+    )"));
+    CHECK(settle() && json == both && host.logs.reload_failures == 1);
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"b","title":"Collision"}]}'))
+    )"));
+    CHECK(settle() && json == both && host.logs.reload_failures == 2);
+    CHECK(dir.write("a.luau", R"(
+        vise.on_tick(function()
+            assert(vise.menu.sync('{"menus":[{"id":"c","title":"Charlie"}]}'))
+            if vise.menu.poll_cmd() then vise.log("owner received click") end
+        end)
+    )"));
+    CHECK(settle());
+    CHECK(json.find("Alpha") == std::string::npos && json.find("Charlie") != std::string::npos &&
+          json.find("Bravo") != std::string::npos);
+    CHECK(dir.write("listener.luau", R"(
+        assert(not vise.menu.sync('{"menus":[{"id":"c!","title":"Collision"}]}'))
+        vise.on_tick(function() assert(vise.menu.poll_cmd() == nil) end)
+    )"));
+    CHECK(dir.write("VISE/custom_menu_cmd.json",
+                    R"({"seq":1,"menu_id":"c","item_id":"run","type":"action"})"));
+    CHECK(settle() && host.logs.tick_failures == 0);
+    CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(), "owner received click") > 0);
+    CHECK(std::filesystem::remove(dir.path / "b.luau"));
+    CHECK(settle());
+    CHECK(json.find("Charlie") != std::string::npos && json.find("Bravo") == std::string::npos);
+    CHECK(dir.write("a.luau", "return true"));
+    CHECK(settle() && json == R"({"menus":[]})");
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 2);
+    host.plugin.stop();
+    return true;
+}
+
 bool menu_bridge_and_libs_tests()
 {
     // 1. Unit tests for sandboxed C++ menu bridge helpers (in isolated TempDir).
@@ -8295,6 +8362,8 @@ int main(int argc, char** argv)
         return module_reload() ? 0 : 1;
     if (scenario == "require_and_config")
         return require_and_config_limits() ? 0 : 1;
+    if (scenario == "menu_owners")
+        return menu_owner_tests() ? 0 : 1;
     if (scenario == "menu_bridge_and_libs")
         return menu_bridge_and_libs_tests() ? 0 : 1;
     if (scenario == "list_menu_helpers")
@@ -8320,7 +8389,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

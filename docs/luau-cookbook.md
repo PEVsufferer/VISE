@@ -257,14 +257,23 @@ local name = vise.memory.read_string(at_of_the_text)
 
 ## 3. Registering a Submenu in `vise-menu` (`Extensions & Custom Menus`)
 
-Menu IDs must be unique across bridge instances in a script. Action and toggle
+Menu IDs must be unique across all scripts in the runtime. Action and toggle
 IDs must be unique within their page. The builder keeps up to 64 ASCII letters,
 digits, underscores, dots or hyphens and rejects duplicates after filtering.
 For example, `run!` and `run` resolve to the same ID.
 
 You can mount native-looking submenus, toggles, and 1-click actions directly inside `vise-menu`'s **Extensions & Custom Menus** page using [`scripts/lib/menu_bridge.luau`](../scripts/lib/menu_bridge.luau).
 
-Under the hood, `vise.menu.sync(json)` atomically writes up to **32 KiB** of validated JSON to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` dispatches user clicks back through `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "session", "seq", "menu_id", "item_id", "type", "value" }`). `MenuBridge.new()` ignores the click already on disk. `bridge:poll()` reads the latest click and deduplicates by sequence within each menu session, including after a plugin restart. Poll every tick because a later click replaces the previous one.
+Each `vise.menu.sync(json)` replaces the calling script?s pages. Pass
+`{"menus":[]}` to clear them. The runtime combines up to 64 pages within
+**32 KiB** and the JSON parser?s node limit. A collision or an oversized
+update returns `false` and leaves the published menu intact. During initialization,
+`true` means the pages are staged. Publication follows successful initialization.
+A failed reload keeps the previous pages. Removing a script removes its pages.
+Once a running script has called sync, it receives commands only for pages
+it owns. Read-only listeners can still poll the shared mailbox.
+
+The runtime atomically writes the combined menu to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` dispatches user clicks back through `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "session", "seq", "menu_id", "item_id", "type", "value" }`). `MenuBridge.new()` ignores the click already on disk. `bridge:poll()` reads the latest click and deduplicates by sequence within each menu session, including after a plugin restart. Poll every tick because a later click replaces the previous one.
 
 ```luau
 local MenuBridge = require("menu_bridge")
