@@ -2817,7 +2817,7 @@ bool test_phone_app_grid()
     fields[0x40u] = 1u;
     *reinterpret_cast<uint32_t*>(fields + 0x44u) = 111u;
     *reinterpret_cast<uint32_t*>(fields + 0x48u) = 222u;
-    const auto launch = [channel](uint32_t expected_type) {
+    const auto launch = [](uint32_t expected_type) {
         uint32_t accept[6] = {0xB841988Cu, 7u, 0xE15DE0A1u};
         return game_ui_phone_event_peek(channel, accept) == 1u &&
                accept[0] == expected_type && accept[1] == 7u && accept[2] == 0xE15DE0A1u;
