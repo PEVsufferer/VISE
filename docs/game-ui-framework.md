@@ -250,7 +250,7 @@ Bridge-only. `page` is the title's alert screen: heading, literal body, 1..5
 buttons and one of its six backgrounds, drawn by the title. `movie` is a
 Scaleform movie and is not installed yet. `page` takes
 `{ id?, title?, body?, buttons?, priority?, background?, on_button? }`; buttons
-are labels (or `{ text = ... }`), `background` is 1..6 (0 = none), and
+are labels (or `{ text = ... }`), `priority` is 0..255, `background` is 1..6 (0 = none), and
 `on_button(slot)` gets the pressed slot 1..5; the page closes on that press.
 `movie` takes `{ name, x?, y?, w?, h?, on_close? }`. `movie` returns
 `"native movies not installed"` today.

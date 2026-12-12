@@ -4461,13 +4461,14 @@ const char* optional_gameui_text(lua_State* vm, int index)
     return lua_isnoneornil(vm, index) ? "" : luaL_checkstring(vm, index);
 }
 
-// Reads an array of 0..4 strings (answers or choices). `storage` keeps the
+// Answers and groups allow four labels, pages allow five. `storage` keeps the
 // bytes alive while `pointers` are passed to the bridge.
 bool read_gameui_strings(
     lua_State* vm,
     int index,
     std::vector<std::string>& storage,
-    std::vector<const char*>& pointers)
+    std::vector<const char*>& pointers,
+    int limit = 4)
 {
     storage.clear();
     pointers.clear();
@@ -4476,7 +4477,7 @@ bool read_gameui_strings(
     if (lua_type(vm, index) != LUA_TTABLE)
         return false;
     const auto count = static_cast<int>(lua_objlen(vm, index));
-    if (count > 4)
+    if (count > limit)
         return false;
     storage.reserve(static_cast<std::size_t>(count));
     for (int i = 1; i <= count; ++i) {
@@ -4714,20 +4715,21 @@ int Script::gameui_page(lua_State* vm)
     const char* body = luaL_checkstring(vm, 2);
     std::vector<std::string> storage;
     std::vector<const char*> buttons;
-    if (!read_gameui_strings(vm, 3, storage, buttons) || buttons.empty() ||
-        buttons.size() > 5u) {
+    if (!read_gameui_strings(vm, 3, storage, buttons, 5) || buttons.empty()) {
         lua_pushboolean(vm, 0);
         lua_pushliteral(vm, "buttons must be an array of 1 to 5 strings");
         return 2;
     }
-    const auto priority = static_cast<uint32_t>(
-        std::max<lua_Integer>(0, luaL_optinteger(vm, 4, 0)));
-    const auto background = static_cast<uint32_t>(
-        std::max<lua_Integer>(0, luaL_optinteger(vm, 5, 0)));
+    uint64_t priority = 0u;
+    uint64_t background = 0u;
+    if (!read_gameui_u64(vm, 4, priority) || priority > 255u ||
+        !read_gameui_u64(vm, 5, background) || background > 6u)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
     uint64_t handle = 0u;
     const vise_status_t status =
         bridge->page_show(bridge->ctx, heading, body, buttons.data(),
-                          static_cast<uint32_t>(buttons.size()), priority, background, &handle);
+                          static_cast<uint32_t>(buttons.size()), static_cast<uint32_t>(priority),
+                          static_cast<uint32_t>(background), &handle);
     if (status != VISE_OK)
         return push_gameui_status(vm, status);
     std::array<char, 19> text{};

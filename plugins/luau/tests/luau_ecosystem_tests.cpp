@@ -3392,6 +3392,84 @@ bool timers_and_hashes()
     return true;
 }
 
+bool gameui_pages()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("gameui-pages");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(lib / path, dir.path / "lib" / path));
+    }
+    struct State {
+        unsigned shown = 0;
+        unsigned closed = 0;
+    } state;
+    constexpr uint64_t page = 0xFEED000000000001ULL;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.page_show = [](void* ctx, const char*, const char*, const char* const* labels,
+                          uint32_t count, uint32_t priority, uint32_t background,
+                          uint64_t* handle) -> vise_status_t {
+        ++static_cast<State*>(ctx)->shown;
+        if (count != 5u || std::string_view(labels[4]) != "Fifth" || priority != 255u ||
+            background != 6u)
+            return VISE_ERR_INVALID_ARG;
+        *handle = page;
+        return VISE_OK;
+    };
+    bridge.page_poll = [](void*, uint64_t handle, int32_t* slot) -> vise_status_t {
+        if (handle != page)
+            return VISE_ERR_NOT_FOUND;
+        *slot = 5;
+        return VISE_OK;
+    };
+    bridge.page_close = [](void* ctx, uint64_t handle) -> vise_status_t {
+        if (handle != page)
+            return VISE_ERR_NOT_FOUND;
+        ++static_cast<State*>(ctx)->closed;
+        return VISE_OK;
+    };
+    CHECK(dir.write("pages.luau", R"(
+        local UI = require("game_ui")
+        local buttons = {"A", "B", "X", "Y", "Fifth"}
+        local presses = 0
+        local first = true
+        vise.on_tick(function()
+            if first then
+                first = false
+                local id, reason = UI.page({
+                    title = "Choose", body = "One", buttons = buttons, priority = 255,
+                    background = 6, on_button = function(slot) presses += slot end,
+                })
+                assert(id, tostring(reason))
+                assert(not vise.gameui.page("Bad", "", {"a","b","c","d","e","f"}))
+                assert(not vise.gameui.page("Bad", "", buttons, -1, 6))
+                assert(not vise.gameui.page("Bad", "", buttons, 255, 7))
+                assert(not vise.gameui.page("Bad", "", buttons, 1.5, 6))
+            end
+            UI.update()
+            assert(presses == 5)
+            vise.log("fifth button ok")
+        end)
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int tick = 0; tick < 4; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    CHECK(host.logs.last_info() == "fifth button ok");
+    CHECK(state.shown == 1u && state.closed == 1u);
+    host.plugin.stop();
+    return true;
+}
+
 bool gameui_partial_bridge()
 {
     vise_gameui_api_v1 bridge{};
@@ -8416,6 +8494,8 @@ int main(int argc, char** argv)
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
+    if (scenario == "gameui_pages")
+        return gameui_pages() ? 0 : 1;
     if (scenario == "gameui_cleanup")
         return gameui_partial_bridge() && gameui_cleanup() ? 0 : 1;
     if (scenario == "settings_callbacks")
@@ -8451,7 +8531,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

@@ -7577,13 +7577,13 @@ type ViseGameUiApi = {
     group: (heading: string?, choices: { string }) -> (number | boolean, string?),
     group_poll: (id: number) -> (number | boolean, string?),
     group_close: (id: number) -> (boolean, string?),
-    page: (title: string?, body: string?, buttons: { string }?, priority: number?, background: number?) -> (string | boolean, string?),
-    page_update: (handle: ViseGameUiKey, title: string?, body: string?, buttons: { string }?) -> (boolean, string?),
+    page: (title: string, body: string, buttons: { string }, priority: number?, background: number?) -> (string | boolean, string?),
+    page_update: (handle: ViseGameUiKey, title: string?, body: string) -> (boolean, string?),
     page_poll: (handle: ViseGameUiKey) -> (number | boolean, string?),
     page_close: (handle: ViseGameUiKey) -> (boolean, string?),
     picture_load: (path: string, name: string?) -> (string | boolean, string?),
     picture_release: (key: ViseGameUiKey) -> (boolean, string?),
-    picture_bind: (key: ViseGameUiKey, dict: string?, tex: string?) -> (boolean, string?),
+    picture_bind: (asset_key: ViseGameUiKey, picture_key: ViseGameUiKey) -> (boolean, string?),
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
     game_atlas: () -> (ViseGameUiAtlas?, string?),
