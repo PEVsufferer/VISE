@@ -345,6 +345,24 @@ typedef struct vise_gameui_api_v1 {
     /* The flag SET_MISSION_FLAG sets (1.0.2.1 has no getter native): 1 while
      * a mission holds it. NOT_SUPPORTED when the setter's bytes differ. */
     vise_status_t (VISE_CALL* mission_flag_get)(void* ctx, int32_t* out_on);
+    /* Like phone_app_add, but the tile carries the stock app `stock_id`'s id,
+     * so the phone opens that app from it (one clone per stock app; 0 makes
+     * an ordinary tile). While the clone has the focus the pill names it with
+     * `label`; its launches open the stock app and are also reported to
+     * phone_app_poll. A clone lands when the stock app is in the grid.
+     * Changes take effect at the next landing. */
+    vise_status_t (VISE_CALL* phone_app_add_clone)(
+        void* ctx,
+        const char* name,
+        const char* label,
+        uint64_t icon_key,
+        uint32_t stock_id,
+        uint32_t* out_id);
+    /* Locked (nonzero): while the app has the focus the pill shows the game's
+     * lock line ("not available"), as for a stock app the game locks. Taken
+     * at the next focus. Launches are still reported; refusing them is the
+     * caller's. */
+    vise_status_t (VISE_CALL* phone_app_lock)(void* ctx, uint32_t id, int32_t locked);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

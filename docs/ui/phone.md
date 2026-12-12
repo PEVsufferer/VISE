@@ -16,6 +16,8 @@ an unregistered object and no draw.
 |---|---|---|
 | `phone.app_add` / `app_remove` | implemented | Tiles use an explicit picture key and land during the title?s fill window. |
 | `phone.app_poll` | implemented | Consumes pending launches for a registered home tile. |
+| `phone.app_add(..., stock_id)` | implemented | Clone tile: opens a stock app, named with the mod's label. |
+| `phone.app_lock` | implemented | The game's "not available" line in the pill. |
 | `phone.reminder_add` | NOT_SUPPORTED | reminder item `0x3233D6B0` in the home object's list `+0x30` |
 | `phone.message_send` | NOT_SUPPORTED | WhatUp `0xCBA665B2` conversation `0xE6AAEE78` and its message list |
 | `phone.feed_post` | NOT_SUPPORTED | social app `0x09D28E26` / post `0x94B462FC` list |
@@ -120,6 +122,19 @@ the phone's own fill window**.
   `UNAVAILABLE` with the assigned ID if the home is closed. The Lua bridge returns
   that ID so the script can remove a queued tile. `phone.app_remove(id)` removes the
   tile, restores its focused label if needed, and clears pending launches.
+- **Clone tiles.** `phone.app_add(name, label, icon, stock_id)` (C `phone_app_add_clone`) makes the
+  tile carry a stock app's id, so the phone script opens that app from it: a mod borrows a stock
+  screen. The clone stays queued until its stock app is in the grid during a fill. VISE uses the
+  focus event's index and checks the tile's id and synthetic label. Focus and launch go on to the
+  script, which records the focused app that a launch opens. VISE writes the mod's label into the
+  pill. When the script then
+  writes the stock app's values, the field-notify detour keeps them for the restore and puts ours
+  back. A launch from the clone opens the stock app and is also counted for `app_poll`.
+  `app_remove` matches the clone's landed id and label. The API accepts one clone per stock app.
+- **Locked apps.** `phone.app_lock(id, locked)`: while a locked app of ours has the focus the pill
+  gets what the phone script writes for a stock app it locks: `+0x44` `0x29A913F4` (the lock line,
+  "not available"), `+0x48` `0xFF4552BE`, `+0x98` 0. Taken at the next focus. Launches are still
+  reported; refusing them is the caller's.
 - **Crash risk.** This is the first core path that writes the title's script heap. It is not run in
   game. Every write is gated by the home class/name, the wrapper and item class type hashes, list
   bounds and null checks, and the whole fill runs under the fault guard; one fault turns the phone

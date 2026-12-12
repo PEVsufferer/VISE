@@ -1146,6 +1146,7 @@ private:
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
     static int gameui_phone_app_poll(lua_State*);
+    static int gameui_phone_app_lock(lua_State*);
     static int gameui_phone_contact_add(lua_State*);
     static int gameui_phone_contact_remove(lua_State*);
     static int gameui_phone_contact_poll(lua_State*);
@@ -1652,6 +1653,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "app_remove");
     lua_pushcfunction(vm, gameui_phone_app_poll, "vise.gameui.phone.app_poll");
     lua_setfield(vm, -2, "app_poll");
+    lua_pushcfunction(vm, gameui_phone_app_lock, "vise.gameui.phone.app_lock");
+    lua_setfield(vm, -2, "app_lock");
     lua_pushcfunction(vm, gameui_phone_reminder_add, "vise.gameui.phone.reminder_add");
     lua_setfield(vm, -2, "reminder_add");
     lua_pushcfunction(vm, gameui_phone_message_send, "vise.gameui.phone.message_send");
@@ -4947,9 +4950,18 @@ int Script::gameui_phone_app_add(lua_State* vm)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
 
     uint64_t icon = 0u;
+    uint64_t stock_id = 0u;
     if (!read_gameui_u64(vm, 3, icon) || lua_type(vm, 1) != LUA_TSTRING ||
-        (!lua_isnoneornil(vm, 2) && lua_type(vm, 2) != LUA_TSTRING))
+        (!lua_isnoneornil(vm, 2) && lua_type(vm, 2) != LUA_TSTRING) ||
+        (!lua_isnoneornil(vm, 4) && lua_type(vm, 4) != LUA_TNUMBER) ||
+        !read_gameui_u64(vm, 4, stock_id) || stock_id > (std::numeric_limits<uint32_t>::max)())
         return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    // A 4th argument makes the tile a clone of that stock app.
+    if (stock_id != 0u &&
+        (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_app_add_clone),
+                            sizeof(bridge->phone_app_add_clone)) ||
+         !bridge->phone_app_add_clone))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     std::size_t name_size = 0u;
     std::size_t label_size = 0u;
     const char* name = lua_tolstring(vm, 1, &name_size);
@@ -4965,7 +4977,11 @@ int Script::gameui_phone_app_add(lua_State* vm)
         return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
     }
     uint32_t id = 0u;
-    const auto status = bridge->phone_app_add(bridge->ctx, name, label, icon, &id);
+    const auto status =
+        stock_id != 0u
+            ? bridge->phone_app_add_clone(bridge->ctx, name, label, icon,
+                                          static_cast<uint32_t>(stock_id), &id)
+            : bridge->phone_app_add(bridge->ctx, name, label, icon, &id);
     if (id != 0u && (status == VISE_OK || status == VISE_ERR_UNAVAILABLE)) {
         // The core returns the allocated id even when the home grid is closed.
         if (std::find(owned.begin(), owned.end(), id) == owned.end())
@@ -5013,6 +5029,24 @@ int Script::gameui_phone_app_poll(lua_State* vm)
     uint32_t opened_id = 0u;
     const auto status = bridge->phone_app_poll(bridge->ctx, id, &opened_id);
     return push_gameui_id(vm, status, opened_id);
+}
+
+// vise.gameui.phone.app_lock(id, locked) -> true | false, reason
+int Script::gameui_phone_app_lock(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_app_lock),
+                           sizeof(bridge->phone_app_lock)) || !bridge->phone_app_lock)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id) || lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_phone_apps_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    return push_gameui_ok(vm, bridge->phone_app_lock(bridge->ctx, id, lua_toboolean(vm, 2) ? 1 : 0));
 }
 
 bool gameui_contacts_present(const vise_gameui_api_v1& bridge) noexcept

@@ -89,8 +89,9 @@ vise.gameui.picture_release(key) -> true | false, reason
 vise.gameui.picture_bind(asset_key, picture_key?) -> true | false, reason   (no picture: unbind)
 vise.gameui.mission_flag() -> true | false | nil, reason
 
-vise.gameui.phone.app_add(name, label?, icon?) -> id | false, reason
+vise.gameui.phone.app_add(name, label?, icon?, stock_id?) -> id | false, reason
 vise.gameui.phone.app_remove(id) -> true | false, reason
+vise.gameui.phone.app_lock(id, locked) -> true | false, reason
 vise.gameui.phone.reminder_add(title, body?) -> id | false, reason
 vise.gameui.phone.message_send(thread, body) -> id | false, reason
 vise.gameui.phone.feed_post(title, body?, picture?) -> id | false, reason

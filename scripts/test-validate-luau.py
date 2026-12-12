@@ -1511,6 +1511,8 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 vise.gameui.cancel(id)
                 vise.gameui.phone.app_add("demo", "Demo")
                 vise.gameui.mission_flag()
+                local clone = vise.gameui.phone.app_add("demo_clone", "Demo", "0x1", 0xA4FEB6F7)
+                vise.gameui.phone.app_lock(clone, true)
                 vise.gameui.pause.row_add("Demo")
                 local sec = vise.gameui.settings.section_add("Demo")
                 vise.gameui.settings.row_add(sec, "Flag", "bool", true)
