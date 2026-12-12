@@ -972,6 +972,57 @@ int test_proxy_unload_during_boot()
     return 0;
 }
 
+// No profile matches anything mapped and profiles/ holds no native map: the log
+// must say what the core is waiting for and that native calls have nothing to use.
+int test_core_reports_unmatched_build_and_empty_native_list()
+{
+    std::string profile(synthetic_profile_json);
+    const std::string_view size_field = "\"pe_image_size\": 1191936";
+    const auto at = profile.find(size_field);
+    if (at == std::string::npos)
+        return fail("synthetic profile has no pe_image_size to change");
+    profile.replace(at, size_field.size(), "\"pe_image_size\": 4096000");
+
+    ScopedTempDir temp_dir;
+    if (!temp_dir.create("vise-core-unmatched"))
+        return fail("could not create temporary staging directory for the unmatched core");
+    std::error_code ec;
+    const auto staged_core = temp_dir.path() / "vise_core.dll";
+    if (!std::filesystem::create_directory(temp_dir.path() / "profiles", ec) ||
+        !copy_staged_file(core_dll_path, staged_core) ||
+        !write_text_file(temp_dir.path() / "vise.ini", "[vise]\npoll_interval_ms = 5\n") ||
+        !write_text_file(temp_dir.path() / "profiles" / "synthetic.json", profile)) {
+        return fail("could not stage the unmatched core");
+    }
+
+    const HMODULE core = LoadLibraryExW(
+        staged_core.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (core == nullptr)
+        return fail("could not load the unmatched core");
+    const auto bootstrap = reinterpret_cast<int(VISE_CALL*)(const wchar_t*)>(
+        reinterpret_cast<void*>(GetProcAddress(core, "vise_core_bootstrap")));
+    const auto shutdown = reinterpret_cast<CoreShutdownFn>(
+        reinterpret_cast<void*>(GetProcAddress(core, "vise_core_shutdown")));
+    if (bootstrap == nullptr || shutdown == nullptr || bootstrap(temp_dir.path().c_str()) != 1)
+        return fail("could not bootstrap the unmatched core");
+
+    std::string log_contents;
+    const bool said = wait_until([&] {
+        return read_text_file(temp_dir.path() / "vise.log", log_contents) &&
+               contains(log_contents, "still waiting for a game image") &&
+               contains(log_contents, "0.0.0-synthetic (image_size=4096000") &&
+               contains(log_contents, "no native map entries loaded");
+    });
+    shutdown();
+    FreeLibrary(core);
+    if (!said) {
+        std::fprintf(stderr, "vise.log contents:\n%s\n", log_contents.c_str());
+        return fail("the core did not report the unmatched build and the empty native list");
+    }
+    return 0;
+}
+
 HANDLE g_game_thread_inside = nullptr;
 HANDLE g_game_thread_resume = nullptr;
 
@@ -1096,6 +1147,9 @@ int main(int argc, char** argv)
         return status;
 
     if (const int status = test_proxy_adapter_skips_utility_subcommands(); status != 0)
+        return status;
+
+    if (const int status = test_core_reports_unmatched_build_and_empty_native_list(); status != 0)
         return status;
 
     if (const int status = test_proxy_unload_during_boot(); status != 0)

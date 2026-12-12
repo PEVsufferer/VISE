@@ -2894,6 +2894,11 @@ private:
                     std::to_string(native_map_files_loaded) +
                     ", entries=" + std::to_string(native_map_entries_loaded));
         }
+        if (native_map_entries_loaded == 0u) {
+            log(VISE_LOG_WARN,
+                "no native map entries loaded from '" + path_to_utf8(profiles_dir) +
+                    "'; natives cannot be resolved");
+        }
 
         if (catalog.profiles.empty()) {
             log(VISE_LOG_WARN,
@@ -2913,6 +2918,11 @@ private:
             const vise::core::Profile* matched_profile = nullptr;
             const auto poll_interval = std::chrono::milliseconds(config.poll_interval_ms);
 
+            // A normal launch maps the game image within seconds. Past this, say
+            // what the core is waiting for: an unknown game build waits forever.
+            const auto warn_at = std::chrono::steady_clock::now() + poll_interval * 800;
+            bool warned_unmatched = false;
+
             while (true) {
                 for (const auto& profile : profiles) {
                     auto candidate = vise::core::find_mapped_pe_for_profile(profile);
@@ -2925,6 +2935,19 @@ private:
 
                 if (match.has_value())
                     break;
+
+                if (!warned_unmatched && std::chrono::steady_clock::now() >= warn_at) {
+                    warned_unmatched = true;
+                    std::string known;
+                    for (const auto& profile : profiles) {
+                        known += (known.empty() ? "" : ", ") + profile.build +
+                                 " (image_size=" + std::to_string(profile.pe_image_size) +
+                                 " coff_timestamp=" + format_hex_u32(profile.coff_timestamp) + ")";
+                    }
+                    log(VISE_LOG_WARN,
+                        "still waiting for a game image that matches a loaded profile; known builds: " +
+                            (known.empty() ? std::string("none") : known));
+                }
 
                 std::unique_lock<std::mutex> lock(wait_mutex_);
                 if (wait_cv_.wait_for(lock, poll_interval,
