@@ -103,6 +103,8 @@ if vise and vise.events and vise.events.on then
     end)
 end
 
+local closing_all = false -- set by UI.close_all below
+
 function UI.focus(f: any)
     -- a screen that opens (over another too) must not see the press, or a held
     -- direction's repeats, that opened it
@@ -110,7 +112,11 @@ function UI.focus(f: any)
     if #stack == 0 then
         yield_focus = false -- this one is the newest now
         blur_fresh = true
-        announce_focus()
+        -- a screen reopened from an on_close closes with the rest: announcing
+        -- it would shut the menu of the script we are giving the controls to
+        if not closing_all then
+            announce_focus()
+        end
     end
     for i, g in ipairs(stack) do
         if g == f then
@@ -215,7 +221,6 @@ local function play_sounds()
 end
 
 -- Closes everything that is open.
-local closing_all = false
 
 function UI.close_all()
     closing_all = true
