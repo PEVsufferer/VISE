@@ -1155,10 +1155,16 @@ local WALLET = 0x96F2DE61 -- PATHSET_PLAYER_CURRENCY
 local BANK = 0x545AA73A   -- PATHSET_PLAYER_CURRENCY_BANK
 local STASH = 0xA1768710  -- PATHSET_PLAYER_CURRENCY_STASH
 
-local ok, balance = pcall(vise.native.call, "VISE::_ADD_CASH", "u32,i64->i64", WALLET, 250)
-if ok and balance >= 0 then
-    vise.log("wallet: $" .. balance)
-end
+local paid = false
+
+vise.on_tick(function()
+    if paid then return end
+    local balance = vise.native.call("VISE::_ADD_CASH", "u32,i64->i64", WALLET, 250)
+    if balance >= 0 then
+        paid = true
+        vise.log("wallet: $" .. balance)
+    end
+end)
 ```
 
 - `delta` may be negative; a balance never goes below 0 or above 999,999,999. A `delta` of 0 only reads the balance.

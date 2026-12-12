@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -171,6 +172,8 @@ bool test_bank_takes_and_clamps()
     CHECK(add_cash(native, bank, cash_max_balance) == cash_max_balance);
     CHECK(add_cash(native, bank, 5) == cash_max_balance);
     CHECK(g.memory[13] == cash_max_balance);
+    CHECK(add_cash(native, bank, std::numeric_limits<int64_t>::min()) == 0);
+    CHECK(g.bank_item.quantity == 0);
     return true;
 }
 

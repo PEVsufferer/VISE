@@ -127,7 +127,7 @@ void add_thunk(void* user)
     if (call.delta > 0)
         target = current > cash_max_balance - call.delta ? cash_max_balance : current + call.delta;
     else if (call.delta < 0)
-        target = current < -call.delta ? 0 : current + call.delta;
+        target = call.delta < -current ? 0 : current + call.delta;
     if (call.delta != 0)
         call.item->quantity = target;
     call.balance = call.item->quantity;
