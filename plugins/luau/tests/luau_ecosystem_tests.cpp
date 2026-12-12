@@ -3392,6 +3392,97 @@ bool timers_and_hashes()
     return true;
 }
 
+bool gameui_choices()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("gameui-choices");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(lib / path, dir.path / "lib" / path));
+    }
+    struct State {
+        uint32_t posted = 0;
+        unsigned polls = 0;
+        std::vector<uint32_t> cancelled;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.notice_show = [](void* ctx, int32_t kind, const char*, const char*, uint64_t, float,
+                            const char* const* answers, uint32_t count, uint32_t* id) -> vise_status_t {
+        if ((kind != VISE_GAMEUI_NOTICE_CHOICE && kind != 7) || count != 4u ||
+            std::string_view(answers[3]) != "Last")
+            return VISE_ERR_INVALID_ARG;
+        *id = ++static_cast<State*>(ctx)->posted;
+        return VISE_OK;
+    };
+    bridge.hud_show = bridge.notice_show;
+    bridge.hud_poll = [](void* ctx, uint32_t id, int32_t* answer) -> vise_status_t {
+        auto& calls = static_cast<State*>(ctx)->polls;
+        ++calls;
+        if (id == 1u && calls == 1u)
+            return VISE_ERR_UNAVAILABLE;
+        *answer = id <= 2u ? 4 : 0;
+        return VISE_OK;
+    };
+    bridge.notice_cancel = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& calls = static_cast<State*>(ctx)->cancelled;
+        calls.push_back(id);
+        return calls.size() == 1u ? VISE_ERR_UNAVAILABLE : VISE_OK;
+    };
+    CHECK(dir.write("choices.luau", R"(
+        local UI = require("game_ui")
+        local rows = {"First", "Second", "Third", {text = "Last"}}
+        local delivered, step = 0, 0
+        local function answer(index, id)
+            delivered += 1
+            assert(index == 4 and id == delivered)
+            vise.log("answer " .. id)
+        end
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                assert(not UI.notice("choice", "Invalid", "", {answers = rows, on_answer = 42}))
+                assert(not UI.hud.show("choice", "Invalid", "", {on_answer = answer}))
+                assert(UI.notice("choice", "Pick", "", {answers = rows, on_answer = answer}) == 1)
+            elseif step == 4 then
+                assert(delivered == 1)
+                assert(UI.hud.show("choice", "HUD", "", {answers = rows, on_answer = answer}) == 2)
+            elseif step == 5 then
+                assert(delivered == 2)
+                assert(UI.notice("choice", "Timeout", "", {
+                    answers = rows, seconds = 0.1, on_answer = answer,
+                }) == 3)
+            elseif step == 7 then
+                assert(UI.notice("choice", "Manual", "", {answers = rows}) == 4)
+                assert(UI.hud.clear(4))
+                assert(UI.notice("choice", "Unload", "", {answers = rows, on_answer = answer}) == 5)
+            end
+            UI.update()
+        end)
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int tick = 0; tick < 8; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    CHECK(host.logs.last_info() == "answer 2");
+    CHECK(state.cancelled == std::vector<uint32_t>({1u, 1u, 2u, 3u, 4u}));
+    CHECK(state.polls == 5u);
+    CHECK(std::filesystem::remove(dir.path / "choices.luau"));
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+    CHECK(state.cancelled == std::vector<uint32_t>({1u, 1u, 2u, 3u, 4u, 5u}));
+    CHECK(host.logs.unload_failures == 0);
+    host.plugin.stop();
+    return true;
+}
+
 bool gameui_pages()
 {
     const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
@@ -8679,6 +8770,8 @@ int main(int argc, char** argv)
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
+    if (scenario == "gameui_choices")
+        return gameui_choices() ? 0 : 1;
     if (scenario == "gameui_pages")
         return gameui_pages() ? 0 : 1;
     if (scenario == "gameui_cleanup")
@@ -8716,7 +8809,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

@@ -143,7 +143,7 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus game_ui_map_points error_messages phone_canvas phone_contacts phone_home_apps ui_kit gameui_atlas)
+    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus game_ui_map_points error_messages phone_canvas phone_contacts phone_home_apps ui_kit gameui_atlas)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}

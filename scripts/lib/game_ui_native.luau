@@ -51,12 +51,17 @@ local function state_for(g: NativeTable): any
         local next_id = 0
         if state ~= nil then
             next_id = state.next_id
+            for _, choice in pairs(state.choices) do
+                if choice.timer then
+                    vise.timer.cancel(choice.timer)
+                end
+            end
             for _, entry in ipairs(state.groups) do
                 entry.closed = true
             end
         end
         state = {
-            groups = {}, pages = {}, next_id = next_id, generation = generation, apps = {}, contacts = {},
+            groups = {}, pages = {}, choices = {}, next_id = next_id, generation = generation, apps = {}, contacts = {},
             pause_rows = {}, stations = {}, settings_rows = {}, settings_sections = {},
         }
         states[g] = state
@@ -217,83 +222,93 @@ local function build(g: NativeTable): any
         return true, nil
     end
 
-    function provider.notice(kind: string, title: string?, body: string?, opts: any): (any, any)
-        if kind == "hint" then
-            return false, "native notices have no hint; the facade hint box stays Luau"
-        end
-        if not NOTICE_KINDS[kind] then
-            return false, string.format("unknown notice kind %q", tostring(kind))
-        end
-        if opts ~= nil and type(opts) ~= "table" then
-            return false, "opts is not a table"
-        end
-        -- opts.category is ignored: the native record picks its own category.
-        local key, why = picture_key(g, if opts ~= nil then opts.picture else nil)
-        if why ~= nil then
-            return false, why
-        end
-        local answers, awhy = answer_texts(if opts ~= nil then opts.answers else nil)
-        if awhy ~= nil then
-            return false, awhy
-        end
-        local seconds = if opts ~= nil then opts.seconds else nil
-        local sec_ok, sec_err = valid_seconds(seconds)
-        if not sec_ok then
-            return false, sec_err
-        end
-        local id, err = call(g.notice, kind, title or "", body or "", key, seconds, answers)
-        if id == false or id == nil then
-            return false, err or "the native bridge refused the notice"
-        end
-        if type(id) ~= "number" then
-            return false, "the native bridge returned no notice id"
-        end
-        return id, nil
-    end
-
-    function provider.hud_show(kind: string, title: string?, body: string?, opts: any): (any, any)
-        local native_type = HUD_TYPES[kind]
-        if native_type == nil then
-            if kind == "hint" then
-                return false, "native HUDs have no hint; the facade hint box stays Luau"
-            end
-            return false, string.format("unknown HUD kind %q", tostring(kind))
-        end
-        if opts ~= nil and type(opts) ~= "table" then
-            return false, "opts is not a table"
-        end
-        local key, why = picture_key(g, if opts ~= nil then opts.picture else nil)
-        if why ~= nil then
-            return false, why
-        end
-        local answers, awhy = answer_texts(if opts ~= nil then opts.answers else nil)
-        if awhy ~= nil then
-            return false, awhy
-        end
-        local seconds = if opts ~= nil then opts.seconds else nil
-        local sec_ok, sec_err = valid_seconds(seconds)
-        if not sec_ok then
-            return false, sec_err
-        end
-        local id, err = call(g.hud, native_type, title or "", body or "", key, seconds, answers)
-        if id == false or id == nil then
-            return false, err or "the native bridge refused the HUD"
-        end
-        if type(id) ~= "number" then
-            return false, "the native bridge returned no HUD id"
-        end
-        return id, nil
-    end
-
     function provider.hud_clear(id: number): (boolean, string?)
         if type(id) ~= "number" then
             return false, "id is not a number"
         end
+        local entry = state.choices[id]
+        if entry then
+            entry.closing = true
+            entry.on_answer = nil
+            if entry.timer then
+                vise.timer.cancel(entry.timer)
+                entry.timer = nil
+            end
+        end
         local ok, err = call(g.cancel, id)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.choices[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the cancel"
         end
         return true, nil
+    end
+
+    local function post(hud: boolean, kind: string, title: string?, body: string?, opts: any): (any, any)
+        if not NOTICE_KINDS[kind] then
+            return false, "unknown native notice kind " .. tostring(kind)
+        end
+        if opts ~= nil and type(opts) ~= "table" then
+            return false, "opts is not a table"
+        end
+        opts = opts or {}
+        local answers, awhy = answer_texts(opts.answers)
+        if awhy ~= nil then
+            return false, awhy
+        end
+        if answers and (kind ~= "choice" or #answers == 0) then
+            return false, "only choice notices accept 1 to 4 answers"
+        end
+        if opts.on_answer ~= nil and (not answers or type(opts.on_answer) ~= "function"
+            or type(g.hud_poll) ~= "function") then
+            return false, "on_answer requires a callback, choice answers and native HUD polling"
+        end
+        local seconds = opts.seconds
+        local sec_ok, sec_err = valid_seconds(seconds)
+        if not sec_ok then
+            return false, sec_err
+        end
+        local key, why = picture_key(g, opts.picture)
+        if why ~= nil then
+            return false, why
+        end
+        -- The title expires the message, but its answer prompts are separate.
+        -- Reserve the timeout before posting so a full timer pool leaks nothing.
+        local entry: any = nil
+        if answers then
+            entry = { on_answer = opts.on_answer, count = #answers }
+            local duration = if seconds and seconds > 0 then seconds else 8
+            local ok, timer = pcall(vise.timer.after, duration * 1000, function()
+                entry.timer = nil
+                entry.closing = true
+            end)
+            if not ok then
+                return false, tostring(timer)
+            end
+            entry.timer = timer
+        end
+        local fn = if hud then g.hud else g.notice
+        local token = if hud then HUD_TYPES[kind] else kind
+        local id, err = call(fn, token, title or "", body or "", key, seconds, answers)
+        if type(id) ~= "number" then
+            if entry then
+                vise.timer.cancel(entry.timer)
+            end
+            return false, err or "the native bridge returned no notice id"
+        end
+        if entry then
+            state.choices[id] = entry
+        end
+        return id, nil
+    end
+
+    function provider.notice(kind: string, title: string?, body: string?, opts: any): (any, any)
+        return post(false, kind, title, body, opts)
+    end
+
+    function provider.hud_show(kind: string, title: string?, body: string?, opts: any): (any, any)
+        return post(true, kind, title, body, opts)
     end
 
     function provider.hud_status(_id: number): (string?, string?)
@@ -366,6 +381,26 @@ local function build(g: NativeTable): any
         -- snapshots before dispatch so one press cannot traverse multiple menus.
         local groups = if #state.groups > 0 then table.clone(state.groups) else nil
         local pages = if next(state.pages) ~= nil then table.clone(state.pages) else nil
+        if next(state.choices) ~= nil then
+            for id, entry in pairs(table.clone(state.choices)) do
+                if state.choices[id] ~= entry then
+                    continue
+                end
+                if entry.closing then
+                    provider.hud_clear(id)
+                elseif entry.on_answer then
+                    local slot, why = call(g.hud_poll, id)
+                    if type(slot) == "number" and slot >= 1 and slot <= entry.count then
+                        local callback = entry.on_answer
+                        provider.hud_clear(id)
+                        pcall(callback, slot, id)
+                    elseif why == "not_found" then
+                        vise.timer.cancel(entry.timer)
+                        state.choices[id] = nil
+                    end
+                end
+            end
+        end
         if groups then
             for _, entry in ipairs(groups) do
                 if entry.closing and not entry.closed then
@@ -441,6 +476,9 @@ local function build(g: NativeTable): any
     function provider.close_all()
         if state_for(g) ~= state then
             return
+        end
+        for id in pairs(state.choices) do
+            provider.hud_clear(id)
         end
         for i = #state.groups, 1, -1 do
             local entry = state.groups[i]

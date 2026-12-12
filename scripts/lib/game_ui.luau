@@ -81,6 +81,7 @@ export type NoticeOptions = {
     seconds: number?,
     picture: string?,
     answers: { any }?,
+    on_answer: ((slot: number, id: number) -> ())?,
     category: number?,
 }
 

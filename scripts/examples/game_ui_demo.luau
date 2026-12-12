@@ -135,7 +135,14 @@ local function demo_notice(kind: string)
     if kind == "card" then
         opts = { seconds = 5, picture = "examples/game_ui_demo/icon.png" }
     elseif kind == "choice" then
-        opts = { seconds = 8, answers = { "Option A", "Option B", { text = "Locked", enabled = false } } }
+        opts = {
+            seconds = 8,
+            answers = { "Option A", "Option B" },
+            on_answer = function(slot: number)
+                log("choice selected: " .. tostring(slot))
+                GameUI.hint("GAMEUI DEMO", if slot == 1 then "Option A" else "Option B")
+            end,
+        }
     end
     local id, err = GameUI.notice(kind, "GAMEUI " .. string.upper(kind), "Posted by the GameUI demo.", opts)
     result("notice " .. kind, id, err)

@@ -81,7 +81,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | :--- | :--- | :--- | :--- |
 | Hint box (`hint`, `notice("hint")`) | **Luau** | - | 7 |
 | Notice kinds `tip`, `toast`, `banner`, `big`, `card`, `choice` | - | **Native** (`notice`) | 7 |
-| HUD message types/cards (`hud.show`, `hud.clear`, `hud.status`, `hud.empty`) | - | **Native** | 7 |
+| HUD message types/cards (`hud.show`, `hud.clear`) | - | **Native** | 7 |
 | Interaction prompt (`prompt`, `prompt_at`, `prompt_on`) | **Luau** | Optional (`prompt`) | 4 |
 | Interaction group / menu beside a thing (`group`) | - | **Native** | 4 |
 | List menu (`menu`, `close_menu`, `is_menu_open`) | **Luau** | Optional (`menu`) | 5 |
@@ -89,7 +89,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | Own page in the title UI (`page`, `close_page`) | - | **Native** | 3 |
 | Own Scaleform movie (`movie`, `close_movie`) | - | **Native** | 3 |
 | Phone apps/grid (`phone.app`, `phone.open`) | - | **Native** | 6 |
-| Phone Contacts (`phone.contact`) | - | Unavailable in 1.0.2.1 | 6 |
+| Phone Contacts (`phone.contact`) | - | Requires `phone_contacts=ready` | 6 |
 | Phone reminders (`phone.reminder`) | - | **Native** | 6 |
 | WhatUp/messages (`phone.message`) | - | **Native** | 6 |
 | Social feed/posts (`phone.post`) | - | **Native** | 6 |
@@ -156,10 +156,27 @@ GameUI.hint(title, body, seconds?) -> id | false?, err?
 `kind` is `"hint"`, `"tip"`, `"toast"`, `"banner"`, `"big"`, `"card"` or
 `"choice"`. Without the bridge only `"hint"` works, through
 `VISE::_SHOW_HINT`; every other kind returns `false, "native notice types not
-installed"`. `opts` is `{ seconds?, picture?, answers?, category? }` and is
-passed to the bridge unchanged: `picture` is an image path for `card`,
-`answers` is 1..4 `string` or `{ text = ..., enabled = ..., hold_ms = ... }`
-rows for `choice`, and `category` is an optional joaat filter.
+installed"`. The native adapter accepts a picture path or key for `card`.
+For `choice`, pass one to four answer labels as strings or `{ text = "..." }`
+rows. Native answers cannot be disabled and have no custom hold duration.
+
+```luau
+local id, reason = GameUI.notice("choice", "Route", "Pick a stop", {
+    seconds = 8,
+    answers = { "Beach", "Downtown" },
+    on_answer = function(slot, notice_id)
+        vise.log("Notice " .. notice_id .. " picked " .. slot)
+    end,
+})
+```
+
+Call `GameUI.update()` each tick. The callback receives the one-based answer
+slot and notice ID once. Clearing a notice, closing GameUI or reaching the
+timeout removes its prompts without firing the callback. Choices use one
+script timer each and default to eight seconds when `seconds` is zero or absent.
+Call `GameUI.close_all()` before clearing all script timers. Without a callback
+you can read the answer yourself with `vise.gameui.hud_poll(id)`.
+`GameUI.hud.show("choice", ...)` accepts the same options.
 
 The hint is UTF-8, at most 255 bytes per buffer, with no control characters.
 `seconds` is 0..60 (0 means leave it up); the hint default is 6. `ask` uses 8.
@@ -268,7 +285,9 @@ GameUI.hud.empty() -> boolean, err?
 ```
 
 Bridge-only for the HUD message manager's types and cards. `hud.show("hint", ...)`
-falls back to the hint box, the same as `GameUI.hint`.
+falls back to the hint box, the same as `GameUI.hint`. The built-in native
+adapter cannot query queue status. `hud.status` returns `nil` and `hud.empty`
+returns `false`, both with an explanation. Other providers may expose status.
 
 ### Phone (bridge-only)
 
@@ -287,11 +306,10 @@ GameUI.phone.remove(kind, id) -> boolean, err?
 `kind` for `remove` is `"app"`, `"contact"`, `"reminder"`, `"message"`,
 `"post"` or `"picture"`. Option shapes are in the provider contract below.
 
-The Contacts API is present for compatibility. The game bridge reports
-`capabilities.phone_contacts = false` in 1.0.2.1 and registration returns
-`nil, "not_supported"` when the bridge is loaded. The current native evidence
-covers the visible row layout and the script's separate contact lookup. Safe
-insertion and interception of a custom call still need verification.
+Check `GameUI.capabilities.phone_contacts == "native"` before registering a
+contact. The bridge advertises `phone_contacts=ready` only when the required
+symbols and hooks are available. Otherwise registration can return
+`nil, "not_supported"`. Selection events identify the custom contact row.
 [Phone Contacts findings](re-deep/phone-contacts-1.0.2.1.md)
 
 A provider that supports Contacts returns a numeric id from
@@ -465,7 +483,7 @@ error text.
 
 | Provider function | Arguments | Returns |
 | :--- | :--- | :--- |
-| `notice(kind, title, body, opts)` | `kind` is `hint` or one of the six notice kinds; `opts = { seconds?, picture?, answers?, category? }` | `id, err?` |
+| `notice(kind, title, body, opts)` | `kind` is `hint` or one of the six notice kinds; `opts = { seconds?, picture?, answers?, on_answer?, category? }` | `id, err?` |
 | `hud_show(kind, title, body, opts)` | same as `notice` | `id, err?` |
 | `hud_clear(id)` | message id | `ok, err?` |
 | `hud_status(id)` | message id | `"queued"`, `"shown"` or `"done"`, err? |
