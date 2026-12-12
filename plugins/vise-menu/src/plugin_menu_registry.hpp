@@ -862,7 +862,7 @@ private:
             items_.end());
     }
 
-    static bool write_luau_command(const std::filesystem::path& cmd_path,
+    bool write_luau_command(const std::filesystem::path& cmd_path,
                                    uint64_t seq,
                                    std::string_view menu_id,
                                    std::string_view item_id,
@@ -870,6 +870,7 @@ private:
                                    bool value) {
         std::ostringstream os;
         os << "{\n"
+           << "  \"session\": \"" << cmd_session_ << "\",\n"
            << "  \"seq\": " << seq << ",\n"
            << "  \"menu_id\": \"" << menu_settings_detail::escape_json(menu_id) << "\",\n"
            << "  \"item_id\": \"" << menu_settings_detail::escape_json(item_id) << "\",\n"
@@ -894,6 +895,10 @@ private:
     std::filesystem::file_time_type last_json_mtime_{};
     std::uintmax_t last_json_size_ = 0u;
     bool has_json_fingerprint_ = false;
+    // A reloaded registry starts at sequence one. Keep its session opaque
+    // to Luau so timestamp precision never depends on floating point.
+    const std::string cmd_session_ = std::to_string(
+        std::chrono::system_clock::now().time_since_epoch().count());
     uint64_t cmd_seq_ = 0u;
 };
 

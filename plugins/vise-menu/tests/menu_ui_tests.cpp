@@ -5405,6 +5405,7 @@ void test_plugin_menu_registry_and_json_bridge() {
         std::ostringstream ss;
         ss << ifs.rdbuf();
         const std::string cmd_text = ss.str();
+        CHECK(cmd_text.find("\"session\": \"") != std::string::npos);
         CHECK(cmd_text.find("\"menu_id\": \"luau_chaos\"") != std::string::npos);
         CHECK(cmd_text.find("\"item_id\": \"rainbow_sky\"") != std::string::npos);
         CHECK(cmd_text.find("\"type\": \"toggle\"") != std::string::npos);

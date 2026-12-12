@@ -19,6 +19,7 @@
 local MenuBridge = {}
 
 export type MenuCommand = {
+    session: string?,
     seq: number,
     menu_id: string,
     item_id: string,
@@ -287,11 +288,16 @@ function MenuBridge.parse_command(raw_json: string): MenuCommand?
     local menu_id = extract_json_string(raw_json, "menu_id")
     local item_id = extract_json_string(raw_json, "item_id")
     local cmd_type = extract_json_string(raw_json, "type")
-    if seq == nil or menu_id == nil or item_id == nil or cmd_type == nil then
+    if seq == nil or seq <= 0 or seq > 9007199254740991 or seq ~= math.floor(seq)
+        or menu_id == nil or item_id == nil or (cmd_type ~= "toggle" and cmd_type ~= "action") then
         return nil
     end
     local val = extract_json_bool(raw_json, "value")
+    if cmd_type == "toggle" and val == nil then
+        return nil
+    end
     return {
+        session = extract_json_string(raw_json, "session"),
         seq = seq,
         menu_id = menu_id,
         item_id = item_id,
@@ -512,9 +518,10 @@ function BridgeMethods:dispatch_command_json(raw_json: string): MenuCommand?
     if not cmd then
         return nil
     end
-    if cmd.seq <= self._last_seq then
+    if cmd.session == self._session and cmd.seq <= self._last_seq then
         return nil
     end
+    self._session = cmd.session
     self._last_seq = cmd.seq
 
     local page = self._menus_by_id[cmd.menu_id]
@@ -544,15 +551,20 @@ function BridgeMethods:poll(): MenuCommand?
         return nil
     end
     local raw = vise.menu.poll_cmd()
-    if type(raw) ~= "string" or #raw == 0 then
+    if type(raw) ~= "string" or #raw == 0 or raw == self._last_raw then
         return nil
     end
+    self._last_raw = raw
     return self:dispatch_command_json(raw)
 end
 
 -- Creates a new custom menu bridge instance.
 function MenuBridge.new()
+    -- The file holds the previous click until the next publication. Snapshot
+    -- it now so a script restart cannot replay that action on its first tick.
+    local previous = if vise and vise.menu and vise.menu.poll_cmd then vise.menu.poll_cmd() else nil
     return setmetatable({
+        _last_raw = previous,
         _menus = {},
         _menus_by_id = {},
         _shared = shared_menus,

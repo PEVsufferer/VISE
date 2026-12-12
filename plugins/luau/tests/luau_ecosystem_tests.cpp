@@ -4165,6 +4165,42 @@ bool menu_bridge_and_libs_tests()
         CHECK(read_file_text(lib_src_dir / "math_helpers.luau", math_src));
         CHECK(read_file_text(lib_src_dir / "menu_bridge.luau", bridge_src));
 
+        // A newly loaded bridge must ignore the last command left on disk.
+        // Simulate the mailbox without touching the user's menu files.
+        {
+            TempDir mailbox("menu-mailbox");
+            CHECK(!mailbox.path.empty());
+            CHECK(std::filesystem::create_directories(mailbox.path / "lib"));
+            CHECK(mailbox.write("lib/menu_bridge.luau", std::string(R"(
+                local reads = 0
+                local vise = { menu = { poll_cmd = function()
+                    reads += 1
+                    local seq = if reads <= 2 then 12 else 13
+                    return '{"seq":' .. seq .. ',"menu_id":"tools","item_id":"run","type":"action"}'
+                end } }
+            )") + bridge_src));
+            CHECK(mailbox.write("menu.luau", R"(
+                local bridge = require("menu_bridge").new()
+                local hits = 0
+                bridge:add_menu("tools", "Tools"):add_action("run", "Run", "", function()
+                    hits += 1
+                end)
+                assert(bridge:poll() == nil and hits == 0)
+                assert(bridge:poll().seq == 13 and hits == 1)
+                assert(bridge:poll() == nil and hits == 1)
+                local reset = '{"session":"next","seq":1,"menu_id":"tools","item_id":"run","type":"action"}'
+                assert(bridge:dispatch_command_json(reset) and hits == 2)
+                assert(bridge:dispatch_command_json(reset) == nil and hits == 2)
+                assert(bridge:dispatch_command_json('{"seq":2,"menu_id":"tools","item_id":"run","type":"toggle"}') == nil)
+                vise.log("mailbox ok")
+            )"));
+            Host host;
+            CHECK(host.start() && host.watch(mailbox.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.last_info() == "mailbox ok");
+            host.plugin.stop();
+        }
+
         TempDir root("lib-modules-vm");
         CHECK(!root.path.empty());
         const auto scripts_dir = root.path / "scripts";
