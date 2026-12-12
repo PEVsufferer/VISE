@@ -3353,10 +3353,25 @@ bool gameui_cleanup()
     };
     bridge.settings_section_remove = bridge.pause_row_remove;
     CHECK(dir.write("owner.luau", R"(
+        local adapter = require("game_ui_native")
+        local resolve = adapter.provider_from
+        local probes, online = 0, true
+        adapter.provider_from = function(g)
+            probes += 1
+            if online then return resolve(g) end
+            return nil
+        end
         local UI = require("game_ui")
         local done = false
         vise.on_tick(function()
-            if done then return end
+            probes = 0
+            UI.update()
+            assert(probes == 1, "provider probes per update: " .. tostring(probes))
+            assert(UI.capabilities.pause_rows == (if online then "native" else false))
+            if done then
+                online = true
+                return
+            end
             done = true
             assert(UI.pause.remove(assert(UI.pause.row({text = "first"}))))
             assert(UI.radio.remove_station(assert(UI.radio.add_station({name = "first"}))))
@@ -3365,6 +3380,7 @@ bool gameui_cleanup()
             assert(UI.settings.section({title = "Display"}) == 5)
             assert(UI.settings.row({section = 5, label = "Timer"}) == 6)
             UI.close_all()
+            online = false
         end)
     )"));
     Host host;
@@ -3380,7 +3396,8 @@ bool gameui_cleanup()
     CHECK(state.attempts == std::vector<uint32_t>({1u, 2u, 3u, 4u, 6u, 5u}));
     CHECK(dir.write("owner.luau", "vise.log('replacement')"));
     CHECK(settle());
-    CHECK(host.logs.unload_failures == 0 && host.logs.last_info() == "replacement");
+    CHECK(host.logs.tick_failures == 0 && host.logs.unload_failures == 0);
+    CHECK(host.logs.last_info() == "replacement");
     CHECK(state.attempts == std::vector<uint32_t>({1u, 2u, 3u, 4u, 6u, 5u, 3u}));
     host.plugin.stop();
     return true;

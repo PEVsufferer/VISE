@@ -1483,54 +1483,59 @@ end
 -- Tick and teardown
 -- ---------------------------------------------------------------------------
 
-local function refresh_capabilities()
+-- Resolve the native adapter once per update. It builds a table of closures,
+-- and every capability in this update should describe the same bridge.
+local function refresh_capabilities(bridge: any)
+    local function has(name: string): boolean
+        return api_function(bridge, name) ~= nil
+    end
     local c = GameUI.capabilities
-    c.notice = if has_provider("notice") then "native" else false
-    c.notice_kinds = if has_provider("notice") then "native" else false
+    c.notice = if has("notice") then "native" else false
+    c.notice_kinds = if has("notice") then "native" else false
     c.hint = "luau" -- the native table has no hint kind; the hint box stays Luau
-    c.prompt = if has_provider("prompt") then "native" else "luau"
-    c.group = if has_provider("group") then "native" else false
-    c.menu = if has_provider("menu") then "native" else "luau"
-    c.ask = if has_provider("ask") then "native" else "luau"
-    c.page = if has_provider("page_show") and has_provider("page_close") then "native" else false
-    c.movie = if has_provider("movie_play") and has_provider("movie_close") then "native" else false
-    c.hud = if has_provider("hud_show") and has_provider("hud_clear")
-        and has_provider("hud_status") and has_provider("hud_empty")
+    c.prompt = if has("prompt") then "native" else "luau"
+    c.group = if has("group") then "native" else false
+    c.menu = if has("menu") then "native" else "luau"
+    c.ask = if has("ask") then "native" else "luau"
+    c.page = if has("page_show") and has("page_close") then "native" else false
+    c.movie = if has("movie_play") and has("movie_close") then "native" else false
+    c.hud = if has("hud_show") and has("hud_clear")
+        and has("hud_status") and has("hud_empty")
         then "native" else false
-    c.phone = if has_provider("phone_app") and has_provider("phone_open")
-        and has_provider("phone_reminder") and has_provider("phone_message")
-        and has_provider("phone_post") and has_provider("phone_wallpaper")
-        and has_provider("phone_picture") and has_provider("phone_remove")
+    c.phone = if has("phone_app") and has("phone_open")
+        and has("phone_reminder") and has("phone_message")
+        and has("phone_post") and has("phone_wallpaper")
+        and has("phone_picture") and has("phone_remove")
         then "native" else false
-    c.pause = if has_provider("pause_row") and has_provider("pause_remove")
+    c.pause = if has("pause_row") and has("pause_remove")
         then "native" else false
-    c.settings = if has_provider("settings_row") and has_provider("settings_section")
-        and has_provider("settings_remove") then "native" else false
+    c.settings = if has("settings_row") and has("settings_section")
+        and has("settings_remove") then "native" else false
     c.radio = "luau"
-    c.radio_stations = if has_provider("radio_add_station")
-        and has_provider("radio_remove_station") and has_provider("radio_set_tile")
+    c.radio_stations = if has("radio_add_station")
+        and has("radio_remove_station") and has("radio_set_tile")
         then "native" else false
     c.blip = "luau"
     c.map = if vise.native.available() then "luau" else false
     c.label = "luau"
     c.image = if api_function(vise.ui, "draw_image") ~= nil then "luau" else false
     c.sound = if api_function(vise.audio, "play") ~= nil then "luau" else false
-    c.phone_apps = if has_provider("phone_app") then "native" else false
+    c.phone_apps = if has("phone_app") then "native" else false
     c.phone_app_events = false
-    c.phone_contacts = if has_provider("phone_contact") then "native" else false
+    c.phone_contacts = if has("phone_contact") then "native" else false
     c.phone_dial = false
     c.phone_call = false
-    c.phone_reminders = if has_provider("phone_reminder") then "native" else false
-    c.phone_messages = if has_provider("phone_message") then "native" else false
-    c.phone_feed = if has_provider("phone_post") then "native" else false
-    c.phone_wallpaper = if has_provider("phone_wallpaper") then "native" else false
-    c.phone_pictures = if has_provider("phone_picture") then "native" else false
-    c.pause_rows = if has_provider("pause_row") then "native" else false
-    c.settings_rows = if has_provider("settings_row") then "native" else false
+    c.phone_reminders = if has("phone_reminder") then "native" else false
+    c.phone_messages = if has("phone_message") then "native" else false
+    c.phone_feed = if has("phone_post") then "native" else false
+    c.phone_wallpaper = if has("phone_wallpaper") then "native" else false
+    c.phone_pictures = if has("phone_picture") then "native" else false
+    c.pause_rows = if has("pause_row") then "native" else false
+    c.settings_rows = if has("settings_row") then "native" else false
 
     -- The adapter knows which native surfaces are actually ready; its table wins
     -- over the provider-presence guesses above.
-    local bridge_caps = provider_fn("capabilities")
+    local bridge_caps = api_function(bridge, "capabilities")
     if bridge_caps ~= nil then
         local ok, caps = pcall(bridge_caps)
         if ok and type(caps) == "table" then
@@ -1548,9 +1553,10 @@ function GameUI.update()
         return
     end
     updating = true
-    refresh_capabilities()
+    local bridge = provider()
+    refresh_capabilities(bridge)
 
-    local bridge_update = provider_fn("update")
+    local bridge_update = api_function(bridge, "update")
     if bridge_update ~= nil then
         local ok, err = pcall(bridge_update)
         if not ok then
@@ -1660,6 +1666,6 @@ if type(vise.on_unload) == "function" then
     end
 end
 
-refresh_capabilities()
+refresh_capabilities(provider())
 
 return GameUI
