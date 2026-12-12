@@ -851,6 +851,25 @@ void ScriptStorage::set_max_bytes(std::size_t max_bytes) noexcept
     max_bytes_ = std::clamp(max_bytes, std::size_t{4u * 1024u}, std::size_t{1024u * 1024u});
 }
 
+ScriptStorage ScriptStorage::stage() const
+{
+    ScriptStorage staged({}, max_bytes_);
+    staged.entries_ = entries_;
+    return staged;
+}
+
+bool ScriptStorage::commit(ScriptStorage&& staged) noexcept
+{
+    if (staged.disk_backed() || staged.max_bytes_ != max_bytes_)
+        return false;
+    if (entries_ == staged.entries_)
+        return true;
+    if (disk_backed() && !persist_locked(staged.entries_))
+        return false;
+    entries_.swap(staged.entries_);
+    return true;
+}
+
 bool ScriptStorage::load() noexcept
 {
     entries_.clear();
@@ -903,14 +922,14 @@ const DataValue* ScriptStorage::get(std::string_view key) const noexcept
 
 bool ScriptStorage::persist_locked(const DataObject& candidate) noexcept
 {
-    std::string serialized;
-    if (!serialize_json(DataValue(candidate), serialized, max_bytes_))
-        return false;
-
-    if (file_path_.empty())
-        return true;
-
     try {
+        std::string serialized;
+        if (!serialize_json(DataValue(candidate), serialized, max_bytes_))
+            return false;
+
+        if (file_path_.empty())
+            return true;
+
         std::error_code ec;
         const std::filesystem::path data_dir = file_path_.parent_path();
         const auto dir_status = std::filesystem::symlink_status(data_dir, ec);

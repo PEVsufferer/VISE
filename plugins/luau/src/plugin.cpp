@@ -905,7 +905,8 @@ public:
     }
     const std::filesystem::path* storage_path() const noexcept
     {
-        return storage_ ? &storage_->file_path() : nullptr;
+        // The temporary initialization store has no file path.
+        return owned_storage_ ? &owned_storage_->file_path() : nullptr;
     }
 
 private:
@@ -1260,10 +1261,20 @@ bool Script::load(const std::string& source, const char* chunk)
     callbacks->userdata = this;
     callbacks->interrupt = interrupt;
     reset_execution();
-    if (lua_cpcall(vm, install_api, nullptr) != LUA_OK ||
-        luau_load(vm, chunk, bytecode.get(), length, 0) != LUA_OK ||
-        lua_pcall(vm, 0, 0, 0) != LUA_OK) {
+    // Module initializers and self-delivered events see the same staged writes
+    // as the entry script. No failed candidate can overwrite the running save.
+    auto staged = storage_->stage();
+    auto* destination = std::exchange(storage_, &staged);
+    const bool initialized = lua_cpcall(vm, install_api, nullptr) == LUA_OK &&
+                             luau_load(vm, chunk, bytecode.get(), length, 0) == LUA_OK &&
+                             lua_pcall(vm, 0, 0, 0) == LUA_OK;
+    storage_ = destination;
+    if (!initialized) {
         report(vm, "Luau reload rejected");
+        return false;
+    }
+    if (!storage_->commit(std::move(staged))) {
+        host_.log(VISE_LOG_ERROR, "Luau reload rejected: failed to commit script storage");
         return false;
     }
     loading_ = false;
@@ -3366,7 +3377,8 @@ struct Runtime {
         out.active_listeners = event_bus.active_listener_count();
 
         if (!directory) {
-            out.storage_keys = queued_storage.size();
+            out.storage_keys = caller && caller->is_loading() ? caller->storage_key_count()
+                                                              : queued_storage.size();
         } else {
             const std::filesystem::path* caller_path =
                 (caller && caller->is_loading()) ? caller->storage_path() : nullptr;

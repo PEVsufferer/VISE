@@ -365,6 +365,20 @@ bool unit_storage_and_input()
         CHECK(store.get("greeting") != nullptr);
     }
 
+    // A commit failure leaves the destination snapshot intact.
+    {
+        const auto blocked = good->parent_path() / "blocked.json";
+        vise::luau::ScriptStorage store(blocked);
+        CHECK(store.set("score", vise::luau::DataValue(4.0)));
+        auto staged = store.stage();
+        CHECK(staged.set("score", vise::luau::DataValue(5.0)));
+        CHECK(std::filesystem::remove(blocked));
+        CHECK(std::filesystem::create_directory(blocked));
+        CHECK(!store.commit(std::move(staged)));
+        CHECK(store.get("score") && std::get<double>(store.get("score")->value) == 4.0);
+        CHECK(std::filesystem::is_directory(blocked));
+    }
+
     // Reload from disk in fresh instance.
     {
         vise::luau::ScriptStorage reloaded(*good);
@@ -519,6 +533,57 @@ bool events_pubsub_and_hot_reload()
 
 bool storage_persistence_and_isolation()
 {
+    // Rejecting a script must discard its initialization writes. The next
+    // replacement must see the old data, even after a clear and a failed edit.
+    constexpr auto initial = R"(
+        assert(vise.storage.set("score", 10))
+        vise.on_tick(function() vise.log("score=" .. tostring(vise.storage.get("score"))) end)
+    )";
+    constexpr auto broken = R"(
+        assert(vise.storage.get("score") == 10)
+        assert(vise.storage.remove("score"))
+        assert(vise.storage.set("scratch", 11))
+        assert(vise.storage.clear())
+        assert(vise.storage.set("score", 99))
+        assert(vise.storage.get("score") == 99)
+        error("abort storage migration")
+    )";
+    constexpr auto repaired = R"(
+        assert(vise.storage.get("score") == 10)
+        assert(vise.storage.set("score", 20))
+        vise.log("migration committed")
+    )";
+    for (bool watched : {true, false}) {
+        TempDir saves("storage-reload");
+        CHECK(!saves.path.empty());
+        const auto file = saves.path / ".data/save.json";
+        Host host;
+        CHECK(host.start());
+        if (watched)
+            CHECK(host.watch(saves.path) == VISE_OK);
+        auto load = [&](const char* source) {
+            if (watched) {
+                if (!saves.write("save.luau", source) || host.core.dispatch(0.25) != VISE_OK)
+                    return false;
+            } else if (host.queue(source) != VISE_OK) {
+                return false;
+            }
+            return host.core.dispatch(0.25) == VISE_OK;
+        };
+        CHECK(load(initial));
+        CHECK(host.logs.last_info() == "score=10");
+        std::string before, after;
+        CHECK(!watched || read_file_text(file, before));
+        CHECK(load(broken));
+        CHECK(host.logs.reload_failures == 1 && host.logs.last_info() == "score=10");
+        CHECK(host.logs.errors.back().find("abort storage migration") != std::string::npos);
+        CHECK(!watched || (read_file_text(file, after) && before == after));
+        CHECK(load(repaired));
+        CHECK(host.logs.reload_failures == 1 && host.logs.last_info() == "migration committed");
+        CHECK(!watched || (read_file_text(file, after) && after == R"({"score":20})"));
+        host.plugin.stop();
+    }
+
     TempDir dir("storage-watch");
     CHECK(!dir.path.empty());
 

@@ -373,6 +373,12 @@ local all_keys = vise.storage.keys() -- sorted { string }
 vise.storage.remove("last_spot")
 ```
 
+Initialization writes, including writes from imported modules, are staged.
+You can read them back immediately. A successful load saves the batch once.
+If initialization fails or the save cannot be committed, the previous version
+keeps running with its original data. Writes made later during ticks persist
+immediately.
+
 ### Input Polling & Modifier Hotkeys (`vise.input` & `MenuBridge.bind_key`)
 
 Use friendly key names (`"F6"`, `"SPACE"`, `"NUMPAD5"`, `"SEMICOLON"`, etc. — all 89 named keys and 11 punctuation symbols are typed in `ViseKeyCode`) or `MenuBridge.bind_key(key, { ctrl, shift, alt })` for conflict-free modifier chords:

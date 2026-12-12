@@ -93,6 +93,11 @@ public:
     std::size_t max_bytes() const noexcept { return max_bytes_; }
     void set_max_bytes(std::size_t max_bytes) noexcept;
 
+    // A candidate VM runs against a private in-memory copy. Publish only after
+    // initialization succeeds, with at most one atomic file replacement.
+    ScriptStorage stage() const;
+    bool commit(ScriptStorage&& staged) noexcept;
+
     // Loads entries from file_path_ if present on disk. Returns true if missing or valid JSON;
     // returns false (and leaves store empty) if the existing file is corrupt, symlinked, or oversized.
     bool load() noexcept;
