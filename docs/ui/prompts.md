@@ -2,6 +2,11 @@
 
 [Back to the UI docs index](README.md)
 
+The raw Luau prompt and pause-row APIs keep IDs local to the script that created
+them. A press leaves a single prompt active. Hide it with `vise.gameui.prompt_hide`
+when done. VISE attempts to hide remaining prompts and remove pause rows on
+failed initialization, unload and host replacement.
+
 ## Prompt implementation
 
 On a thread that is inside a title script (TLS script machine with a non-null record handler and state

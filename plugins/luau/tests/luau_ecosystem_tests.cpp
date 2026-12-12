@@ -3598,6 +3598,8 @@ bool gameui_ownership()
         uint32_t groups = 0;
         uint64_t pages = 0;
         unsigned polls = 0;
+        uint32_t prompts = 0;
+        std::vector<uint32_t> hidden;
         std::vector<uint32_t> closed_groups;
         std::vector<uint64_t> closed_pages;
     } state;
@@ -3606,6 +3608,20 @@ bool gameui_ownership()
     bridge.version = VISE_GAMEUI_API_VERSION;
     bridge.available = 1u;
     bridge.ctx = &state;
+    bridge.prompt_show = [](void* ctx, const char*, uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->prompts;
+        return VISE_OK;
+    };
+    bridge.pause_row_add = bridge.prompt_show;
+    bridge.prompt_pressed = [](void*, uint32_t, int32_t* pressed) -> vise_status_t {
+        *pressed = 1;
+        return VISE_OK;
+    };
+    bridge.prompt_hide = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->hidden.push_back(id);
+        return VISE_OK;
+    };
+    bridge.pause_row_remove = bridge.prompt_hide;
     bridge.group_show = [](void* ctx, const char*, const char* const*, uint32_t,
                            uint32_t* id) -> vise_status_t {
         *id = ++static_cast<State*>(ctx)->groups;
@@ -3637,6 +3653,9 @@ bool gameui_ownership()
     };
     CHECK(dir.write("owner.luau", R"(
         local g = vise.gameui
+        local prompt = assert(g.prompt("Owner"))
+        assert(g.prompt_pressed(prompt))
+        assert(g.pause.row_add("Owner") == 2)
         local first = assert(g.group("First", {"OK"}))
         assert(g.group_poll(first) == 0 and g.group_poll(first) == 1)
         assert(not g.group_close(first))
@@ -3656,6 +3675,9 @@ bool gameui_ownership()
     CHECK(refresh() && has_info(host.logs, "owner ready"));
     CHECK(dir.write("other.luau", R"(
         local g = vise.gameui
+        assert(not g.prompt_pressed(1) and not g.prompt_hide(1))
+        assert(not g.pause.row_remove(2))
+        assert(g.prompt("Other") == 3 and g.pause.row_add("Other") == 4)
         assert(not g.group_poll(2) and not g.group_close(2))
         assert(not g.page_poll("0x1") and not g.page_update("0x1", "", "Wrong"))
         assert(not g.page_close("0x1"))
@@ -3664,14 +3686,19 @@ bool gameui_ownership()
         error("abort after opening both")
     )"));
     CHECK(refresh() && host.logs.reload_failures == 1 && state.polls == 2u);
+    CHECK((state.hidden == std::vector<uint32_t>{3u, 4u}));
     CHECK(state.closed_groups == std::vector<uint32_t>{3u});
     CHECK(state.closed_pages == std::vector<uint64_t>{2u});
     CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK((state.hidden == std::vector<uint32_t>{3u, 4u, 1u, 2u}));
     CHECK((state.closed_groups == std::vector<uint32_t>{3u, 2u}));
     CHECK((state.closed_pages == std::vector<uint64_t>{2u, 1u}));
     CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
     CHECK(dir.write("owner.luau", R"(
         local g = vise.gameui
+        local id = assert(g.prompt("New"))
+        assert(not g.prompt_hide(id + 0.5))
+        assert(g.prompt_hide(id) and not g.prompt_hide(id))
         assert(g.group("Replacement", {"OK"}))
         assert(g.page("Replacement", "", {"OK"}))
     )"));
@@ -3679,6 +3706,7 @@ bool gameui_ownership()
     CHECK(dir.write("owner.luau", "vise.log('done')"));
     CHECK(refresh() && has_info(host.logs, "done"));
     host.plugin.stop();
+    CHECK((state.hidden == std::vector<uint32_t>{3u, 4u, 1u, 2u, 5u}));
     CHECK((state.closed_groups == std::vector<uint32_t>{3u, 2u, 4u}));
     CHECK((state.closed_pages == std::vector<uint64_t>{2u, 1u, 3u}));
     return true;
