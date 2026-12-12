@@ -6,11 +6,24 @@
 --      keyboard/gamepad navigation, and scissor clipping to the phone screen rect.
 --   2. High-speed live RGBA8 pixel canvases (`PhoneApp.create_canvas`) backed by
 --      Luau `buffer` + `vise.ui.canvas_*` so scripts can stream 60-144 FPS custom
---      graphics or native mini-games directly inside the phone screen.
+--      graphics or mini-games in the overlay's calibrated phone rectangle.
 --
 -- Load via `local PhoneApp = require("phone_app")`.
 
 local PhoneApp = {}
+
+-- Registers a launchable tile on the game's home screen. Call GameUI.update()
+-- from the script tick to dispatch on_open.
+function PhoneApp.register_home(opts: {
+    id: string | number,
+    label: string?,
+    icon_path: string?,
+    icon_key: (string | number)?,
+    on_open: ((number) -> ())?,
+}): (number?, string?)
+    local GameUI = require("game_ui")
+    return GameUI.phone.app(opts)
+end
 
 export type ColorRGBA = { number }
 

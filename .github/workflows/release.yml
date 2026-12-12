@@ -96,6 +96,13 @@ jobs:
               throw "Install-VISE.cmd CI E2E missing expected file '$chk'"
             }
           }
+          foreach ($asset in @('game_ui_quadrants.png', 'game_ui_demo/icon.png', 'game_ui_demo/wallpaper.png',
+                               'game_ui_demo/wallpaper_blurred.png', 'game_ui_demo/click.wav')) {
+            $rel = "scripts/examples/$asset"
+            if ((Get-FileHash -LiteralPath (Join-Path $fakeRunner $rel)).Hash -ne (Get-FileHash -LiteralPath $rel).Hash) {
+              throw "Installed GameUI asset differs from source: $rel"
+            }
+          }
           & $installerCmd /uninstall (Join-Path $e2eRoot 'CNF-Larp (CI)')
           if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd /uninstall failed with exit code $LASTEXITCODE" }
           if ((Get-Content -LiteralPath (Join-Path $fakeRunner 'xinput1_4.dll') -Raw) -cne 'orig-xinput') {

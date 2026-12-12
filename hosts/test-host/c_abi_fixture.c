@@ -6,11 +6,14 @@ _Static_assert(sizeof(vise_handle_t) == 8, "handle uses fixed-width fields");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(vise_str_view_t) == 16, "x64 string view layout");
 _Static_assert(sizeof(vise_native_ctx_v1) == 304, "x64 native call context layout");
-_Static_assert(sizeof(vise_host_api_v1) == 88, "x64 host table layout");
+_Static_assert(sizeof(vise_target_image_info_v1) == 40, "x64 target image info layout");
+_Static_assert(sizeof(vise_host_api_v1) == 104, "x64 host table layout");
 _Static_assert(offsetof(vise_host_api_v1, ctx) == 8, "x64 context offset");
 _Static_assert(offsetof(vise_host_api_v1, unregister_ui) == 56, "x64 ABI 1.0 final function offset");
 _Static_assert(offsetof(vise_host_api_v1, invoke_native) == 64, "x64 ABI 1.1 invoke_native offset");
 _Static_assert(offsetof(vise_host_api_v1, resolve_native_name) == 80, "x64 ABI 1.1 final function offset");
+_Static_assert(offsetof(vise_host_api_v1, is_menu_open) == 88, "x64 ABI 1.2 is_menu_open offset");
+_Static_assert(offsetof(vise_host_api_v1, target_image) == 96, "x64 ABI 1.2 target_image offset");
 _Static_assert(sizeof(vise_plugin_info_v1) == 56, "x64 plugin info layout");
 #endif
 

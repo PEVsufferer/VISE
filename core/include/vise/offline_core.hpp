@@ -63,6 +63,16 @@ public:
     void set_native_registry(const vise::core::NativeRegistry* registry) noexcept;
     bool natives_enabled() const noexcept;
 
+    // Menu/UI input capture state exposed via ABI 1.2 (host->is_menu_open).
+    void set_menu_open(bool open) noexcept;
+    bool menu_open() const noexcept;
+
+    // Matched target game image identity exposed via ABI 1.2 (host->target_image).
+    void set_target_image(uint64_t base_address, uint64_t image_size, uint32_t coff_timestamp,
+                          std::string_view build) noexcept;
+    void clear_target_image() noexcept;
+    bool has_target_image() const noexcept;
+
     // Each dispatch uses the registration order at its start. Removals take
     // effect immediately, and new registrations begin on the next dispatch.
     vise_status_t dispatch(double dt_seconds) noexcept;
@@ -108,6 +118,9 @@ public:
                                                         vise_native_ctx_v1*) noexcept;
         static vise_status_t VISE_CALL resolve_native_name(void*, vise_str_view_t,
                                                            uint64_t*) noexcept;
+        static vise_status_t VISE_CALL is_menu_open(void*, int32_t*) noexcept;
+        static vise_status_t VISE_CALL target_image(void*,
+                                                    vise_target_image_info_v1*) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -158,6 +171,13 @@ private:
     bool lifecycle_active_ = false;
     bool dispatching_ = false;
     bool in_script_tick_ = false;
+    std::atomic<bool> menu_open_{false};
+    std::atomic<bool> has_target_image_{false};
+    uint64_t target_base_address_ = 0u;
+    uint64_t target_image_size_ = 0u;
+    uint32_t target_coff_timestamp_ = 0u;
+    std::array<char, 64> target_build_{};
+    std::size_t target_build_len_ = 0u;
     Plugin* active_callback_owner_ = nullptr;
 };
 

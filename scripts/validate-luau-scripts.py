@@ -33,6 +33,8 @@ from typing import Iterable, Optional
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_NATIVES_PATH = REPO_ROOT / "profiles" / "natives.1.0.2.1.json"
 DEFAULT_PATCHES_PATH = REPO_ROOT / "docs" / "ragetools-pr-patches.json"
+if pathlib.Path(__file__).parent.name == "tools":
+    DEFAULT_PATCHES_PATH = REPO_ROOT / "tools" / "ragetools-pr-patches.json"
 
 SET_PLAYER_MODEL_HASH = "0X895CEAF912BFC7FF"
 CHANGE_PLAYER_PED_HASH = "0XF4F8302A9720DDC6"
@@ -295,6 +297,7 @@ RUNTIME_SLOT_TYPES: dict[str, tuple[int, int]] = {
     "vec3": (2, 3),
     "buf": (1, 1),
     "buffer": (1, 1),
+    "sbuf": (1, 1),
     "str": (1, 1),
     "string": (1, 1),
 }
@@ -307,6 +310,7 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_SET_INTERACTION_PROMPT_TEXT": "i32,buf->",
     "VISE::_SET_TEXT_LABEL": "u32,buf->b",
     "VISE::_CLEAR_TEXT_LABEL": "u32->b",
+    "VISE::_GET_TEXT_LABEL": "u32,buf,i32->i32",
     "VISE::_ADD_TEXT_MESSAGE": "u32->b",
     "VISE::_LOAD_OUTFIT_COLLECTION": "i32->b",
     "VISE::_CREATE_VEHICLE": "u64,v3,f32->i32",
@@ -316,6 +320,13 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_CREATE_PED": "u64,v3,f32->i32",
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
+    "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
+    "VISE::_ADD_CASH": "u32,i64->i64",
+}
+
+# `buf` arguments a native writes into: these take a buffer, never a `str` in its place.
+VISE_BUILTIN_OUT_BUFFERS: dict[str, frozenset[int]] = {
+    "VISE::_GET_TEXT_LABEL": frozenset({1}),
 }
 
 # Exact 64-bit hashes for VISE's built-in natives (hud_hint.hpp, interaction_text.hpp, text_labels.hpp,
@@ -325,6 +336,7 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534549505431": "VISE::_SET_INTERACTION_PROMPT_TEXT",
     "0X5649534554584C31": "VISE::_SET_TEXT_LABEL",
     "0X5649534554584C30": "VISE::_CLEAR_TEXT_LABEL",
+    "0X5649534554584C47": "VISE::_GET_TEXT_LABEL",
     "0X5649534554584D31": "VISE::_ADD_TEXT_MESSAGE",
     "0X564953454F434C31": "VISE::_LOAD_OUTFIT_COLLECTION",
     "0X5649534543525631": "VISE::_CREATE_VEHICLE",
@@ -334,6 +346,8 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534550454431": "VISE::_CREATE_PED",
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
+    "0X5649534547505331": "VISE::_START_GPS_ROUTE",
+    "0X5649534543415331": "VISE::_ADD_CASH",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.
@@ -398,11 +412,15 @@ def normalize_signature(sig: str) -> str:
     return fold(args) + "->" + fold(rets)
 
 
-def vise_builtin_signature_matches(expected: str, actual: str) -> bool:
-    """True for `expected` itself, and for `str` in place of any of its `buf` arguments.
+def vise_builtin_signature_matches(
+    expected: str, actual: str, out_args: frozenset[int] = frozenset()
+) -> bool:
+    """True for `expected` itself, and for `str` in place of any of its `buf` arguments
+    except those at the positions in `out_args`.
 
-    Every `buf` argument of a VISE native is NUL-terminated text. A `str` argument passes
-    the same thing: the runtime copies the Luau string and adds the terminator.
+    A `buf` argument the native only reads is NUL-terminated text. A `str` argument passes
+    the same thing: the runtime copies the Luau string and adds the terminator. A `buf` the
+    native writes into needs a buffer: a string's copy is too small and is not copied back.
     """
     want_args, _, want_rets = normalize_signature(expected).partition("->")
     got_args, _, got_rets = normalize_signature(actual).partition("->")
@@ -411,7 +429,8 @@ def vise_builtin_signature_matches(expected: str, actual: str) -> bool:
     want = want_args.split(",") if want_args else []
     got = got_args.split(",") if got_args else []
     return len(want) == len(got) and all(
-        g == w or (w == "buf" and g == "str") for w, g in zip(want, got)
+        g == w or (w == "buf" and g == "str" and i not in out_args)
+        for i, (w, g) in enumerate(zip(want, got))
     )
 
 
@@ -441,7 +460,9 @@ def vise_builtin_diagnostic(
                 f"{', '.join(sorted(VISE_BUILTIN_NATIVES))}.{hint}"
             ),
         )
-    if luau_sig is not None and not vise_builtin_signature_matches(expected, luau_sig):
+    if luau_sig is not None and not vise_builtin_signature_matches(
+        expected, luau_sig, VISE_BUILTIN_OUT_BUFFERS.get(name, frozenset())
+    ):
         return Diagnostic(
             file=file_label,
             line=line,
@@ -475,7 +496,7 @@ def vise_builtin_diagnostic(
 
 
 # Slot types parse_signature() accepts only on the argument side.
-ARGUMENT_ONLY_SLOT_TYPES: frozenset[str] = frozenset({"buf", "buffer"})
+ARGUMENT_ONLY_SLOT_TYPES: frozenset[str] = frozenset({"buf", "buffer", "sbuf"})
 
 # Exact named key table from plugins/luau/src/input_keys.cpp (kNamedKeys + kExtraPunctuation).
 INPUT_NAMED_KEYS: frozenset[str] = frozenset({
@@ -1141,7 +1162,7 @@ def check_runtime_signature_and_arity(
                             f"{call_kind} signature `{luau_sig}` uses unsupported {side_name} "
                             f"token `{tok}` (runtime parse_slot_type accepts only: "
                             "i32, u32, b/bool, f32, i64, u64, h/handle, v3/vec3, str/string, "
-                            "and for arguments buf/buffer)."
+                            "and for arguments buf/buffer/sbuf)."
                         ),
                     )
                 )
@@ -1159,7 +1180,7 @@ def check_runtime_signature_and_arity(
                         hash=norm_hash,
                         message=(
                             f"{call_kind} signature `{luau_sig}` returns `{tok}`; "
-                            "buf/buffer is only allowed as a native argument."
+                            "buf/buffer/sbuf is only allowed as a native argument."
                         ),
                     )
                 )
@@ -2594,6 +2615,7 @@ def _make_removed_legacy_diagnostic(
 GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
     {
         "available",
+        "generation",
         "status",
         "notice",
         "cancel",
@@ -2612,6 +2634,13 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "picture_load",
         "picture_release",
         "picture_bind",
+        "mission_flag",
+        "game_atlas",
+        "texture_set",
+        "texture_set_release",
+        "phone_contact_add",
+        "phone_contact_remove",
+        "phone_contact_poll",
     }
 )
 
@@ -2620,6 +2649,8 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
         {
             "app_add",
             "app_remove",
+            "app_poll",
+            "app_lock",
             "reminder_add",
             "message_send",
             "feed_post",
@@ -2873,7 +2904,25 @@ def check_gameui_calls(
                                 message=f"`vise.gameui.settings.row_add` value ({v_expr}) must be a boolean or 0/1.",
                             )
                         )
+        elif path == "page":
+            for index, name, maximum in ((3, "priority", 255), (4, "background", 6)):
+                if len(args) <= index:
+                    continue
+                value = _parse_numeric_literal(args[index])
+                if value is not None and not (value.is_integer() and 0 <= value <= maximum):
+                    diagnostics.append(
+                        Diagnostic(
+                            file=file_label,
+                            line=line,
+                            column=col,
+                            severity="error",
+                            rule="invalid-gameui-arg",
+                            message=f"`vise.gameui.page` {name} must be an integer in 0..{maximum}.",
+                        )
+                    )
         elif path in {
+            "texture_set",
+            "texture_set_release",
             "page_close",
             "page_update",
             "page_poll",
@@ -2883,8 +2932,10 @@ def check_gameui_calls(
             "phone.picture_set",
             "radio.tile_set",
         }:
-            key_idx = 1 if path == "radio.tile_set" else 0
-            if len(args) > key_idx and _is_zero_key_expr(args[key_idx]):
+            indices = {"radio.tile_set": (1,)}.get(path, (0,))
+            for key_idx in indices:
+                if len(args) <= key_idx or not _is_zero_key_expr(args[key_idx]):
+                    continue
                 diagnostics.append(
                     Diagnostic(
                         file=file_label,
@@ -2901,7 +2952,7 @@ def check_gameui_calls(
     named_ui_funcs: dict[str, str] = {}
 
     def _is_mutating_gameui(path: str) -> bool:
-        return path not in ("available", "status", "phone.is_open", "phone.screen_rect")
+        return path not in ("available", "generation", "status", "phone.is_open", "phone.screen_rect")
 
     for m in UI_CALLBACK_RE.finditer(masked_code):
         cb_name = f"vise.ui.{m.group('fn')}"

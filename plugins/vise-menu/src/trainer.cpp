@@ -1065,6 +1065,22 @@ void Trainer::log(vise_log_level_t level, const std::string& msg) const {
     }
 }
 
+void Trainer::invoke_extension_item(vise_menu_ext_handle_t handle, std::string label,
+                                    std::optional<bool> enabled) {
+    auto invoke = [this, reg = &extension_registry(), handle, label = std::move(label), enabled]() {
+        const bool sent = enabled.has_value() ? reg->invoke_toggle(handle, *enabled)
+                                              : reg->invoke_action(handle);
+        if (!sent)
+            notify("Could not send command for " + label);
+        else if (enabled.has_value())
+            notify(label + (*enabled ? " ON" : " OFF"));
+    };
+    if (inv_.ready())
+        enqueue(std::move(invoke));
+    else
+        invoke();
+}
+
 void Trainer::notify(std::string msg) {
     log(VISE_LOG_INFO, "[vise-menu] " + msg);
     std::function<void(std::string)> sink;
@@ -13722,29 +13738,14 @@ MenuPage Trainer::build_extensions_page() {
             if (item.kind == ExtItemKind::Toggle) {
                 MenuRow r = make_toggle(item_label, item_desc, item.toggle_state,
                     [this, h, item_label](bool enabled) {
-                        auto* reg_ptr = &extension_registry();
-                        if (inv_.ready()) {
-                            enqueue([reg_ptr, h, enabled]() {
-                                (void)reg_ptr->invoke_toggle(h, enabled);
-                            });
-                        } else {
-                            (void)reg_ptr->invoke_toggle(h, enabled);
-                        }
-                        notify(item_label + (enabled ? " ON" : " OFF"));
+                        invoke_extension_item(h, item_label, enabled);
                     });
                 r.right_text = (item.source == ExtSource::LuauJson) ? "Luau" : "Plugin";
                 p.rows.push_back(std::move(r));
             } else {
                 MenuRow r = make_action(item_label, item_desc,
-                    [this, h]() {
-                        auto* reg_ptr = &extension_registry();
-                        if (inv_.ready()) {
-                            enqueue([reg_ptr, h]() {
-                                (void)reg_ptr->invoke_action(h);
-                            });
-                        } else {
-                            (void)reg_ptr->invoke_action(h);
-                        }
+                    [this, h, item_label]() {
+                        invoke_extension_item(h, item_label);
                     });
                 r.right_text = (item.source == ExtSource::LuauJson) ? "Luau" : "Plugin";
                 p.rows.push_back(std::move(r));
@@ -13826,28 +13827,13 @@ MenuPage Trainer::build_extension_submenu_page(const std::string& page_id) {
         if (item.kind == ExtItemKind::Toggle) {
             MenuRow r = make_toggle(item_label, item_desc, item.toggle_state,
                 [this, h, item_label](bool enabled) {
-                    auto* reg_ptr = &extension_registry();
-                    if (inv_.ready()) {
-                        enqueue([reg_ptr, h, enabled]() {
-                            (void)reg_ptr->invoke_toggle(h, enabled);
-                        });
-                    } else {
-                        (void)reg_ptr->invoke_toggle(h, enabled);
-                    }
-                    notify(item_label + (enabled ? " ON" : " OFF"));
+                    invoke_extension_item(h, item_label, enabled);
                 });
             p.rows.push_back(std::move(r));
         } else {
             MenuRow r = make_action(item_label, item_desc,
-                [this, h]() {
-                    auto* reg_ptr = &extension_registry();
-                    if (inv_.ready()) {
-                        enqueue([reg_ptr, h]() {
-                            (void)reg_ptr->invoke_action(h);
-                        });
-                    } else {
-                        (void)reg_ptr->invoke_action(h);
-                    }
+                [this, h, item_label]() {
+                    invoke_extension_item(h, item_label);
                 });
             p.rows.push_back(std::move(r));
         }

@@ -247,6 +247,16 @@ if ($includeLuauBool) {
             IsPeX64    = $false
         })
     }
+    # Preserve the script-relative paths used by GameUI.picture_load and GameUI.sound.
+    foreach ($asset in @('game_ui_quadrants.png', 'game_ui_demo/icon.png', 'game_ui_demo/wallpaper.png',
+                         'game_ui_demo/wallpaper_blurred.png', 'game_ui_demo/click.wav')) {
+        $items.Add([PSCustomObject]@{
+            RelPath    = "scripts/examples/$asset"
+            SourcePath = Join-Path $examplesDir $asset
+            Bytes      = $null
+            IsPeX64    = $false
+        })
+    }
     # Pictures the UI kit examples show; they sit beside the examples, as the examples expect.
     $examplePicturesDir = Join-Path $examplesDir 'ui_kit_examples'
     if (Test-Path -LiteralPath $examplePicturesDir -PathType Container) {
@@ -334,6 +344,18 @@ if ($includeMnkBool) {
         Write-Warning "vise-mnk.asi not found at '$mnkPluginPath'; omitting from runner bundle."
     }
 }
+$items.Add([PSCustomObject]@{
+    RelPath    = 'tools/validate-luau-scripts.py'
+    SourcePath = Join-Path $RepoRoot 'scripts/validate-luau-scripts.py'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+$items.Add([PSCustomObject]@{
+    RelPath    = 'tools/ragetools-pr-patches.json'
+    SourcePath = Join-Path $RepoRoot 'docs/ragetools-pr-patches.json'
+    Bytes      = $null
+    IsPeX64    = $false
+})
 $items.Add([PSCustomObject]@{
     RelPath    = 'tools/vise-manage.py'
     SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.py'

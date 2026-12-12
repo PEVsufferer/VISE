@@ -16,11 +16,14 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 import zipfile
 import zlib
@@ -72,6 +75,7 @@ LUAU_MAX_STORAGE_BYTES_UPPER = 1024 * 1024
 LUAU_MAX_MODULE_NAME_BYTES = 128
 LUAU_MAX_MODULE_SEGMENT_BYTES = 64
 LUAU_MAX_MODULE_DEPTH = 4
+LUAU_MAX_REQUIRE_DEPTH = 16
 LUAU_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "max_scripts": (LUAU_MIN_SCRIPTS, LUAU_MAX_SCRIPTS_UPPER),
     "max_source_bytes": (LUAU_MIN_SOURCE_BYTES, LUAU_MAX_SOURCE_BYTES_UPPER),
@@ -130,8 +134,8 @@ WINDOWS_RESERVED_NAMES = frozenset(
 )
 
 MANIFEST_FILE_NAME = ".vise-manage-manifest.json"
-CMD_MANIFEST_FILE_NAME = ".vise-install-manifest.json"  # written by Install-VISE.cmd
 MANIFEST_SCHEMA = "vise.manage-manifest.v1"
+WINDOWS_INSTALL_RECORD = ".vise-install-manifest.json"
 
 PRIMARY_RUNNER_EXES: Tuple[str, ...] = (
     "larp.exe",
@@ -1521,6 +1525,13 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
     repo_root = Path(__file__).resolve().parent.parent
     entries: Dict[str, bytes] = {}
 
+    # An extracted release carries its own CLI. Never infer a bundle from an
+    # installed runner's tools directory, which may contain unrelated mods.
+    if Path(__file__).parent.name == "tools":
+        if (repo_root / "vise-bundle.json").is_file() and (repo_root / "SHA256SUMS.txt").is_file():
+            return load_bundle_from_dir(repo_root)
+        raise CliError("Pass --bundle or run the CLI from a freshly extracted runner bundle.")
+
     # 1. Prefer packaged runner bundle archive if present under build*/dist/
     dist_patterns = (
         ["VISE-Runner-Bundle-*-windows-x64.zip"]
@@ -1642,6 +1653,16 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
 
     if low.startswith("profiles/") and rel.count("/") == 1 and low.endswith(".json"):
         return True
+    if low in (
+        "scripts/examples/game_ui_quadrants.png",
+        "scripts/examples/game_ui_demo/icon.png",
+        "scripts/examples/game_ui_demo/wallpaper.png",
+        "scripts/examples/game_ui_demo/wallpaper_blurred.png",
+        "scripts/examples/game_ui_demo/click.wav",
+    ):
+        return True
+    if low.endswith(".png") and low.rpartition("/")[0] in ("scripts/lib", "scripts/examples/ui_kit_examples"):
+        return True
     if low.startswith("scripts/") and low.endswith(".luau") and "/.disabled/" not in low:
         return True
     return False
@@ -1670,59 +1691,197 @@ def _vise_ini_backup(target_dir: Path, data: Optional[bytes] = None) -> Path:
         counter += 1
 
 
-def _atomic_write(dest: Path, data: bytes) -> None:
-    """Write through a temp file in the same folder, so dest is never left half-written."""
-    tmp = dest.with_name(f".{dest.name}.vise-tmp-{os.getpid()}")
+def _verify_bundle_checksums(entries: Dict[str, bytes], platform: str) -> Optional[int]:
+    """Verify raw payloads before config normalization or destination remapping."""
+    name = next((key for key in entries if key.lower() == "sha256sums.txt"), None)
+    if name is None:
+        return None
+    checked = set()
     try:
-        with open(tmp, "xb") as fh:
+        lines = entries[name].decode("utf-8-sig").splitlines()
+    except UnicodeDecodeError as exc:
+        raise CliError(f"{name} must be UTF-8.") from exc
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
+        rel = normalize_archive_relpath(match[2]) if match else None
+        if not match or not rel or rel == name:
+            raise CliError(f"Invalid {name} entry on line {number}.")
+        if rel in checked:
+            raise CliError(f"Duplicate {name} entry for '{rel}'.")
+        if rel not in entries:
+            raise CliError(f"{name} references missing bundle file '{rel}'.")
+        if sha256_bytes(entries[rel]) != match[1].lower():
+            raise CliError(f"SHA-256 mismatch for '{rel}' in {name}.")
+        checked.add(rel)
+    for rel in entries:
+        if _is_installable_vise_file(rel, platform) and rel not in checked:
+            raise CliError(f"{name} has no checksum for '{rel}'.")
+    return len(checked)
+
+
+def _atomic_write(dest: Path, data: bytes, *, executable: bool = False) -> None:
+    """Replace only after the new contents and permissions are ready."""
+    fh = tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".vise-new-", delete=False)
+    tmp = Path(fh.name)
+    try:
+        with fh:
             fh.write(data)
-        if os.name != "nt" and dest.is_file():
-            shutil.copymode(dest, tmp)
+        if os.name != "nt":
+            if executable:
+                tmp.chmod(0o755)
+            elif dest.is_file():
+                shutil.copymode(dest, tmp)
         os.replace(tmp, dest)
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        tmp.unlink(missing_ok=True)
 
 
-def _read_installed_hashes(target_dir: Path) -> Dict[str, str]:
-    """path -> sha256 that the last install wrote; empty if there is no readable manifest.
+def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None:
+    """Snapshot changed files beside their destinations. Commit the manifest last."""
+    snapshots: Dict[Path, Optional[Path]] = {}
+    committed: List[Path] = []
+    interrupted = False
 
-    Install-VISE.cmd keeps its own manifest. Each installer removes the other's after
-    installing, so when both exist the newer one is the one that describes the files.
-    """
-    paths = [target_dir / name for name in (MANIFEST_FILE_NAME, CMD_MANIFEST_FILE_NAME)]
-    for path in sorted((p for p in paths if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-            if path.name == CMD_MANIFEST_FILE_NAME:
-                return {str(rel): str(sha).lower() for rel, sha in data["file_hashes"].items()}
-            return {str(e["path"]): str(e["sha256"]).lower() for e in data["files"]}
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    # Ctrl+C can arrive after os.replace succeeds but before the journal records it.
+    # Defer cancellation to file boundaries and let rollback finish uninterrupted.
+    def request_cancel(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    handle_interrupt = (threading.current_thread() is threading.main_thread()
+                        and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+    if handle_interrupt:
+        signal.signal(signal.SIGINT, request_cancel)
+    try:
+        for dest, _, _ in writes:
+            if interrupted:
+                raise CliError("cancelled by user")
+            ensure_safe_write_target(target, dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            snapshots[dest] = None
+            if dest.exists():
+                with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".vise-old-", delete=False) as fh:
+                    backup = Path(fh.name)
+                snapshots[dest] = backup
+                shutil.copy2(dest, backup)
+        for dest, payload, executable in writes:
+            if interrupted:
+                raise CliError("cancelled by user")
+            ensure_safe_write_target(target, dest)
+            _atomic_write(dest, payload, executable=executable)
+            committed.append(dest)
+        if interrupted:
+            raise CliError("cancelled by user")
+    except (OSError, CliError, KeyboardInterrupt) as exc:
+        failures = []
+        for dest in reversed(committed):
+            backup = snapshots[dest]
+            try:
+                ensure_safe_write_target(target, dest)
+                if backup is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, dest)
+            except (OSError, CliError) as error:
+                snapshots.pop(dest)  # Keep the recovery copy for manual restoration.
+                recovery = f"original saved at {backup}" if backup else "new file remains"
+                failures.append(f"{dest} ({recovery}): {error}")
+        status = "Rollback incomplete: " + "; ".join(failures) if failures else "No runtime changes retained."
+        reason = "cancelled by user" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        raise CliError(f"Install failed: {reason}. {status}") from exc
+    finally:
+        if handle_interrupt:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+        for backup in snapshots.values():
+            if backup is not None:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    print(f"Warning: could not remove snapshot {backup}: {cleanup_error}", file=sys.stderr)
+
+
+def _latest_install_record(target: Path, platform: str) -> Path:
+    """The CLI and the one-click installer each commit their own manifest last."""
+    cli = target / MANIFEST_FILE_NAME
+    if platform == "windows":
+        other = target / WINDOWS_INSTALL_RECORD
+        if other.is_file() and (not cli.is_file() or other.stat().st_mtime_ns > cli.stat().st_mtime_ns):
+            return other
+    return cli
+
+
+def _manifest_hashes(path: Path, platform: str) -> Tuple[Dict[str, str], List[str]]:
+    """Keep unambiguous records for upgrades, but never certify a partial manifest."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    one_click = path.name == WINDOWS_INSTALL_RECORD and platform == "windows"
+    schema = "vise.installer_manifest.v1" if one_click else MANIFEST_SCHEMA
+    if not isinstance(data, dict) or data.get("schema") != schema:
+        raise ValueError("unrecognized install manifest schema")
+    if one_click:
+        recorded = data.get("file_hashes")
+        if not isinstance(recorded, dict):
+            raise ValueError("missing one-click file hashes")
+        data = {"platform": "windows", "files": [
+            {"path": name, "sha256": digest} for name, digest in recorded.items()
+        ]}
+    if data.get("platform") != platform:
+        raise ValueError(f"install manifest does not describe a {platform} runner")
+    if not isinstance(data.get("files"), list) or not data["files"]:
+        raise ValueError("empty or missing 'files' list")
+
+    hashes: Dict[str, str] = {}
+    seen: Dict[str, str] = {}
+    errors: List[str] = []
+    for index, row in enumerate(data["files"], 1):
+        rel = row.get("path") if isinstance(row, dict) else None
+        extra = one_click and isinstance(rel, str) and re.fullmatch(
+            r"(?:tools/[^/]+\.(?:py|ps1|sh|json)|mods/(?:stream/)?README\.txt|plugins/\.disabled/[^/]+\.asi)",
+            rel, re.IGNORECASE,
+        )
+        if (not isinstance(rel, str) or normalize_archive_relpath(rel) != rel
+                or not (extra or _is_installable_vise_file(rel, platform))):
+            errors.append(f"invalid file path at entry {index}")
             continue
-    return {}
+        key = rel.lower() if platform == "windows" else rel
+        if key in seen:
+            errors.append(f"duplicate file '{rel}'")
+            hashes.pop(seen[key], None)
+            continue
+        seen[key] = rel
+        digest = row.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+            errors.append(f"invalid SHA-256 for '{rel}'")
+            continue
+        hashes[rel] = digest.lower()
+    core = "vise_core.dll" if platform == "windows" else "libvise_core.so"
+    if core not in hashes:
+        errors.append(f"missing valid core entry '{core}'")
+    return hashes, errors
 
 
 def _install_rel(target_dir: Path, rel: str) -> str:
-    """Where rel belongs: a plugin or script the user disabled is updated in .disabled/,
-    and the proxy of a toggled-off VISE is updated in xinput1_4.dll.off."""
-    if rel == "xinput1_4.dll" and (target_dir / f"{rel}.off").is_file() and not (target_dir / rel).exists():
-        return f"{rel}.off"
+    """Map logical manifest names to the current proxy, plugin or script location."""
+    if rel == "xinput1_4.dll" and not (target_dir / rel).exists():
+        if (target_dir / "xinput1_4.dll.off").is_file():
+            return "xinput1_4.dll.off"
     folder, _, name = rel.partition("/")
-    if folder in ("plugins", "scripts") and name and "/" not in name:
+    if folder.lower() in ("plugins", "scripts") and name and "/" not in name:
         disabled = f"{folder}/.disabled/{name}"
         if (target_dir / disabled).is_file() and not (target_dir / rel).exists():
             return disabled
     return rel
 
 
-def _pre_vise_backup_path(target_dir: Path, source: Path, data: bytes) -> Path:
+def _pre_vise_backup_path(target_dir: Path, source: Path, digest: str) -> Path:
     """<source>.pre-vise.bak[-N]: the first name that is free or already holds data."""
     base = source.with_name(f"{source.name}.pre-vise.bak")
     candidate = base
     counter = 2
     while True:
         ensure_safe_write_target(target_dir, candidate)
-        if not candidate.exists() or (candidate.is_file() and candidate.read_bytes() == data):
+        if not candidate.exists() or (candidate.is_file() and sha256_file(candidate) == digest):
             return candidate
         candidate = base.with_name(f"{base.name}-{counter}")
         counter += 1
@@ -1735,6 +1894,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     raw_entries = load_bundle_entries(args.bundle, detect_platform(args.platform, target_dir))
     platform = detect_platform(args.platform, target_dir, raw_entries.keys())
+
+    verified = _verify_bundle_checksums(raw_entries, platform)
 
     # Filter bundle strictly through VISE allowlist (never touch saves or unrelated files)
     selected: Dict[str, bytes] = {}
@@ -1799,7 +1960,9 @@ def cmd_install(args: argparse.Namespace) -> int:
         act = "update" if ini_dest.is_file() else "create"
         # ini_dest already passed ensure_safe_write_target: it is inside target_dir and not a symlink.
         current_ini = ini_dest.read_bytes() if ini_dest.is_file() else None
-        if current_ini is not None and current_ini != safe_ini_bytes:
+        if current_ini == safe_ini_bytes:
+            act = "unchanged"
+        elif current_ini is not None:
             ini_backup_bytes = current_ini
             ini_backup = _vise_ini_backup(target_dir)  # planned name; the real one is set on write
             ini_backup_action = {
@@ -1815,18 +1978,21 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "detail": "enable_overlay=false default enforced",
             }
         )
-        selected["vise.ini"] = safe_ini_bytes
+        if act != "unchanged":
+            selected["vise.ini"] = safe_ini_bytes
 
-    has_vise_markers = (
-        (target_dir / "vise_core.dll").is_file()
-        or (target_dir / MANIFEST_FILE_NAME).is_file()
-        or (target_dir / CMD_MANIFEST_FILE_NAME).is_file()
-        or (target_dir / ".vise-stage-manifest.json").is_file()
-    )
-    installed = _read_installed_hashes(target_dir)
+    unchanged = set()
+    manifest_path = ensure_safe_write_target(target_dir, target_dir / MANIFEST_FILE_NAME)
+    previous_record = ensure_safe_write_target(target_dir, _latest_install_record(target_dir, platform))
+    try:
+        installed, _ = _manifest_hashes(previous_record, platform)
+        if platform == "windows":
+            installed = {name.lower(): digest for name, digest in installed.items()}
+    except (OSError, ValueError, RecursionError):
+        installed = {}
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
-    backups: List[Tuple[Path, Path]] = []
+    backups: List[Tuple[Path, Path, str]] = []
 
     for rel, payload in sorted(selected.items()):
         if rel == "vise.ini":
@@ -1839,12 +2005,14 @@ def cmd_install(args: argparse.Namespace) -> int:
             continue
         current = sha256_file(dest)
         if current == sha256_bytes(payload):
+            unchanged.add(rel)
             actions.append({"action": "unchanged", "path": rel, "detail": f"already up to date{note}"})
             continue
         is_script = rel.lower().startswith("scripts/")
-        changed_since_install = rel in installed and current != installed[rel]
-        if is_script and changed_since_install:
-            kept[rel] = installed[rel]
+        previous = installed.get(rel.lower() if platform == "windows" else rel)
+        changed_since_install = previous is not None and current != previous
+        if is_script and previous is not None and changed_since_install:
+            kept[rel] = previous
             actions.append(
                 {
                     "action": "keep",
@@ -1853,32 +2021,57 @@ def cmd_install(args: argparse.Namespace) -> int:
                 }
             )
             continue
-        # A script of unknown origin, or an xinput1_4.dll VISE did not write, may be the user's only copy.
-        foreign_proxy = (
-            platform == "windows"
-            and rel == "xinput1_4.dll"
-            and (not has_vise_markers or changed_since_install)
-        )
-        if foreign_proxy or (is_script and rel not in installed):
-            backup = _pre_vise_backup_path(target_dir, dest, dest.read_bytes())
-            backups.append((dest, backup))
+        # Preserve local builds and same-named third-party plugins. The incoming
+        # binaries still upgrade together so the core and plugins stay compatible.
+        is_binary = rel in (core_name, "xinput1_4.dll") or rel.lower().startswith("plugins/")
+        if (is_binary and (previous is None or changed_since_install)) or (
+            is_script and previous is None
+        ):
+            backup = _pre_vise_backup_path(target_dir, dest, current)
+            backups.append((dest, backup, current))
             actions.append(
                 {"action": "backup", "path": rel, "detail": f"existing {dest.name} -> {backup.name}"}
             )
         actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes{note}"})
 
     # Validate manifest and standard subdir paths before any filesystem mutation (also catches in --dry-run)
-    manifest_path = ensure_safe_write_target(target_dir, target_dir / MANIFEST_FILE_NAME)
     standard_subdirs = [
         ensure_safe_write_target(target_dir, target_dir / sub)
         for sub in ("plugins", "profiles", "scripts")
     ]
 
+    writes: List[Tuple[Path, bytes, bool]] = []
+    manifest_files: List[Dict[str, str]] = []
+    for rel, payload in sorted(selected.items()):
+        digest = kept.get(rel) or sha256_bytes(payload)
+        manifest_files.append({"path": rel, "sha256": digest})
+        if rel in kept or rel in unchanged:
+            continue
+        dest = target_dir / destinations.get(rel, rel)
+        writes.append((dest, payload, platform == "linux" and rel.endswith(".so")))
+
+    manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
+    manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    if previous_record != manifest_path or not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
+        writes.append((manifest_path, manifest_bytes, False))
+
+    directories = set(standard_subdirs)
+    files = {dest for dest, _, _ in writes}
+    for dest in files:
+        if dest.exists() and not dest.is_file():
+            raise CliError(f"Expected a regular file at '{dest}'.")
+        parent = dest.parent
+        while parent != target_dir:
+            directories.add(parent)
+            parent = parent.parent
+    for directory in sorted(directories):
+        if directory in files or (directory.exists() and not directory.is_dir()):
+            raise CliError(f"Expected a directory at '{directory}'.")
+
     if not args.dry_run:
         if os.name == "nt":  # a running game keeps its DLLs open; find out before changing anything
-            for rel in sorted(selected):
-                dest = target_dir / destinations.get(rel, rel)
-                if rel not in kept and dest.is_file():
+            for dest, _, _ in writes:
+                if dest.is_file():
                     try:
                         with open(dest, "r+b"):
                             pass
@@ -1886,50 +2079,19 @@ def cmd_install(args: argparse.Namespace) -> int:
                         raise CliError(
                             f"Cannot write '{dest}': {exc.strerror}. Close the game and retry; nothing was changed."
                         ) from exc
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for source, backup in backups:
+        for directory in sorted(directories):
+            directory.mkdir(parents=True, exist_ok=True)
+        for source, backup, expected in backups:
+            ensure_safe_write_target(target_dir, backup)
             if not backup.exists():
-                shutil.copy2(source, backup)
+                with source.open("rb") as src, backup.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            if sha256_file(backup) != expected or sha256_file(source) != expected:
+                raise CliError(f"File changed while backing up '{source}'. Retry the install.")
         if ini_backup_bytes is not None:
             ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
-
-        manifest_files: List[Dict[str, str]] = []
-
-        def write_manifest() -> None:
-            manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
-            _atomic_write(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
-            (target_dir / CMD_MANIFEST_FILE_NAME).unlink(missing_ok=True)
-
-        try:
-            for rel, payload in sorted(selected.items()):
-                if rel in kept:
-                    manifest_files.append({"path": rel, "sha256": kept[rel]})
-                    continue
-                dest = ensure_safe_write_target(target_dir, target_dir / destinations.get(rel, rel))
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write(dest, payload)
-                if platform == "linux" and (rel == "libvise_core.so" or rel.endswith(".so")):
-                    try:
-                        os.chmod(dest, 0o755)
-                    except OSError:
-                        pass
-                manifest_files.append({"path": rel, "sha256": sha256_bytes(payload)})
-
-            # Ensure standard VISE subdirectories exist
-            for sub_path in standard_subdirs:
-                sub_path.mkdir(parents=True, exist_ok=True)
-
-            write_manifest()
-        except OSError as exc:
-            # Keep the manifest true to the disk, or the next upgrade takes VISE's own files for user edits.
-            done = {entry["path"] for entry in manifest_files}
-            manifest_files += [{"path": r, "sha256": h} for r, h in installed.items() if r not in done]
-            try:
-                write_manifest()
-            except OSError:
-                pass
-            raise CliError(f"Install stopped partway: {exc}. Close the game and retry.") from exc
+        _apply_install(target_dir, writes)
 
     result = {
         "schema": "vise.install.v1",
@@ -1937,6 +2099,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         "platform": platform,
         "dry_run": bool(args.dry_run),
         "actions": actions,
+        "verified_checksums": verified,
         "skipped_non_runtime_entries": skipped_unrecognized,
         "vise_ini_backup": str(ini_backup) if ini_backup is not None else None,
     }
@@ -1946,6 +2109,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     else:
         prefix = "[dry-run] " if args.dry_run else ""
         print(f"{prefix}VISE install ({platform}) -> {target_dir}")
+        if verified is not None:
+            print(f"Verified {verified} bundle SHA-256 checksums.")
+        else:
+            print("Bundle has no SHA256SUMS.txt. Checksums unavailable.")
         for act in actions:
             tag = act["action"].upper().ljust(9)
             detail = f" ({act['detail']})" if act.get("detail") else ""
@@ -2471,72 +2638,54 @@ def _extract_luau_require_calls(raw_bytes: bytes) -> List[Tuple[int, str]]:
     if text.startswith("\ufeff"):
         text = text[1:]
 
-    # Strip comments while preserving newlines so line numbers stay exact.
-    out_chars: List[str] = []
-    n = len(text)
+    # Match calls only at code positions. A quoted example or method named
+    # require is not a request to load a sandbox module.
+    pattern = re.compile(
+        r"""(?<![\w.:])require\s*(?:\(\s*["']([^"'\n]*)["']\s*\)|["']([^"'\n]*)["'])"""
+    )
+    positions: List[Tuple[int, int]] = []
+    code = list(text)
     i = 0
-    while i < n:
-        ch = text[i]
-        if ch == "-" and i + 1 < n and text[i + 1] == "-":
-            long_open = _match_long_bracket_open(text, i + 2)
-            if long_open is not None:
-                eq_count, body_start = long_open
-                close_tok = "]" + ("=" * eq_count) + "]"
-                close_pos = text.find(close_tok, body_start)
-                if close_pos == -1:
-                    out_chars.append("\n" * text[i:].count("\n"))
-                    break
-                seg = text[i : close_pos + len(close_tok)]
-                out_chars.append("\n" * seg.count("\n"))
-                i = close_pos + len(close_tok)
-                continue
-            nl = text.find("\n", i + 2)
-            if nl == -1:
+    line = 1
+    while i < len(text):
+        start = i
+        comment = text.startswith("--", i)
+        bracket = _match_long_bracket_open(text, i + 2 if comment else i)
+        if bracket is not None:
+            equals, body = bracket
+            close = "]" + "=" * equals + "]"
+            end = text.find(close, body)
+            if end < 0:
                 break
-            out_chars.append(" ")
-            i = nl
-            continue
-        if ch == "[":
-            long_open = _match_long_bracket_open(text, i)
-            if long_open is not None:
-                eq_count, body_start = long_open
-                close_tok = "]" + ("=" * eq_count) + "]"
-                close_pos = text.find(close_tok, body_start)
-                if close_pos == -1:
-                    out_chars.append(text[i:])
-                    break
-                out_chars.append(text[i : close_pos + len(close_tok)])
-                i = close_pos + len(close_tok)
-                continue
-        if ch in ('"', "'"):
-            quote = ch
-            start_i = i
+            i = end + len(close)
+        elif comment:
+            i = text.find("\n", i + 2)
+            if i < 0:
+                break
+        elif text[i] in ('"', "'", "`"):
+            quote = text[i]
             i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\":
+            while i < len(text):
+                if text[i] == "\\":
                     i += 2
-                    continue
-                if c == "\n":
-                    break
-                if c == quote:
+                elif text[i] == quote:
                     i += 1
                     break
-                i += 1
-            out_chars.append(text[start_i:i])
-            continue
-        out_chars.append(ch)
-        i += 1
-
-    stripped = "".join(out_chars)
+                else:
+                    i += 1
+        else:
+            if text.startswith("require", i):
+                positions.append((i, line))
+            i += 1
+        if comment:
+            code[start:i] = " " * (i - start)
+        line += text.count("\n", start, i)
+    stripped = "".join(code)
     calls: List[Tuple[int, str]] = []
-    pattern = re.compile(
-        r"""(?<!\.)\brequire\s*(?:\(\s*["']([^"'\n]*)["']\s*\)|["']([^"'\n]*)["'])"""
-    )
-    for match in pattern.finditer(stripped):
-        target = match.group(1) if match.group(1) is not None else match.group(2)
-        line_no = stripped.count("\n", 0, match.start()) + 1
-        calls.append((line_no, target))
+    for pos, line in positions:
+        match = pattern.match(stripped, pos)
+        if match:
+            calls.append((line, match[1] if match[1] is not None else match[2]))
     return calls
 
 
@@ -2621,6 +2770,45 @@ def _validate_luau_require_target(scripts_dir: Path, target: str) -> Optional[Di
     return None
 
 
+def _diagnose_luau_imports(
+    scripts_dir: Path, source: bytes, max_bytes: int,
+) -> List[Dict[str, Any]]:
+    """Follow literal imports once per script, matching the VM's per-script cache."""
+    errors: List[Dict[str, Any]] = []
+    visited = set()
+
+    def visit(raw: bytes, chain: List[str]) -> None:
+        for line, target in _extract_luau_require_calls(raw):
+            if target in visited:
+                continue
+            issue = _validate_luau_require_target(scripts_dir, target)
+            if issue is None and target in chain:
+                issue = {
+                    "reason": "circular require: " + " -> ".join(chain + [target]),
+                    "fix": "Move shared definitions to a module outside the cycle.",
+                }
+            if issue is None and len(chain) >= LUAU_MAX_REQUIRE_DEPTH:
+                issue = {
+                    "reason": f"require() nesting exceeds {LUAU_MAX_REQUIRE_DEPTH} modules",
+                    "fix": "Shorten the chain of nested imports.",
+                }
+            if issue is None:
+                visited_path = scripts_dir / "lib" / (target + ".luau")
+                try:
+                    with visited_path.open("rb") as stream:
+                        data = stream.read(max_bytes + 1)
+                    if len(data) <= max_bytes:
+                        visit(data, chain + [target])
+                except OSError as exc:
+                    issue = {"reason": str(exc), "fix": "Check the module's read permissions."}
+                visited.add(target)
+            if issue is not None:
+                errors.append({"line": line, "target": target, "chain": chain, **issue})
+
+    visit(source, [])
+    return errors
+
+
 def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYTES) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     pairs = [(scripts_dir, "enabled"), (scripts_dir / ".disabled", "disabled")]
@@ -2643,22 +2831,13 @@ def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYT
                 except OSError:
                     size = 0
                 broken_requires = []
-                if state == "enabled" and not is_sym:
+                if state == "enabled" and not is_sym and size <= max_source_bytes:
                     try:
-                        raw = entry.read_bytes()
+                        with entry.open("rb") as stream:
+                            raw = stream.read(max_source_bytes + 1)
                     except OSError:
                         raw = b""
-                    for req_line, req_target in _extract_luau_require_calls(raw):
-                        issue = _validate_luau_require_target(scripts_dir, req_target)
-                        if issue is not None:
-                            broken_requires.append(
-                                {
-                                    "line": req_line,
-                                    "target": req_target,
-                                    "reason": issue["reason"],
-                                    "fix": issue["fix"],
-                                }
-                            )
+                    broken_requires = _diagnose_luau_imports(scripts_dir, raw, max_source_bytes)
             results.append(
                 {
                     "name": entry.name,
@@ -2963,9 +3142,13 @@ def _scan_lib_modules(
                 safety_warnings.append("symlink rejected by vise-luau require() sandbox")
             else:
                 try:
-                    raw = entry.read_bytes()
-                    size_bytes = len(raw)
-                    syntax_errors, safety_warnings = _check_luau_module_syntax_and_safety(raw)
+                    size_bytes = entry.stat().st_size
+                    if size_bytes <= max_source_bytes:
+                        with entry.open("rb") as stream:
+                            raw = stream.read(max_source_bytes + 1)
+                        size_bytes = len(raw)
+                        if size_bytes <= max_source_bytes:
+                            syntax_errors, safety_warnings = _check_luau_module_syntax_and_safety(raw)
                 except OSError as exc:
                     syntax_errors.append(f"failed to read module: {exc}")
 
@@ -2981,7 +3164,7 @@ def _scan_lib_modules(
                     "is_symlink": entry_is_symlink,
                     "path_valid": path_valid,
                     "path_error": path_error,
-                    "syntax_ok": len(syntax_errors) == 0,
+                    "syntax_ok": not syntax_errors if size_bytes <= max_source_bytes else None,
                     "syntax_errors": syntax_errors,
                     "safety_warnings": safety_warnings,
                 }
@@ -3596,7 +3779,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             broken_reqs = s.get("broken_requires") or []
             if broken_reqs:
                 summary_parts = [
-                    f"line {r['line']}: require('{r['target']}') ({r['reason']})"
+                    (f"lib/{r['chain'][-1]}.luau " if r['chain'] else "")
+                    + f"line {r['line']}: require('{r['target']}') ({r['reason']})"
                     for r in broken_reqs[:5]
                 ]
                 extra = f" (+{len(broken_reqs) - 5} more)" if len(broken_reqs) > 5 else ""
@@ -3709,7 +3893,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "max_source_bytes in vise.ini (up to 1048576)."
                     ),
                 )
-            if not mod["syntax_ok"]:
+            if mod["syntax_errors"]:
                 add_check(
                     f"lib_module.{mod_id}.syntax",
                     "error",
@@ -3730,8 +3914,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 )
 
     # 5b. Install manifest SHA-256 verification (when present)
-    manifest_path = target_dir / MANIFEST_FILE_NAME
+    manifest_path = _latest_install_record(target_dir, platform)
     manifest_info: Dict[str, Any] = {
+        "source": manifest_path.name if manifest_path.is_file() else None,
         "present": manifest_path.is_file(),
         "checked": 0,
         "modified": [],
@@ -3739,48 +3924,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     }
     if manifest_path.is_file():
         try:
-            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("files"), list):
-                raise ValueError("missing 'files' list")
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            manifest_info["error"] = str(exc)
+            ensure_safe_write_target(target_dir, manifest_path)
+            hashes, problems = _manifest_hashes(manifest_path, platform)
+        except (OSError, ValueError, RecursionError, CliError) as exc:
+            hashes, problems = {}, [str(exc)]
+        if problems:
+            manifest_info["error"] = "; ".join(problems[:5])
             add_check(
                 "manifest.integrity",
                 "warn",
-                f"{MANIFEST_FILE_NAME} is unreadable or malformed: {exc}",
+                f"{manifest_path.name} is unreadable or malformed: {manifest_info['error']}",
                 "Re-run 'vise-manage install' to regenerate the install manifest.",
             )
-        else:
+        if hashes:
             missing_files: List[str] = []
             modified_files: List[str] = []
-            checked_files = 0
-            for entry in manifest_data["files"]:
-                if not isinstance(entry, dict):
-                    continue
-                rel = entry.get("path")
-                expected_sha = entry.get("sha256")
-                if not isinstance(rel, str) or not isinstance(expected_sha, str):
-                    continue
-                norm_rel = normalize_archive_relpath(rel)
-                if not norm_rel:
-                    modified_files.append(rel)
-                    continue
-                checked_files += 1
+            for norm_rel, expected_sha in hashes.items():
                 try:
-                    file_path = ensure_within_dir(target_dir, target_dir / norm_rel)
-                except CliError:
-                    modified_files.append(rel)
-                    continue
-                if not file_path.is_file():
-                    if norm_rel.lower() == "xinput1_4.dll" and (target_dir / "xinput1_4.dll.off").is_file():
-                        off_path = target_dir / "xinput1_4.dll.off"
-                        if sha256_file(off_path).lower() != expected_sha.lower():
-                            modified_files.append(norm_rel)
-                    else:
+                    actual_rel = _install_rel(target_dir, norm_rel)
+                    file_path = ensure_safe_write_target(target_dir, target_dir / actual_rel)
+                    if not file_path.is_file():
                         missing_files.append(norm_rel)
-                elif sha256_file(file_path).lower() != expected_sha.lower():
+                    elif sha256_file(file_path) != expected_sha:
+                        modified_files.append(norm_rel)
+                except (CliError, OSError):
                     modified_files.append(norm_rel)
-            manifest_info["checked"] = checked_files
+            manifest_info["checked"] = len(hashes)
             manifest_info["missing"] = missing_files
             manifest_info["modified"] = modified_files
             if missing_files:
@@ -3797,11 +3966,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     f"Install manifest reports {len(modified_files)} modified file(s): {', '.join(modified_files)}",
                     "Verify intentional edits. To restore a file, delete it and re-run 'vise-manage install'.",
                 )
-            if not missing_files and not modified_files:
+            if not problems and not missing_files and not modified_files:
                 add_check(
                     "manifest.integrity",
                     "ok",
-                    f"Install manifest verified ({checked_files} file(s) match SHA-256)",
+                    f"Install manifest verified ({len(hashes)} file(s) match SHA-256)",
                 )
 
     # 5c. mods/ Layer 1 loose overrides & mods/stream/ Layer 2 streaming assets
@@ -4351,6 +4520,11 @@ def discover_repo_root(repo_arg: Optional[str] = None) -> Path:
     return candidates[0]
 
 
+def _abi_patches_path(root: Path) -> Path:
+    source = root / "docs" / "ragetools-pr-patches.json"
+    return source if source.is_file() else root / "tools" / source.name
+
+
 def _normalize_hex_str(raw: str) -> str:
     s = raw.strip().lower()
     if s.startswith("0x"):
@@ -4521,7 +4695,7 @@ def perform_lookup(
             datasets_loaded,
             datasets_missing,
         )
-        patches_path = root / "docs" / "ragetools-pr-patches.json"
+        patches_path = _abi_patches_path(root)
         patches_by_hash: Dict[str, Dict[str, Any]] = {}
         if patches_path.is_file():
             try:
@@ -4530,7 +4704,7 @@ def perform_lookup(
                     ph = str(patch.get("hash", "")).strip().upper()
                     if ph:
                         patches_by_hash[ph] = patch
-                datasets_loaded.append("docs/ragetools-pr-patches.json")
+                datasets_loaded.append(patches_path.relative_to(root).as_posix())
             except (OSError, json.JSONDecodeError):
                 pass
 
@@ -5243,7 +5417,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.repo:
         repo_root = discover_repo_root(args.repo)
         cmd.extend(["--natives", str(repo_root / "profiles" / "natives.1.0.2.1.json")])
-        cmd.extend(["--patches", str(repo_root / "docs" / "ragetools-pr-patches.json")])
+        cmd.extend(["--patches", str(_abi_patches_path(repo_root))])
     if args.strict:
         cmd.append("--strict")
     if args.check:
@@ -6324,7 +6498,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except CliError as exc:
+    except (CliError, OSError) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"error": str(exc)}))
         else:

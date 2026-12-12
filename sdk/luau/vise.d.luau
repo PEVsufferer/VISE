@@ -13,7 +13,8 @@ type ViseHandle = string
 -- Common VISE ABI 1.1 native marshaling signatures ('<args>-><rets>').
 -- Slot tokens: i32, u32, b/bool, f32, i64, u64, h/handle, v3/vec3,
 -- str/string (text: a Luau string as an argument; a string, or nil, as a return);
--- arguments only: buf/buffer (a non-empty Luau buffer, passed as the address of its bytes).
+-- arguments only: buf/buffer (a non-empty Luau buffer, passed as the address of its bytes),
+-- sbuf (the same, for a script struct: the address is 8 bytes past a 16-byte boundary).
 type ViseNativeSignature =
     | "->"
     | "->b"
@@ -7128,12 +7129,15 @@ type ViseBuiltinNativeName =
     | "VISE::_SET_INTERACTION_PROMPT_TEXT"
     | "VISE::_SET_TEXT_LABEL"
     | "VISE::_CLEAR_TEXT_LABEL"
+    | "VISE::_GET_TEXT_LABEL"
     | "VISE::_ADD_TEXT_MESSAGE"
     | "VISE::_LOAD_OUTFIT_COLLECTION"
     | "VISE::_CREATE_VEHICLE"
     | "VISE::_CREATE_PED"
     | "VISE::_SHOW_OBJECTIVE"
     | "VISE::_CLEAR_OBJECTIVE"
+    | "VISE::_START_GPS_ROUTE"
+    | "VISE::_ADD_CASH"
 
 -- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
 -- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').
@@ -7305,11 +7309,11 @@ type ViseStorageApi = {
 }
 
 type ViseMenuApi = {
-    -- Atomically writes a validated JSON menu definition (<= 32 KiB) to
+    -- Replaces pages for this script (staged during init). Combined menus (<= 32 KiB) go to
     -- %LOCALAPPDATA%\VISE\custom_menu.json (Windows) or $TMPDIR/VISE/custom_menu.json (Linux) for vise-menu's Extensions bridge.
     sync: (json_str: string) -> boolean,
     -- Polls %LOCALAPPDATA%\VISE\custom_menu_cmd.json (Windows) or $TMPDIR/VISE/custom_menu_cmd.json (Linux, <= 32 KiB) for the latest
-    -- command dispatched by vise-menu, or returns nil when absent/unreadable.
+    -- command or nil. Live publishers receive commands only for their own pages.
     poll_cmd: () -> string?,
 }
 
@@ -7529,8 +7533,10 @@ type ViseGameUiAtlas = {
 }
 
 type ViseGameUiPhoneApi = {
-    app_add: (id: string, label: string?, icon_key: ViseGameUiKey?) -> (number | boolean, string?),
+    app_add: (id: string, label: string?, icon_key: ViseGameUiKey?, stock_id: number?) -> (number | boolean, string?),
     app_remove: (id: number) -> (boolean, string?),
+    app_poll: (id: number) -> (number | boolean, string?),
+    app_lock: (id: number, locked: boolean) -> (boolean, string?),
     reminder_add: (title: string, body: string?) -> (number | boolean, string?),
     message_send: (thread: string, body: string) -> (number | boolean, string?),
     feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
@@ -7564,6 +7570,8 @@ type ViseGameUiRadioApi = {
 
 -- Native Game UI bridge (present when host integrates vise::gameui).
 type ViseGameUiApi = {
+    -- Changes when the host binds a different native table or clears the bridge.
+    generation: () -> number,
     available: () -> boolean,
     status: () -> string,
     notice: (kind: ViseGameUiNoticeKind, title: string?, body: string?, picture_key: ViseGameUiKey?, seconds: number?, answers: { string }?) -> (number | boolean, string?),
@@ -7576,19 +7584,25 @@ type ViseGameUiApi = {
     group: (heading: string?, choices: { string }) -> (number | boolean, string?),
     group_poll: (id: number) -> (number | boolean, string?),
     group_close: (id: number) -> (boolean, string?),
-    page: (title: string?, body: string?, buttons: { string }?, priority: number?, background: number?) -> (string | boolean, string?),
-    page_update: (handle: ViseGameUiKey, title: string?, body: string?, buttons: { string }?) -> (boolean, string?),
+    page: (title: string, body: string, buttons: { string }, priority: number?, background: number?) -> (string | boolean, string?),
+    page_update: (handle: ViseGameUiKey, title: string?, body: string) -> (boolean, string?),
     page_poll: (handle: ViseGameUiKey) -> (number | boolean, string?),
     page_close: (handle: ViseGameUiKey) -> (boolean, string?),
     picture_load: (path: string, name: string?) -> (string | boolean, string?),
     picture_release: (key: ViseGameUiKey) -> (boolean, string?),
-    picture_bind: (key: ViseGameUiKey, dict: string?, tex: string?) -> (boolean, string?),
+    picture_bind: (asset_key: ViseGameUiKey, picture_key: ViseGameUiKey?) -> (boolean, string?),
+    mission_flag: () -> (boolean?, string?),
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
     game_atlas: () -> (ViseGameUiAtlas?, string?),
     -- Ask the game to load one of its own texture sets: true once loaded, false while loading.
     texture_set: (key: ViseGameUiKey) -> (boolean?, string?),
     texture_set_release: (key: ViseGameUiKey) -> (boolean, string?),
+    -- Accepting a custom row in the native Phone app queues its contact ID.
+    -- Poll returns 0 when there is no selection to consume.
+    phone_contact_add: (name: string, subtitle: string?, picture_key: ViseGameUiKey?, id: number?) -> (number | boolean, string?),
+    phone_contact_remove: (id: number) -> (boolean, string?),
+    phone_contact_poll: (id: number) -> (number | boolean, string?),
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,
