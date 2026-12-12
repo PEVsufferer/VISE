@@ -3082,6 +3082,43 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue((target / "xinput1_4.dll").is_file())
 
+    @unittest.skipUnless(os.name == "nt", "only Windows locks a file another process holds open")
+    def test_install_changes_nothing_when_a_target_is_locked(self) -> None:
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            before = {p: p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+            create_file = ctypes.windll.kernel32.CreateFileW
+            create_file.restype = ctypes.c_void_p
+            # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING: what a loaded DLL looks like to us.
+            # The plugin changes between versions; unchanged files are skipped and never opened for writing.
+            handle = create_file(str(target / "plugins" / "vise-menu.asi"), 0x80000000, 1, None, 3, 0x80, None)
+            self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+            try:
+                with self.assertRaises(AssertionError) as caught:
+                    self._install_version(root, target, "2")
+            finally:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+            self.assertIn("Close the game", str(caught.exception))
+            self.assertNotIn("Traceback", str(caught.exception))
+            self.assertEqual({p: p.read_bytes() for p in target.rglob("*") if p.is_file()}, before)
+
+    def test_install_without_a_bundle_lists_the_folders_searched(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "profiles").mkdir()
+            (repo / "profiles" / "1.0.2.1.json").write_text("{}")
+            with patch.object(mod, "__file__", str(repo / "scripts" / "vise-manage.py")):
+                with self.assertRaises(mod.CliError) as caught:
+                    mod.discover_default_bundle("windows")
+            self.assertIn(str((repo / "build").resolve()), str(caught.exception))
+            self.assertIn("--bundle", str(caught.exception))
+
     def _load_manager(self):
         spec = importlib.util.spec_from_file_location("vise_manage_test", str(CLI_PATH))
         assert spec is not None and spec.loader is not None

@@ -1597,6 +1597,14 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                     break
             break
 
+    if ("vise_core.dll" if platform == "windows" else "libvise_core.so") not in entries:
+        names = ("build", "build/luau-x64", "build-release") if platform == "windows" else ("build-linux", "build")
+        raise CliError(
+            f"No --bundle provided and no {platform} VISE build or runner bundle archive was found under: "
+            + ", ".join(str(repo_root / n) for n in names)
+            + ". Build VISE first or pass --bundle <dir_or_zip_or_tar.gz>."
+        )
+
     # Always pull profiles from repo if present
     profiles_dir = repo_root / "profiles"
     if profiles_dir.is_dir():
@@ -1605,11 +1613,6 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
             if p.is_file():
                 entries[f"profiles/{prof_name}"] = p.read_bytes()
 
-    if not entries:
-        raise CliError(
-            "No --bundle provided and no local VISE build or runner bundle archive was found. "
-            "Pass --bundle <dir_or_zip_or_tar.gz>."
-        )
     return entries
 
 
@@ -2066,6 +2069,16 @@ def cmd_install(args: argparse.Namespace) -> int:
             raise CliError(f"Expected a directory at '{directory}'.")
 
     if not args.dry_run:
+        if os.name == "nt":  # a running game keeps its DLLs open; find out before changing anything
+            for dest, _, _ in writes:
+                if dest.is_file():
+                    try:
+                        with open(dest, "r+b"):
+                            pass
+                    except OSError as exc:
+                        raise CliError(
+                            f"Cannot write '{dest}': {exc.strerror}. Close the game and retry; nothing was changed."
+                        ) from exc
         for directory in sorted(directories):
             directory.mkdir(parents=True, exist_ok=True)
         for source, backup, expected in backups:
