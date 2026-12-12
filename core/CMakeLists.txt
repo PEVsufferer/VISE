@@ -11,6 +11,7 @@ add_library(vise_offline_core STATIC
     src/game_watchdog.cpp
     src/gps_route.cpp
     src/cash.cpp
+    src/save_blob.cpp
     src/hud_hint.cpp
     src/hook_memory.cpp
     src/interaction_text.cpp

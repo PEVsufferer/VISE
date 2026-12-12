@@ -1171,3 +1171,39 @@ end)
 - It returns -1 when the bucket or the player's inventory is not there (for example while a save loads).
 - The money on the HUD, the map and the wheel menu is the HUD script's own copy of the wallet and bank totals. After a booking VISE puts the new totals there too, when the display still shows the totals from before it; otherwise the display catches up at the game's next own booking or save load.
 - Registered only on build `1.0.2.1`, after the inventory code it calls is checked byte for byte; else absent. Check `vise.native.resolve("VISE::_ADD_CASH")`.
+
+## Data in the Player's Saves
+
+`vise.storage` keeps one file for every playthrough. Data that belongs to one playthrough, such as a career's totals, goes into the player's story saves instead: `vise.gameui.save_get` and `save_set` keep up to 4096 bytes under a name of your own in every story save the player makes, and give them back when that save loads.
+
+```luau
+local NAME = "My Mod Stats" -- your own name, 1 to 64 printable ASCII characters
+local seen = -1
+local stats = { trips = 0 }
+
+local function encode(t) return tostring(t.trips) end
+local function decode(s) return { trips = tonumber(s) or 0 } end
+
+vise.on_tick(function()
+    local gen, payload = vise.gameui.save_get(NAME)
+    if type(gen) ~= "number" then return end -- false, reason: not available
+    if gen ~= seen then
+        -- a story save was loaded (or this is the first look): take its data
+        seen = gen
+        stats = if payload ~= nil then decode(payload) else { trips = 0 }
+    end
+end)
+
+local function add_trip()
+    stats.trips += 1
+    -- false, "not_found" when a load came between: the loaded data wins
+    vise.gameui.save_set(NAME, seen, encode(stats))
+end
+```
+
+- The generation starts at 0 and goes up each time the player loads a story save. `save_set` takes effect only while the generation you pass is current, so data from before a load never overwrites the loaded save's.
+- The payload you set goes into every story save the player makes from then on, autosaves included. A loaded save without your name gives nil, and the next save then holds none of it either until you set it.
+- Ask for your name early (`save_get` on your first tick): a name first asked for after a load is read only from the next load on. Until then, and when its read failed at a load, `save_get` returns `generation, nil, "not_read"` (the nil does not mean the save has none) and `save_set` answers `false, "not_found"`. While the game reads a story save `save_set` answers `false, "not_found"` too.
+- Call `save_set` from a tick: it raises while the script loads (top-level code and module initializers), so a reload that is rejected cannot change a save.
+- A blob VISE cannot read at a load (a read error, not a save without it) leaves your name unknown for that load, like a name asked for late: the save keeps that blob untouched. A blob write that fails leaves the save with the blob it had; the game's own save goes on, and VISE logs a warning.
+- At most 16 names, 4096 bytes each. The game ignores and keeps blobs it does not know. Windows only; elsewhere both answer `false, "game ui bridge unavailable"` or `"unavailable"`.

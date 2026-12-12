@@ -1205,6 +1205,8 @@ private:
     static int gameui_page_update(lua_State*);
     static int gameui_page_poll(lua_State*);
     static int gameui_mission_flag(lua_State*);
+    static int gameui_save_get(lua_State*);
+    static int gameui_save_set(lua_State*);
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
     static int gameui_phone_app_poll(lua_State*);
@@ -1709,6 +1711,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "phone_contact_remove");
     lua_pushcfunction(vm, gameui_phone_contact_poll, "vise.gameui.phone_contact_poll");
     lua_setfield(vm, -2, "phone_contact_poll");
+    lua_pushcfunction(vm, gameui_save_get, "vise.gameui.save_get");
+    lua_setfield(vm, -2, "save_get");
+    lua_pushcfunction(vm, gameui_save_set, "vise.gameui.save_set");
+    lua_setfield(vm, -2, "save_set");
 
     lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
@@ -5708,6 +5714,81 @@ int Script::gameui_mission_flag(lua_State* vm)
     }
     lua_pushboolean(vm, on != 0);
     return 1;
+}
+
+namespace {
+
+// The bridge takes the name NUL-terminated: one with a NUL inside would reach
+// it cut short, as another name.
+const char* check_save_name(lua_State* vm)
+{
+    std::size_t length = 0u;
+    const char* name = luaL_checklstring(vm, 1, &length);
+    if (std::strlen(name) != length)
+        luaL_argerror(vm, 1, "a save name holds no NUL");
+    return name;
+}
+
+} // namespace
+
+// vise.gameui.save_get(name) -> generation, payload (nil when the loaded
+// save had none of that name), plus "not_read" when the name was not read at
+// this load (the nil says nothing then); or false and why.
+int Script::gameui_save_get(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, save_data_get),
+                           sizeof(bridge->save_data_get)) ||
+        !bridge->save_data_get)
+        return push_gameui_unavailable(vm);
+    const char* name = check_save_name(vm);
+    char buffer[4096];
+    uint64_t generation = 0u;
+    uint32_t size = 0u;
+    int32_t present = 0;
+    const vise_status_t status = bridge->save_data_get(bridge->ctx, name, &generation, buffer,
+                                                       sizeof(buffer), &size, &present);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    lua_pushnumber(vm, static_cast<double>(generation));
+    if (present < 0) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, "not_read");
+        return 3;
+    }
+    if (present)
+        lua_pushlstring(vm, buffer, size);
+    else
+        lua_pushnil(vm);
+    return 2;
+}
+
+// vise.gameui.save_set(name, generation, payload) -> true, or false and why
+// ("not_found": a load came between, or the name was not read at it).
+int Script::gameui_save_set(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, save_data_set),
+                           sizeof(bridge->save_data_set)) ||
+        !bridge->save_data_set)
+        return push_gameui_unavailable(vm);
+    const char* name = check_save_name(vm);
+    // A rejected reload keeps the old script running; a payload set by its
+    // failed candidate would still go into the next save.
+    if (script(vm).loading_)
+        luaL_errorL(vm, "vise.gameui.save_set is not available while the script loads; call it from a tick");
+    const double generation = luaL_checknumber(vm, 2);
+    if (!std::isfinite(generation) || generation < 0.0 || generation > 9007199254740992.0 ||
+        generation != std::floor(generation))
+        luaL_argerror(vm, 2, "expected a generation from save_get");
+    std::size_t size = 0u;
+    const char* data = luaL_checklstring(vm, 3, &size);
+    if (size > 4096u)
+        luaL_argerror(vm, 3, "at most 4096 bytes");
+    return push_gameui_ok(vm, bridge->save_data_set(bridge->ctx, name, static_cast<uint64_t>(generation),
+                                                    data, static_cast<uint32_t>(size)));
 }
 
 int Script::gameui_picture_bind(lua_State* vm)

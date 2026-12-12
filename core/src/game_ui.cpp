@@ -1,6 +1,7 @@
 #include <vise/game_ui_runtime.hpp>
 
 #include <vise/fault_guard.hpp>
+#include <vise/save_blob.hpp>
 
 #include <algorithm>
 #include <array>
@@ -6123,6 +6124,65 @@ void phone_contact_peek_checked(void* user)
     report(runtime, line);
 }
 
+vise_status_t save_blob_status(SaveBlobStatus status) noexcept
+{
+    switch (status) {
+    case SaveBlobStatus::ok:
+        return VISE_OK;
+    case SaveBlobStatus::bad_name:
+    case SaveBlobStatus::too_large:
+        return VISE_ERR_INVALID_ARG;
+    case SaveBlobStatus::too_many:
+        return VISE_ERR_OUT_OF_MEMORY;
+    case SaveBlobStatus::stale:
+        return VISE_ERR_NOT_FOUND;
+    }
+    return VISE_ERR_INTERNAL;
+}
+
+vise_status_t VISE_CALL api_save_data_get(void* ctx, const char* name, uint64_t* out_generation,
+                                          char* buffer, uint32_t capacity, uint32_t* out_size,
+                                          int32_t* out_present) noexcept
+{
+    if (!ctx || !name || !out_generation || !out_size || !out_present || (!buffer && capacity != 0u))
+        return VISE_ERR_INVALID_ARG;
+    if (!save_blob_installed())
+        return VISE_ERR_UNAVAILABLE;
+    try {
+        std::string data;
+        bool present = false;
+        bool known = false;
+        uint64_t generation = 0u;
+        const SaveBlobStatus status = save_blob_current(name, generation, data, present, known);
+        if (status != SaveBlobStatus::ok)
+            return save_blob_status(status);
+        *out_generation = generation;
+        *out_size = static_cast<uint32_t>(data.size());
+        *out_present = !known ? -1 : (present ? 1 : 0);
+        if (data.size() > capacity)
+            return VISE_ERR_OUT_OF_MEMORY;
+        if (!data.empty())
+            std::memcpy(buffer, data.data(), data.size());
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
+
+vise_status_t VISE_CALL api_save_data_set(void* ctx, const char* name, uint64_t generation,
+                                          const char* data, uint32_t size) noexcept
+{
+    if (!ctx || !name || (!data && size != 0u) || size > save_blob_max_bytes)
+        return VISE_ERR_INVALID_ARG;
+    if (!save_blob_installed())
+        return VISE_ERR_UNAVAILABLE;
+    try {
+        return save_blob_status(save_blob_set(name, generation, data, size));
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Table entry points. Unimplemented surfaces answer VISE_ERR_NOT_SUPPORTED
 // with their API shape in place, so a script can rely on the table existing.
@@ -9637,6 +9697,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.page_poll = &api_page_poll;
     api.phone_app_add = &api_phone_app_add;
     api.phone_app_remove = &api_phone_app_remove;
+    api.save_data_get = &api_save_data_get;
+    api.save_data_set = &api_save_data_set;
     api.phone_reminder_add = &api_phone_reminder_add;
     api.phone_message_send = &api_phone_message_send;
     api.phone_feed_post = &api_phone_feed_post;

@@ -4,6 +4,7 @@
 #include <vise/fault_guard.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/game_watchdog.hpp>
+#include <vise/save_blob.hpp>
 #include <vise/hud_hint.hpp>
 #include <vise/interaction_text.hpp>
 #include <vise/outfit_collections.hpp>
@@ -3454,6 +3455,16 @@ private:
                                                refused);
                     }
                 }
+            }
+
+            if (const char* refused = vise::core::install_save_blob(
+                    matched_base,
+                    [](bool warn, const char* line) {
+                        log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                    })) {
+                log(VISE_LOG_WARN, std::string("save blob not installed: ") + refused);
+            } else {
+                log(VISE_LOG_INFO, "save blob installed (story saves carry the scripts' blobs)");
             }
 
             // VISE::_SHOW_HINT, the game's own hint box: offered only when the

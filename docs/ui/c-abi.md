@@ -62,7 +62,8 @@ The struct only grows at its end. The newest entries, after `picture_bind`, are 
 (the UI kit's atlas of the game's own font and button icons) and `texture_set_request` /
 `texture_set_release` (the game's own texture sets); [pictures.md](pictures.md) describes them.
 `mission_flag_get` follows `phone_app_poll` and reads the flag `MISC::SET_MISSION_FLAG` sets.
-`phone_app_add_clone` and `phone_app_lock` are the final entries. See [phone.md](phone.md).
+`phone_app_add_clone` and `phone_app_lock` follow it (see [phone.md](phone.md)); `save_data_get` and
+`save_data_set` (script data in the story saves) are the final entries.
 
 Notice kinds: `VISE_GAMEUI_NOTICE_TIP/TOAST/BANNER/BIG/CARD/CHOICE`. `picture_key` is an asset key
 already present in the title's picture store (0 = none); only banner and card use it. `seconds <= 0`
