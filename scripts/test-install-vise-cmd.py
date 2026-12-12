@@ -3,14 +3,21 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 INSTALLER = Path(__file__).resolve().parent / "Install-VISE.cmd"
+MANAGE = INSTALLER.with_name("vise-manage.py")
+
+_spec = importlib.util.spec_from_file_location("test_vise_manage", MANAGE.with_name("test-vise-manage.py"))
+_manage_tests = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_manage_tests)
 
 
 @unittest.skipUnless(os.name == "nt", "Install-VISE.cmd runs only on Windows")
@@ -55,6 +62,46 @@ class InstallViseCmdTests(unittest.TestCase):
     def install(self, version: str) -> str:
         self.make_bundle(version)
         return self.run_installer("/install")
+
+    def install_with_manage(self, version: str) -> None:
+        self.make_bundle(version)
+        for rel in ("xinput1_4.dll", "vise_core.dll", "plugins/vise-menu.asi"):
+            # vise-manage rejects a binary that is not a PE64 image
+            (self.bundle / rel).write_bytes(_manage_tests.build_minimal_pe64([f"v{version}"]))
+        res = subprocess.run(
+            [sys.executable, str(MANAGE), "install", "--platform", "windows",
+             "--target", str(self.runner), "--bundle", str(self.bundle)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def assert_upgraded_cleanly(self, version: str) -> None:
+        self.assertEqual(self.read("scripts/mymod.luau"), f"-- mymod {version}")
+        self.assertEqual(self.read("scripts/lib/util.luau"), f"-- util {version}")
+        self.assertEqual(sorted(p.name for p in self.runner.rglob("*.pre-vise.bak*")), [])
+
+    def test_vise_manage_upgrade_between_two_cmd_installs(self) -> None:
+        self.install("1")
+        self.install_with_manage("2")
+        self.assert_upgraded_cleanly("2")
+        self.install("3")
+        self.assert_upgraded_cleanly("3")
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.assertFalse(self.exists("scripts/mymod.luau"))
+
+    def test_cmd_upgrade_between_two_vise_manage_installs(self) -> None:
+        self.install_with_manage("1")
+        self.install("2")
+        self.assert_upgraded_cleanly("2")
+        self.install_with_manage("3")
+        self.assert_upgraded_cleanly("3")
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.assertFalse(self.exists("scripts/mymod.luau"))
+        self.assertFalse(self.exists(".vise-manage-manifest.json"))
 
     def read(self, rel: str) -> str:
         return (self.runner / rel).read_text()

@@ -202,7 +202,7 @@ If a launcher passes a top-level runner or launcher folder instead of the exact 
 - Keeps scripts you edited, on upgrade and on `/uninstall`. A script that differs from the bundle and has no install record is copied to `<name>.pre-vise.bak` before an upgrade replaces it.
 - Leaves plugins and scripts in `.disabled/` disabled, and updates them there.
 - Preserves `vise.ini`, `plugins/vise-menu-settings.json`, `plugins/vise-mnk.ini`, custom mods, and custom scripts.
-- Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`, with a SHA-256 per installed file in `file_hashes`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
+- Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`, with a SHA-256 per installed file in `file_hashes`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty. It reads `.vise-manage-manifest.json` the same way: each installer takes over the other's record and removes it, so upgrading with one after the other keeps working.
 
 For read-only health checks, plugin/script inventories, and log diagnostics in JSON, launchers can also invoke `tools/vise-manage.py doctor --target "<dir>" --json` (see [`docs/installer-cli.md`](installer-cli.md)).
 

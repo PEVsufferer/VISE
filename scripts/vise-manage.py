@@ -130,6 +130,7 @@ WINDOWS_RESERVED_NAMES = frozenset(
 )
 
 MANIFEST_FILE_NAME = ".vise-manage-manifest.json"
+CMD_MANIFEST_FILE_NAME = ".vise-install-manifest.json"  # written by Install-VISE.cmd
 MANIFEST_SCHEMA = "vise.manage-manifest.v1"
 
 PRIMARY_RUNNER_EXES: Tuple[str, ...] = (
@@ -1683,13 +1684,22 @@ def _atomic_write(dest: Path, data: bytes) -> None:
             tmp.unlink()
 
 
-def _read_installed_hashes(manifest_path: Path) -> Dict[str, str]:
-    """path -> sha256 that the previous install wrote; empty if there is no readable manifest."""
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return {str(e["path"]): str(e["sha256"]).lower() for e in data["files"]}
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
+def _read_installed_hashes(target_dir: Path) -> Dict[str, str]:
+    """path -> sha256 that the last install wrote; empty if there is no readable manifest.
+
+    Install-VISE.cmd keeps its own manifest. Each installer removes the other's after
+    installing, so when both exist the newer one is the one that describes the files.
+    """
+    paths = [target_dir / name for name in (MANIFEST_FILE_NAME, CMD_MANIFEST_FILE_NAME)]
+    for path in sorted((p for p in paths if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if path.name == CMD_MANIFEST_FILE_NAME:
+                return {str(rel): str(sha).lower() for rel, sha in data["file_hashes"].items()}
+            return {str(e["path"]): str(e["sha256"]).lower() for e in data["files"]}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return {}
 
 
 def _install_rel(target_dir: Path, rel: str) -> str:
@@ -1810,9 +1820,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     has_vise_markers = (
         (target_dir / "vise_core.dll").is_file()
         or (target_dir / MANIFEST_FILE_NAME).is_file()
+        or (target_dir / CMD_MANIFEST_FILE_NAME).is_file()
         or (target_dir / ".vise-stage-manifest.json").is_file()
     )
-    installed = _read_installed_hashes(target_dir / MANIFEST_FILE_NAME)
+    installed = _read_installed_hashes(target_dir)
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
     backups: List[Tuple[Path, Path]] = []
@@ -1888,6 +1899,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         def write_manifest() -> None:
             manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
             _atomic_write(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+            (target_dir / CMD_MANIFEST_FILE_NAME).unlink(missing_ok=True)
 
         try:
             for rel, payload in sorted(selected.items()):
