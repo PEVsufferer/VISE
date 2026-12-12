@@ -1634,6 +1634,16 @@ void test_plugin_menu_registry() {
     const auto luau_items2 = reg.snapshot_items("luau_demo");
     CHECK(luau_items2.size() == 2u && luau_items2[1].toggle_state);
 
+    // Do not report a click or change the toggle when publication failed.
+    reg.set_json_bridge_paths(menu_json, tmp.path / "blocked" / "cmd.json");
+    std::ofstream(tmp.path / "blocked") << "regular file";
+    CHECK(!reg.invoke_action(luau_items2[0].handle));
+    CHECK(!reg.invoke_toggle(luau_items2[1].handle, false));
+    CHECK(reg.snapshot_items("luau_demo")[1].toggle_state);
+    reg.set_json_bridge_paths(menu_json, cmd_json);
+    CHECK(reg.invoke_toggle(luau_items2[1].handle, false));
+    CHECK(!reg.snapshot_items("luau_demo")[1].toggle_state);
+
     // Removing custom_menu.json clears Luau entries while keeping NativePlugin entries.
     std::error_code ec;
     std::filesystem::remove(menu_json, ec);

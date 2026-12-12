@@ -432,11 +432,6 @@ public:
     // re-enter the registry without deadlocking.
     bool invoke_action(vise_menu_ext_handle_t handle) {
         std::function<void()> cb;
-        bool is_luau = false;
-        std::string menu_id;
-        std::string item_id;
-        std::filesystem::path cmd_path;
-        uint64_t seq = 0u;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             auto it = std::find_if(items_.begin(), items_.end(),
@@ -444,17 +439,14 @@ public:
             if (it == items_.end() || it->kind != ExtItemKind::Action) {
                 return false;
             }
-            cb = it->on_action;
-            is_luau = (it->source == ExtSource::LuauJson);
-            if (is_luau) {
-                menu_id = it->page_id;
-                item_id = it->command_id;
-                cmd_path = cmd_json_path_;
-                seq = ++cmd_seq_;
+            // Serialize publication with sequence allocation. The mailbox has
+            // one destination and one temporary file shared by both commands.
+            if (it->source == ExtSource::LuauJson) {
+                return !cmd_json_path_.empty() &&
+                       write_luau_command(cmd_json_path_, ++cmd_seq_, it->page_id,
+                                          it->command_id, "action", false);
             }
-        }
-        if (is_luau && !cmd_path.empty()) {
-            (void)write_luau_command(cmd_path, seq, menu_id, item_id, "action", false);
+            cb = it->on_action;
         }
         if (cb) {
             try {
@@ -468,11 +460,6 @@ public:
     // Updates toggle state under lock and invokes the callback outside the lock.
     bool invoke_toggle(vise_menu_ext_handle_t handle, bool enabled) {
         std::function<void(bool)> cb;
-        bool is_luau = false;
-        std::string menu_id;
-        std::string item_id;
-        std::filesystem::path cmd_path;
-        uint64_t seq = 0u;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             auto it = std::find_if(items_.begin(), items_.end(),
@@ -480,18 +467,14 @@ public:
             if (it == items_.end() || it->kind != ExtItemKind::Toggle) {
                 return false;
             }
+            if (it->source == ExtSource::LuauJson &&
+                (cmd_json_path_.empty() ||
+                 !write_luau_command(cmd_json_path_, ++cmd_seq_, it->page_id,
+                                     it->command_id, "toggle", enabled))) {
+                return false;
+            }
             it->toggle_state = enabled;
             cb = it->on_toggle;
-            is_luau = (it->source == ExtSource::LuauJson);
-            if (is_luau) {
-                menu_id = it->page_id;
-                item_id = it->command_id;
-                cmd_path = cmd_json_path_;
-                seq = ++cmd_seq_;
-            }
-        }
-        if (is_luau && !cmd_path.empty()) {
-            (void)write_luau_command(cmd_path, seq, menu_id, item_id, "toggle", enabled);
         }
         if (cb) {
             try {

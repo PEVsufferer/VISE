@@ -5417,6 +5417,25 @@ void test_plugin_menu_registry_and_json_bridge() {
     CHECK(luau_items_after.size() == 2u && luau_items_after[1].toggle_state == false);
     CHECK(reg.find_submenu("drift_mod").has_value());
 
+    // Failed writes must never produce an ON/OFF success toast.
+    const auto custom_page = trainer.build_page("ext_luau_chaos");
+    const auto* sky = find_row(custom_page, "Rainbow Sky");
+    const auto* rain = find_row(custom_page, "Meteor Rain");
+    CHECK(sky && sky->on_toggle && rain && rain->on_activate);
+    if (sky && sky->on_toggle && rain && rain->on_activate) {
+        std::vector<std::string> messages;
+        trainer.set_toast_sink([&](std::string msg) { messages.push_back(std::move(msg)); });
+        reg.set_json_bridge_paths(menu_json, menu_json / "blocked.json");
+        sky->on_toggle(true);
+        rain->on_activate();
+        CHECK(messages.size() == 2u && messages[0] == "Could not send command for Rainbow Sky" &&
+              messages[1] == "Could not send command for Meteor Rain");
+        reg.set_json_bridge_paths(menu_json, cmd_json);
+        sky->on_toggle(true);
+        CHECK(messages.size() == 3u && messages.back() == "Rainbow Sky ON");
+        trainer.set_toast_sink({});
+    }
+
     // A replacement invalidates cached handles and starts with an empty page.
     vise_menu_ext_handle_t replacement = 0u;
     CHECK(reg.register_submenu("drift_mod", "Drift Reloaded", "New description", &replacement) == VISE_OK);
