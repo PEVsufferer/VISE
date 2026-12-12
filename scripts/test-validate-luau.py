@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -73,6 +74,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_INTERACTION_PROMPT_TEXT", "i32,buffer->", id, text)
             pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,buf->b", label, words)
             pcall(vise.native.call, "VISE::_CLEAR_TEXT_LABEL", "u32->bool", label)
+            pcall(vise.native.call, "VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", label, out, 256)
             pcall(vise.native.resolve, "VISE::_SHOW_HINT")
             -- Text arguments take a Luau string through `str` in place of a `buf`.
             pcall(vise.native.call, "VISE::_SHOW_HINT", "str,string,f32,u32,u32,u32,u32->i32", "Title", "Body", 5, 0, 0, 0, 0)
@@ -83,11 +85,12 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_TIMECYCLE_VAR_OVERRIDE", "u32,f32->bool", var, 0)
             pcall(vise.native.call, "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE", "u32->b", var)
             pcall(vise.native.call, "VISE::_GET_TIMECYCLE_VAR", "u32->f32", var)
+            pcall(vise.native.call, "VISE::_ADD_CASH", "u32,i64->i64", pathset, 250)
         end)
         """
         diags, _, names_checked = self._validate(src)
         self.assertEqual(diags, [])
-        self.assertEqual(names_checked, 15)
+        self.assertEqual(names_checked, 17)
 
     def test_vise_natives_flag_wrong_signature_and_unknown_name(self) -> None:
         src = """
@@ -97,6 +100,8 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.call, "VISE::_SET_PROMPT_TEXT", "i32,buf->", id, text)
             pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,buf->", label, words)
             pcall(vise.native.call, "VISE::_CLEAR_TEXT_LABEL", "str->b", "Order")
+            -- The getter writes into its buffer: a string cannot take its place.
+            pcall(vise.native.call, "VISE::_GET_TEXT_LABEL", "u32,str,i32->i32", label, "", 256)
             pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "u64->b", collection)
             pcall(vise.native.call, "VISE::_CREATE_VEHICLE", "u64,f32,f32,f32,f32->b", model, x, y, z, heading)
             pcall(vise.native.call, "VISE::_SET_TIMECYCLE_VAR_OVERRIDE", "u32,f32->", var, 0)
@@ -111,6 +116,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 ("unknown-native-name", "VISE::_SET_PROMPT_TEXT"),
                 ("vise-native-signature", "VISE::_SET_TEXT_LABEL"),
                 ("vise-native-signature", "VISE::_CLEAR_TEXT_LABEL"),
+                ("vise-native-signature", "VISE::_GET_TEXT_LABEL"),
                 ("vise-native-signature", "VISE::_LOAD_OUTFIT_COLLECTION"),
                 ("vise-native-signature", "VISE::_CREATE_VEHICLE"),
                 ("vise-native-signature", "VISE::_SET_TIMECYCLE_VAR_OVERRIDE"),
@@ -955,15 +961,16 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.interface_call, 0x100, 3, "h,i32", ent, 1)
             pcall(vise.native.interface_call, 0x100, 4, "i32->buf", 1)
             pcall(vise.native.interface_call, 0x100, 5, "buf->buffer", b)
+            pcall(vise.native.call, "CLOCK::GET_CLOCK_HOURS", "->sbuf")
         end)
         """
         diags, _, _ = self._validate(bad_src)
         rules = [d.rule for d in diags]
-        self.assertEqual(rules.count("unsupported-signature-token"), 8)
+        self.assertEqual(rules.count("unsupported-signature-token"), 9)
         self.assertEqual(rules.count("malformed-native-signature"), 3)
         self.assertTrue(all(d.severity == "error" for d in diags))
         self.assertEqual(
-            sum("only allowed as a native argument" in d.message for d in diags), 2
+            sum("only allowed as a native argument" in d.message for d in diags), 3
         )
 
         good_src = """
@@ -980,6 +987,8 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             pcall(vise.native.interface_call, 0x100, 6, "buf,buffer,i32->i32", name, out, 8)
             pcall(vise.native.interface_call, 0x100, 7, "str,string,i32->str", "one", "two", 8)
             pcall(vise.native.interface_call, 0x100, 8, "->string")
+            local params = buffer.create(0x48)
+            pcall(vise.native.interface_call, 0x100, 9, "h,sbuf->", h1, params)
             return ok, v
         end)
         """
@@ -1501,6 +1510,9 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 local id = vise.gameui.notice("tip", "Hi", "Body", nil, 5)
                 vise.gameui.cancel(id)
                 vise.gameui.phone.app_add("demo", "Demo")
+                vise.gameui.mission_flag()
+                local clone = vise.gameui.phone.app_add("demo_clone", "Demo", "0x1", 0xA4FEB6F7)
+                vise.gameui.phone.app_lock(clone, true)
                 vise.gameui.pause.row_add("Demo")
                 local sec = vise.gameui.settings.section_add("Demo")
                 vise.gameui.settings.row_add(sec, "Flag", "bool", true)
@@ -1511,6 +1523,47 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         """
         good_diags, _, _ = self._validate(good_src)
         self.assertEqual(good_diags, [])
+
+    def test_gameui_validator_matches_sdk(self) -> None:
+        sdk = (REPO_ROOT / "sdk/luau/vise.d.luau").read_text(encoding="utf-8")
+
+        def members(name: str) -> dict[str, str]:
+            body = sdk.split(f"type {name} = {{", 1)[1].split("\n}", 1)[0]
+            return dict(re.findall(r"^    (\w+): (.+),$", body, re.MULTILINE))
+
+        root = members("ViseGameUiApi")
+        nested = {k: v for k, v in root.items() if not v.startswith("(")}
+        self.assertEqual(set(root) - nested.keys(), validator.GAMEUI_TOP_FUNCS)
+        self.assertEqual(set(nested), set(validator.GAMEUI_SUBTABLES))
+        for key, name in nested.items():
+            self.assertEqual(set(members(name)), validator.GAMEUI_SUBTABLES[key])
+
+    def test_gameui_page_limits_and_texture_keys(self) -> None:
+        good = """
+        vise.on_tick(function()
+            vise.gameui.game_atlas()
+            vise.gameui.texture_set("0x1234")
+            vise.gameui.texture_set_release("0x1234")
+            local contact = vise.gameui.phone_contact_add("Demo")
+            vise.gameui.phone_contact_poll(contact)
+            vise.gameui.phone_contact_remove(contact)
+            vise.gameui.picture_bind(123, "0x0")
+            vise.gameui.page("Title", "Body", {"a","b","c","d","e"}, 255, 6)
+            vise.gameui.page("Title", "Body", buttons, priority, background)
+        end)
+        """
+        self.assertEqual(self._validate(good)[0], [])
+        bad = """
+        vise.on_tick(function()
+            vise.gameui.page("Title", "Body", buttons, -1, 0)
+            vise.gameui.page("Title", "Body", buttons, 256, 0)
+            vise.gameui.page("Title", "Body", buttons, 1, 6.5)
+            vise.gameui.picture_bind("0x0", 123)
+            vise.gameui.texture_set(0)
+            pcall(vise.gameui.texture_set_release, "0")
+        end)
+        """
+        self.assertEqual([d.rule for d in self._validate(bad)[0]], ["invalid-gameui-arg"] * 6)
 
     def test_gameui_invalid_args_kind_seconds_settings_and_zero_keys(self) -> None:
         bad_src = """
@@ -1571,6 +1624,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         good_src = """
         vise.ui.on_menu(function()
             if vise.gameui.available() then
+                local generation = vise.gameui.generation()
                 vise.ui.text(vise.gameui.status())
             end
         end)

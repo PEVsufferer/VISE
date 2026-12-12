@@ -97,6 +97,13 @@ source leaves that VM and its timers in place. A stable deletion retires
 the script and its timers. An unreadable or oversized snapshot keeps the last
 working scripts active.
 
+The watcher tracks the first 64 distinct module names requested by each VM,
+including nested imports and missing files. Two matching polls of a changed
+`scripts/lib/` dependency reload its consumers. A failed initialization keeps
+the previous VM running and retries when the rejected source or its dependencies
+change. Restoring the running files preserves timers and subscriptions. To pick
+up changes beyond the tracking limit, edit the entry script.
+
 A `.luau` file over the source size limit is not loaded, and the log says so
 once, naming the file and the limit: `Luau script not loaded: big.luau is over
 the 262144-byte source limit (raise max_source_bytes in vise.ini or move code
@@ -191,7 +198,13 @@ ticks and UI dispatches internally.
   `vise.storage.remove(key)`, `vise.storage.clear()`, and `vise.storage.keys()`
   provide sandboxed per-script JSON KV persistence under
   `<scripts_dir>/.data/<script_stem>.json` with strict path-traversal
-  protection, atomic file replacement, and a 64 KiB cap.
+  protection, atomic file replacement, and a default 64 KiB cap. Each stored
+  value has its own 1,024-node write budget (a table and its values each count).
+  The file size limit and 256-key limit apply to the whole store. During initialization
+  the candidate sees its own staged changes. Successful initialization commits
+  them together before the previous script unloads. A script error or failed
+  commit leaves the old save and running script intact. Queue-source mode
+  applies the same rule to the shared in-memory store.
 - `vise.audio.play(path) -> boolean` plays a WAV file from a path relative to
   `<scripts_dir>` with WinMM `PlaySoundW` (`SND_ASYNC`), so it is safe inside a
   tick or UI callback. A new call replaces the sound already playing. Returns

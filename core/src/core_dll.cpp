@@ -12,6 +12,8 @@
 #include <vise/native_registry.hpp>
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
+#include <vise/gps_route.hpp>
+#include <vise/cash.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/process_scanner.hpp>
@@ -92,6 +94,9 @@ using Gta6NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
 using Gta6ScriptInterpFn = void (*)(void*);
 
 std::mutex g_core_dispatch_mutex{};
+std::mutex g_active_core_mutex{};
+vise::offline::Core* g_active_core = nullptr;
+std::atomic<bool> g_external_menu_open{false};
 
 struct ScriptReadableRegionEntry {
     uintptr_t base = 0u;
@@ -234,26 +239,64 @@ void script_handler_probe_thunk(void* user)
     auto& probe = *static_cast<ScriptHandlerProbe*>(user);
 #if defined(_WIN64) && defined(_MSC_VER)
     const auto* tls_array = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58u));
-    if (!tls_array || tls_array[0] == 0u)
+    if (!tls_array)
         return;
-    const auto* const slot0 = reinterpret_cast<const uint8_t*>(tls_array[0]);
-    uintptr_t read_machine = 0u;
-    std::memcpy(&read_machine, slot0 + 0x1478u, sizeof(read_machine));
-    if (read_machine == 0u)
-        return;
-    const auto* const machine = reinterpret_cast<const uint8_t*>(read_machine);
-    uintptr_t read_record = 0u;
-    std::memcpy(&read_record, machine + 0x8u, sizeof(read_record));
-    if (read_record == 0u)
-        return;
-    const auto* const record = reinterpret_cast<const uint8_t*>(read_record);
-    uint32_t state = 0u;
-    std::memcpy(&state, record + 0x344u, sizeof(state));
-    if (state == 7u)
-        return;
-    uintptr_t read_handler = 0u;
-    std::memcpy(&read_handler, record + 0x378u, sizeof(read_handler));
-    probe.ready = read_handler != 0u;
+
+    const auto check_slot = [&](int32_t slot) -> bool {
+        if (slot < 0 || slot >= 128)
+            return false;
+        const uintptr_t entry_addr =
+            reinterpret_cast<uintptr_t>(tls_array) + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
+        if (!is_readable_addr(entry_addr, sizeof(uintptr_t)))
+            return false;
+        const uintptr_t block = tls_array[slot];
+        if (block < 0x10000u || !is_readable_addr(block + 0x1478u, sizeof(uintptr_t)))
+            return false;
+        uintptr_t read_machine = 0u;
+        std::memcpy(&read_machine, reinterpret_cast<const void*>(block + 0x1478u), sizeof(read_machine));
+        if (read_machine < 0x10000u || !is_readable_addr(read_machine, 0x10u))
+            return false;
+        if (g_script_bridge.image_base != 0u && g_script_bridge.image_size != 0u) {
+            uintptr_t vtbl = 0u;
+            std::memcpy(&vtbl, reinterpret_cast<const void*>(read_machine), sizeof(vtbl));
+            if (vtbl < g_script_bridge.image_base ||
+                vtbl >= g_script_bridge.image_base + g_script_bridge.image_size)
+                return false;
+        }
+        uintptr_t read_record = 0u;
+        std::memcpy(&read_record, reinterpret_cast<const void*>(read_machine + 0x8u), sizeof(read_record));
+        if (read_record < 0x10000u || !is_readable_addr(read_record + 0x344u, 0x3Cu))
+            return false;
+        uint32_t state = 0u;
+        std::memcpy(&state, reinterpret_cast<const void*>(read_record + 0x344u), sizeof(state));
+        if (state == 7u)
+            return false;
+        uintptr_t read_handler = 0u;
+        std::memcpy(&read_handler, reinterpret_cast<const void*>(read_record + 0x378u), sizeof(read_handler));
+        return read_handler != 0u;
+    };
+
+    // Prefer the game's actual PE _tls_index (RVA 0x06E08B2C on 1.0.2.1), then scan all
+    // Windows TLS slots since DLL-mapped Scarlett hosts do not place the game at slot 0.
+    constexpr uint32_t kGameTlsIndexRva = 0x06E08B2Cu;
+    if (g_script_bridge.image_base != 0u &&
+        kGameTlsIndexRva + sizeof(uint32_t) <= g_script_bridge.image_size &&
+        is_readable_addr(g_script_bridge.image_base + kGameTlsIndexRva, sizeof(uint32_t))) {
+        uint32_t tls_idx = 0u;
+        std::memcpy(&tls_idx,
+                    reinterpret_cast<const void*>(g_script_bridge.image_base + kGameTlsIndexRva),
+                    sizeof(tls_idx));
+        if (tls_idx < 128u && check_slot(static_cast<int32_t>(tls_idx))) {
+            probe.ready = true;
+            return;
+        }
+    }
+    for (int32_t slot = 0; slot < 128; ++slot) {
+        if (check_slot(slot)) {
+            probe.ready = true;
+            return;
+        }
+    }
 #else
     (void)probe;
 #endif
@@ -928,6 +971,10 @@ std::string offer_text_labels(const vise::core::TextLabelsHook& hook,
         state.game = {};
         return "it could not be registered";
     }
+    if (!registry.contains(vise::core::text_label_get_native_hash))
+        (void)registry.register_native(vise::core::text_label_get_native_hash,
+                                       &vise::core::text_label_get_native, &state,
+                                       vise::core::text_label_get_native_name);
     return {};
 }
 
@@ -3010,6 +3057,8 @@ private:
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
+            vise::core::GpsRouteNative gps_route_state{};
+            vise::core::CashNative cash_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
@@ -3555,6 +3604,40 @@ private:
                 }
             }
 
+            if (matched_profile->build == "1.0.2.1" &&
+                native_registry.contains(vise::core::gps_route_init_params_hash) &&
+                native_registry.contains(vise::core::gps_route_start_hash) &&
+                !native_registry.contains(vise::core::gps_route_native_hash)) {
+                gps_route_state.natives = &native_registry;
+                if (native_registry.register_native(vise::core::gps_route_native_hash,
+                                                    &vise::core::gps_route_native,
+                                                    &gps_route_state,
+                                                    vise::core::gps_route_native_name) == VISE_OK)
+                    log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) + " ready");
+            } else {
+                log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) +
+                                       " not offered");
+            }
+
+            // VISE::_ADD_CASH: 1.0.2.1 only, its inventory code checked byte for byte.
+            if (matched_profile->build == "1.0.2.1" &&
+                !native_registry.contains(vise::core::cash_native_hash)) {
+                if (const char* refused = vise::core::resolve_cash(
+                        static_cast<uintptr_t>(matched_base), cash_state.game)) {
+                    log(VISE_LOG_WARN, std::string(vise::core::cash_native_name) +
+                                           " not offered: " + refused);
+                } else {
+                    cash_state.notify_field = &vise::core::game_ui_notify_field;
+                    cash_state.log = [](bool warn, const char* line) {
+                        log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                    };
+                    if (native_registry.register_native(vise::core::cash_native_hash,
+                                                        &vise::core::cash_native, &cash_state,
+                                                        vise::core::cash_native_name) == VISE_OK)
+                        log(VISE_LOG_INFO, std::string(vise::core::cash_native_name) + " ready");
+                }
+            }
+
             log(VISE_LOG_INFO,
                 "live native discovery complete: named=" + std::to_string(named_natives) +
                     ", pdata_total=" + std::to_string(pdata_discovered.size()) +
@@ -3576,6 +3659,8 @@ private:
             vise::core::InlineHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
             vise::core::InlineHook asset_override_hook{};
+            vise::core::InlineHook picture_ready_hook{};
+            vise::core::InlineHook picture_size_hook{};
             vise::core::InlineHook pause_parse_hook{};
             vise::core::InlineHook pause_attach_hook{};
             vise::core::InlineHook pause_send_hook{};
@@ -3587,6 +3672,8 @@ private:
             vise::core::NearHook phone_field_hook{};
             vise::core::NearHook phone_cleared_hook{};
             vise::core::NearHook phone_text_hook{};
+            vise::core::NearHook phone_contact_peek_hook{};
+            vise::core::InlineHook phone_item_source_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -3740,29 +3827,39 @@ private:
                                    (g_game_ui.settings_ready ? "ready" : "unavailable"));
 
             if (g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
-                // 15, not 16: one more byte splits `mov r14, r9`, r14 stays
-                // unset and the resolver faults reading through it.
                 constexpr std::array<uint8_t, 15> asset_prologue = {
                     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
                     0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1,
                 };
+                constexpr std::array<uint8_t, 19> ready_prologue = {
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
+                    0x53, 0x48, 0x83, 0xEC, 0x30, 0x4C, 0x8B, 0x79, 0x08,
+                };
+                constexpr std::array<uint8_t, 15> size_prologue = {
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7,
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2,
+                };
+                const auto at = [matched_base](uint32_t rva) {
+                    return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
+                };
+                auto& originals = vise::core::game_ui_picture_trampolines();
                 std::string hook_error;
-                std::atomic<void*> asset_trampoline{nullptr};
                 const bool asset_ok = asset_override_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x4037A10u)),
+                    at(0x4037A10u),
                     reinterpret_cast<void*>(&vise::core::game_ui_asset_override),
-                    asset_prologue, asset_prologue.size(), &hook_error, &asset_trampoline);
-                if (asset_ok) {
-                    // Asset lookup only. The ready/natural-size gate hooks are
-                    // needed for picture-sized elements; the wallpaper is
-                    // screen-sized, and those hooks faulted at boot.
-                    vise::core::game_ui_override_hook_install(asset_trampoline.load(), nullptr,
-                                                              nullptr);
-                    override_ok = true;
+                    asset_prologue, asset_prologue.size(), &hook_error, &originals.asset);
+                const bool ready_ok = asset_ok && picture_ready_hook.install(
+                    at(0x13B8A20u), reinterpret_cast<void*>(&vise::core::game_ui_picture_ready),
+                    ready_prologue, ready_prologue.size(), &hook_error, &originals.ready);
+                override_ok = ready_ok && picture_size_hook.install(
+                    at(0x15BE960u), reinterpret_cast<void*>(&vise::core::game_ui_picture_size),
+                    size_prologue, size_prologue.size(), &hook_error, &originals.size);
+                if (override_ok) {
                     log(VISE_LOG_INFO,
-                        "game ui: picture asset override installed (gate off)");
+                        "game ui: picture asset override and image gates installed");
                 } else {
+                    (void)picture_ready_hook.uninstall();
+                    (void)asset_override_hook.uninstall();
                     log(VISE_LOG_WARN,
                         "game ui: picture asset override not installed: " + hook_error);
                 }
@@ -3887,6 +3984,44 @@ private:
                 }
             }
             vise::core::game_ui_set_phone_ready(g_game_ui, phone_ok);
+            bool peek_hook_ok = false;
+            if (phone_ok && text_hook_ok &&
+                (g_game_ui.phone_contact_symbols_ok || g_game_ui.phone_event_symbols_ok)) {
+                constexpr std::array<uint8_t, 15> peek_prologue = {
+                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
+                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x35,
+                };
+                static std::atomic<void*> peek_trampoline{nullptr};
+                std::string hook_error;
+                peek_hook_ok = phone_contact_peek_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x44CCBA0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_peek_message),
+                    &peek_trampoline, peek_prologue, 13u, &hook_error, &peek_trampoline);
+                if (!peek_hook_ok)
+                    log(VISE_LOG_WARN, "game ui: phone peek hook not installed: " + hook_error);
+            }
+            vise::core::game_ui_set_phone_events_ready(g_game_ui, peek_hook_ok);
+            vise::core::game_ui_set_phone_contacts_ready(g_game_ui, peek_hook_ok);
+            bool item_source_hook_ok = false;
+            if (phone_ok && peek_hook_ok && g_game_ui.phone_item_source_symbols_ok) {
+                constexpr std::array<uint8_t, 18> item_source_prologue = {
+                    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x00,
+                    0x00, 0x00, 0x83, 0xB9, 0x38, 0x01, 0x00, 0x00, 0x00,
+                };
+                std::string hook_error;
+                item_source_hook_ok = phone_item_source_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x023039C0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_item_source_request),
+                    item_source_prologue, item_source_prologue.size(), &hook_error,
+                    &vise::core::game_ui_phone_item_source_original());
+                if (item_source_hook_ok) {
+                    log(VISE_LOG_INFO, "game ui: phone item source hook installed");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "game ui: phone item source hook not installed: " + hook_error);
+                }
+            }
+            vise::core::game_ui_set_phone_item_source_ready(g_game_ui, item_source_hook_ok);
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));
@@ -3905,6 +4040,22 @@ private:
                 std::string("game ui surfaces: ") + g_game_ui.status_text.data());
 
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
+            core.set_target_image(matched_base, match->identity.image_size,
+                                  match->identity.coff_timestamp, matched_profile->build);
+            core.set_menu_open(g_external_menu_open.load(std::memory_order_acquire));
+            struct ActiveCoreGuard {
+                explicit ActiveCoreGuard(vise::offline::Core* ptr) noexcept
+                {
+                    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+                    g_active_core = ptr;
+                }
+                ~ActiveCoreGuard() noexcept
+                {
+                    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+                    g_active_core = nullptr;
+                    g_external_menu_open.store(false, std::memory_order_release);
+                }
+            } active_core_guard(&core);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,
@@ -4467,6 +4618,15 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
     (void)bridge_size;
     return 0;
 #endif
+}
+
+VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
+{
+    const bool is_open = (open != 0);
+    g_external_menu_open.store(is_open, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+    if (g_active_core != nullptr)
+        g_active_core->set_menu_open(is_open);
 }
 
 } // extern "C"

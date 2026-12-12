@@ -1,4 +1,5 @@
 #include <vise/offline_core.hpp>
+#include <vise/text_labels.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
 
@@ -109,7 +110,9 @@ struct Logs {
 struct Host {
     Logs logs;
     OfflineModule module{luau_plugin_path};
-    Core core{Logs::write, &logs};
+    Core core;
+
+    explicit Host(bool overlay_enabled = true) : core(Logs::write, &logs, overlay_enabled) {}
     Core::Plugin plugin{core};
     vise_plugin_entry_fn init = module.symbol<vise_plugin_entry_fn>("vise_plugin_init");
     vise_plugin_shutdown_fn shutdown =
@@ -363,6 +366,59 @@ bool unit_storage_and_input()
         CHECK(store.get("greeting") != nullptr);
     }
 
+    // Three legal values together exceed the generic JSON parser's budget.
+    // The store must accept its own output without relaxing other JSON callers.
+    {
+        const auto path = good->parent_path() / "large.json";
+        vise::luau::ScriptStorage store(path);
+        const vise::luau::DataArray values(vise::luau::max_data_nodes - 1u, vise::luau::DataValue(1.0));
+        for (const char* key : {"first", "second", "third"})
+            CHECK(store.set(key, vise::luau::DataValue(values)));
+        std::string json;
+        CHECK(read_file_text(path, json) && !vise::luau::parse_json(json, parsed));
+        vise::luau::ScriptStorage reopened(path);
+        CHECK(reopened.load() && reopened.size() == 3u);
+        CHECK(reopened.get("third") && *reopened.get("third") == vise::luau::DataValue(values));
+        std::ofstream(path, std::ios::trunc) << R"({"key":1,"key":2})";
+        CHECK(!reopened.load() && reopened.size() == 0u);
+    }
+
+#ifdef _WIN32
+    // An open MSVC file stream denies delete sharing, including replacement.
+    {
+        const auto path = good->parent_path() / "busy.json";
+        vise::luau::ScriptStorage store(path);
+        CHECK(store.set("value", vise::luau::DataValue(1.0)));
+        std::ifstream reader(path, std::ios::binary);
+        CHECK(reader.is_open());
+        CHECK(!store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(store.get("value") && *store.get("value") == vise::luau::DataValue(1.0));
+        reader.close();
+        vise::luau::ScriptStorage reopened(path);
+        CHECK(reopened.load() && reopened.get("value") &&
+              *reopened.get("value") == vise::luau::DataValue(1.0));
+        for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
+            CHECK(entry.path().filename().string().find("busy.json.tmp.") != 0u);
+        CHECK(store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(reopened.load() && reopened.get("value") &&
+              *reopened.get("value") == vise::luau::DataValue(2.0));
+    }
+#endif
+
+    // A commit failure leaves the destination snapshot intact.
+    {
+        const auto blocked = good->parent_path() / "blocked.json";
+        vise::luau::ScriptStorage store(blocked);
+        CHECK(store.set("score", vise::luau::DataValue(4.0)));
+        auto staged = store.stage();
+        CHECK(staged.set("score", vise::luau::DataValue(5.0)));
+        CHECK(std::filesystem::remove(blocked));
+        CHECK(std::filesystem::create_directory(blocked));
+        CHECK(!store.commit(std::move(staged)));
+        CHECK(store.get("score") && std::get<double>(store.get("score")->value) == 4.0);
+        CHECK(std::filesystem::is_directory(blocked));
+    }
+
     // Reload from disk in fresh instance.
     {
         vise::luau::ScriptStorage reloaded(*good);
@@ -517,6 +573,57 @@ bool events_pubsub_and_hot_reload()
 
 bool storage_persistence_and_isolation()
 {
+    // Rejecting a script must discard its initialization writes. The next
+    // replacement must see the old data, even after a clear and a failed edit.
+    constexpr auto initial = R"(
+        assert(vise.storage.set("score", 10))
+        vise.on_tick(function() vise.log("score=" .. tostring(vise.storage.get("score"))) end)
+    )";
+    constexpr auto broken = R"(
+        assert(vise.storage.get("score") == 10)
+        assert(vise.storage.remove("score"))
+        assert(vise.storage.set("scratch", 11))
+        assert(vise.storage.clear())
+        assert(vise.storage.set("score", 99))
+        assert(vise.storage.get("score") == 99)
+        error("abort storage migration")
+    )";
+    constexpr auto repaired = R"(
+        assert(vise.storage.get("score") == 10)
+        assert(vise.storage.set("score", 20))
+        vise.log("migration committed")
+    )";
+    for (bool watched : {true, false}) {
+        TempDir saves("storage-reload");
+        CHECK(!saves.path.empty());
+        const auto file = saves.path / ".data/save.json";
+        Host host;
+        CHECK(host.start());
+        if (watched)
+            CHECK(host.watch(saves.path) == VISE_OK);
+        auto load = [&](const char* source) {
+            if (watched) {
+                if (!saves.write("save.luau", source) || host.core.dispatch(0.25) != VISE_OK)
+                    return false;
+            } else if (host.queue(source) != VISE_OK) {
+                return false;
+            }
+            return host.core.dispatch(0.25) == VISE_OK;
+        };
+        CHECK(load(initial));
+        CHECK(host.logs.last_info() == "score=10");
+        std::string before, after;
+        CHECK(!watched || read_file_text(file, before));
+        CHECK(load(broken));
+        CHECK(host.logs.reload_failures == 1 && host.logs.last_info() == "score=10");
+        CHECK(host.logs.errors.back().find("abort storage migration") != std::string::npos);
+        CHECK(!watched || (read_file_text(file, after) && before == after));
+        CHECK(load(repaired));
+        CHECK(host.logs.reload_failures == 1 && host.logs.last_info() == "migration committed");
+        CHECK(!watched || (read_file_text(file, after) && after == R"({"score":20})"));
+        host.plugin.stop();
+    }
+
     TempDir dir("storage-watch");
     CHECK(!dir.path.empty());
 
@@ -536,6 +643,14 @@ bool storage_persistence_and_isolation()
         assert(vise.storage.set("ephemeral", "bye") == true)
         assert(vise.storage.remove("ephemeral") == true)
         assert(vise.storage.remove("ephemeral") == false)
+
+        -- Storage allows 1024 nodes per value. Events keep their 512-node cap.
+        local array = table.create(1023, 0)
+        assert(vise.storage.set("large", array))
+        assert(not pcall(vise.events.emit, "large", array))
+        array[1024] = 0
+        assert(not pcall(vise.storage.set, "too_many", array))
+        assert(vise.storage.remove("large"))
 
         -- Cap check: > 64 KiB must fail cleanly without losing saved keys.
         local big = {}
@@ -2139,7 +2254,7 @@ bool runtime_diagnostics_and_telemetry()
             assert(type(ver) == "table")
             assert(ver.version == "0.2.0")
             assert(ver.abi_major == 1)
-            assert(ver.abi_minor == 1)
+            assert(ver.abi_minor == 2)
             assert(ver.engine == "luau")
 
             -- vise.platform()
@@ -2483,6 +2598,104 @@ bool runtime_diagnostics_and_telemetry()
         CHECK(host.logs.last_info() == "native_buf_aligned_ok");
         CHECK(aligned_seen.calls == 7u && aligned_seen.misaligned == 0u);
         CHECK(aligned_seen.twice_calls == 3u && aligned_seen.twice_apart == 0u);
+        host.plugin.stop();
+    }
+
+    // Part 3b3: sbuf arguments are script structs: an 8-byte header, then fields 16-byte
+    // aligned after it, so the address the native gets is 8 past a 16-byte boundary. The fields
+    // the native writes are in the Luau buffer afterwards. A buffer passed as buf and as sbuf in
+    // one call cannot sit at both alignments and is refused before the native runs.
+    {
+        struct StructSeen {
+            unsigned calls = 0;
+            unsigned misplaced = 0;
+        } struct_seen;
+        auto mock_struct = [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+            auto& s = *static_cast<StructSeen*>(u);
+            ++s.calls;
+            const auto addr = static_cast<std::uintptr_t>(ctx.arg_u64(0));
+            if ((addr & 15u) != 8u) {
+                ++s.misplaced;
+                return VISE_OK;
+            }
+            auto* field = reinterpret_cast<float*>(addr + 8u);
+            field[0] = field[0] + 1.0f;
+            field[1] = 5.0f;
+            return VISE_OK;
+        };
+
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(0x3636363636363636ULL, mock_struct, &struct_seen,
+                                  "TEST::SCRIPT_STRUCT") == VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.on_tick(function()
+                for _, size in { 24, 32, 40, 72 } do
+                    local s = buffer.create(size)
+                    buffer.writef32(s, 8, 41)
+                    vise.native.call("TEST::SCRIPT_STRUCT", "sbuf->", s)
+                    assert(buffer.readf32(s, 8) == 42 and buffer.readf32(s, 12) == 5)
+                end
+                assert(not pcall(vise.native.call, "TEST::SCRIPT_STRUCT", "->sbuf"))
+                assert(not pcall(vise.native.call, "TEST::SCRIPT_STRUCT", "sbuf->", buffer.create(0)))
+                local both = buffer.create(32)
+                assert(not pcall(vise.native.call, "TEST::SCRIPT_STRUCT", "sbuf,buf->", both, both))
+                vise.log("native_sbuf_ok")
+            end)
+        )") == VISE_OK);
+
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.last_info() == "native_sbuf_ok");
+        CHECK(struct_seen.calls == 4u && struct_seen.misplaced == 0u);
+        host.plugin.stop();
+    }
+
+    // The text label getter only receives a real buffer and an in-bounds size.
+    {
+        unsigned calls = 0u;
+        auto mock_get = [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+            ++*static_cast<unsigned*>(user);
+            constexpr char words[] = "Label";
+            if (ctx.arg_i32(2) == static_cast<int32_t>(sizeof(words))) {
+                std::memcpy(ctx.arg_ptr(1), words, sizeof(words));
+                ctx.set_return_i32(static_cast<int32_t>(sizeof(words) - 1u));
+            }
+            return VISE_OK;
+        };
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(vise::core::text_label_get_native_hash, mock_get, &calls,
+                                  vise::core::text_label_get_native_name) == VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.on_tick(function()
+                local name = "VISE::_GET_TEXT_LABEL"
+                local hash = "0x5649534554584C47"
+                local sig = "u32,buf,i32->i32"
+                local out = buffer.create(6)
+                assert(not pcall(vise.native.call, name, sig, 1, out, 7))
+                assert(not pcall(vise.native.call, hash, sig, 1, out, 7))
+                assert(not pcall(vise.native.call, name, sig, 1, out, 0))
+                assert(not pcall(vise.native.call, name, sig, 1, out, -1))
+                assert(not pcall(vise.native.call, hash, "u32,str,i32->i32", 1, "", 1))
+                for _, target in { name, hash } do
+                    assert(vise.native.call(target, sig, 1, out, buffer.len(out)) == 5)
+                    assert(buffer.readstring(out, 0, 5) == "Label")
+                    assert(buffer.readu8(out, 5) == 0)
+                end
+                vise.log("text_label_buffer_ok")
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.last_info() == "text_label_buffer_ok");
+        CHECK(calls == 2u);
         host.plugin.stop();
     }
 
@@ -3300,6 +3513,831 @@ bool timers_and_hashes()
     return true;
 }
 
+bool gameui_choices()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("gameui-choices");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(lib / path, dir.path / "lib" / path));
+    }
+    struct State {
+        uint32_t posted = 0;
+        unsigned polls = 0;
+        std::vector<uint32_t> cancelled;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.notice_show = [](void* ctx, int32_t kind, const char*, const char*, uint64_t, float,
+                            const char* const* answers, uint32_t count, uint32_t* id) -> vise_status_t {
+        if ((kind != VISE_GAMEUI_NOTICE_CHOICE && kind != 7) || count != 4u ||
+            std::string_view(answers[3]) != "Last")
+            return VISE_ERR_INVALID_ARG;
+        *id = ++static_cast<State*>(ctx)->posted;
+        return VISE_OK;
+    };
+    bridge.hud_show = bridge.notice_show;
+    bridge.hud_poll = [](void* ctx, uint32_t id, int32_t* answer) -> vise_status_t {
+        auto& calls = static_cast<State*>(ctx)->polls;
+        ++calls;
+        if (id == 1u && calls == 1u)
+            return VISE_ERR_UNAVAILABLE;
+        *answer = id <= 2u ? 4 : 0;
+        return VISE_OK;
+    };
+    bridge.notice_cancel = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& calls = static_cast<State*>(ctx)->cancelled;
+        calls.push_back(id);
+        return calls.size() == 1u ? VISE_ERR_UNAVAILABLE : VISE_OK;
+    };
+    CHECK(dir.write("choices.luau", R"(
+        local UI = require("game_ui")
+        local rows = {"First", "Second", "Third", {text = "Last"}}
+        local delivered, step = 0, 0
+        local function answer(index, id)
+            delivered += 1
+            assert(index == 4 and id == delivered)
+            vise.log("answer " .. id)
+        end
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                assert(not UI.notice("choice", "Invalid", "", {answers = rows, on_answer = 42}))
+                assert(not UI.hud.show("choice", "Invalid", "", {on_answer = answer}))
+                assert(UI.notice("choice", "Pick", "", {answers = rows, on_answer = answer}) == 1)
+            elseif step == 4 then
+                assert(delivered == 1)
+                assert(UI.hud.show("choice", "HUD", "", {answers = rows, on_answer = answer}) == 2)
+            elseif step == 5 then
+                assert(delivered == 2)
+                assert(UI.notice("choice", "Timeout", "", {
+                    answers = rows, seconds = 0.1, on_answer = answer,
+                }) == 3)
+            elseif step == 7 then
+                assert(UI.notice("choice", "Manual", "", {answers = rows}) == 4)
+                assert(UI.hud.clear(4))
+                assert(UI.notice("choice", "Unload", "", {answers = rows, on_answer = answer}) == 5)
+            end
+            UI.update()
+        end)
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int tick = 0; tick < 8; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    CHECK(host.logs.last_info() == "answer 2");
+    CHECK(state.cancelled == std::vector<uint32_t>({1u, 1u, 2u, 3u, 4u}));
+    CHECK(state.polls == 5u);
+    CHECK(std::filesystem::remove(dir.path / "choices.luau"));
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+    CHECK(state.cancelled == std::vector<uint32_t>({1u, 1u, 2u, 3u, 4u, 5u}));
+    CHECK(host.logs.unload_failures == 0);
+    host.plugin.stop();
+    return true;
+}
+
+bool has_info(const Logs& logs, std::string_view line)
+{
+    return std::find(logs.infos.begin(), logs.infos.end(), line) != logs.infos.end();
+}
+
+bool gameui_demo()
+{
+    const auto examples = std::filesystem::path(luau_examples_dir);
+    TempDir dir("gameui-demo");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "game_ui_sprites", "prompt_helpers",
+                             "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(examples.parent_path() / "lib" / path, dir.path / "lib" / path));
+    }
+    CHECK(std::filesystem::copy_file(examples / "game_ui_demo.luau", dir.path / "demo.luau"));
+    // Drive the real demo's menu callbacks without a live overlay or mailbox.
+    CHECK(dir.write("lib/menu_bridge.luau", R"(
+        local actions = {}
+        local menu = {}
+        function menu:add_menu() return self end
+        function menu:add_action(id, _, _, fn) actions[id] = fn end
+        function menu:sync() end
+        local tick = 0
+        function menu:poll()
+            tick += 1
+            if tick == 3 then actions.group() end
+            if tick == 5 then actions.radio_add() end
+        end
+        return {new = function() return menu end}
+    )"));
+    struct State {
+        unsigned radio = 0;
+        unsigned pause = 0;
+        unsigned apps = 0;
+        unsigned groups = 0;
+        unsigned polls = 0;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.radio_station_add = [](void* ctx, const char*, uint64_t, uint32_t*) -> vise_status_t {
+        ++static_cast<State*>(ctx)->radio;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.pause_row_add = [](void* ctx, const char*, uint32_t*) -> vise_status_t {
+        ++static_cast<State*>(ctx)->pause;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.phone_app_add = [](void* ctx, const char*, const char*, uint64_t, uint32_t*) -> vise_status_t {
+        ++static_cast<State*>(ctx)->apps;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.group_show = [](void* ctx, const char*, const char* const* labels, uint32_t count,
+                           uint32_t* id) -> vise_status_t {
+        if (count != 2u || std::string_view(labels[1]) != "Leave")
+            return VISE_ERR_INVALID_ARG;
+        *id = ++static_cast<State*>(ctx)->groups;
+        return VISE_OK;
+    };
+    bridge.group_poll = [](void* ctx, uint32_t, int32_t* slot) -> vise_status_t {
+        ++static_cast<State*>(ctx)->polls;
+        *slot = 2;
+        return VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int tick = 0; tick < 3; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(state.radio == 0u && state.pause == 0u && state.apps == 0u);
+    for (int tick = 0; tick < 5; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && state.groups == 1u && state.polls == 1u);
+    CHECK(has_info(host.logs, "game_ui_demo: group leave        PASS"));
+    CHECK(state.radio == 1u);
+    host.plugin.stop();
+    return true;
+}
+
+bool gameui_ownership()
+{
+    TempDir dir("gameui-ownership");
+    CHECK(!dir.path.empty());
+    struct State {
+        uint32_t groups = 0;
+        uint64_t pages = 0;
+        unsigned polls = 0;
+        uint32_t prompts = 0;
+        std::vector<uint32_t> hidden;
+        std::vector<uint32_t> closed_groups;
+        std::vector<uint64_t> closed_pages;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.prompt_show = [](void* ctx, const char*, uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->prompts;
+        return VISE_OK;
+    };
+    bridge.pause_row_add = bridge.prompt_show;
+    bridge.prompt_pressed = [](void*, uint32_t, int32_t* pressed) -> vise_status_t {
+        *pressed = 1;
+        return VISE_OK;
+    };
+    bridge.prompt_hide = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->hidden.push_back(id);
+        return VISE_OK;
+    };
+    bridge.pause_row_remove = bridge.prompt_hide;
+    bridge.group_show = [](void* ctx, const char*, const char* const*, uint32_t,
+                           uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->groups;
+        return VISE_OK;
+    };
+    bridge.group_poll = [](void* ctx, uint32_t, int32_t* slot) -> vise_status_t {
+        *slot = ++static_cast<State*>(ctx)->polls == 1u ? 0 : 1;
+        return VISE_OK;
+    };
+    bridge.group_close = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->closed_groups.push_back(id);
+        return VISE_OK;
+    };
+    bridge.page_show = [](void* ctx, const char*, const char*, const char* const*, uint32_t,
+                          uint32_t, uint32_t, uint64_t* handle) -> vise_status_t {
+        *handle = ++static_cast<State*>(ctx)->pages;
+        return VISE_OK;
+    };
+    bridge.page_close = [](void* ctx, uint64_t handle) -> vise_status_t {
+        static_cast<State*>(ctx)->closed_pages.push_back(handle);
+        return VISE_OK;
+    };
+    bridge.page_poll = [](void*, uint64_t, int32_t* slot) -> vise_status_t {
+        *slot = 1;
+        return VISE_OK;
+    };
+    bridge.page_update = [](void*, uint64_t, const char*, const char*) -> vise_status_t {
+        return VISE_OK;
+    };
+    CHECK(dir.write("owner.luau", R"(
+        local g = vise.gameui
+        local prompt = assert(g.prompt("Owner"))
+        assert(g.prompt_pressed(prompt))
+        assert(g.pause.row_add("Owner") == 2)
+        local first = assert(g.group("First", {"OK"}))
+        assert(g.group_poll(first) == 0 and g.group_poll(first) == 1)
+        assert(not g.group_close(first))
+        local second = assert(g.group("Second", {"OK"}))
+        assert(not g.group_close(second + 0.5))
+        local page = assert(g.page("Owner", "", {"OK"}))
+        assert(g.page_poll(page) == 1 and g.page_update(page, "", "New"))
+        vise.log("owner ready")
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    const auto refresh = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(refresh() && has_info(host.logs, "owner ready"));
+    CHECK(dir.write("other.luau", R"(
+        local g = vise.gameui
+        assert(not g.prompt_pressed(1) and not g.prompt_hide(1))
+        assert(not g.pause.row_remove(2))
+        assert(g.prompt("Other") == 3 and g.pause.row_add("Other") == 4)
+        assert(not g.group_poll(2) and not g.group_close(2))
+        assert(not g.page_poll("0x1") and not g.page_update("0x1", "", "Wrong"))
+        assert(not g.page_close("0x1"))
+        assert(g.group("Other", {"OK"}))
+        assert(g.page("Other", "", {"OK"}))
+        error("abort after opening both")
+    )"));
+    CHECK(refresh() && host.logs.reload_failures == 1 && state.polls == 2u);
+    CHECK((state.hidden == std::vector<uint32_t>{3u, 4u}));
+    CHECK(state.closed_groups == std::vector<uint32_t>{3u});
+    CHECK(state.closed_pages == std::vector<uint64_t>{2u});
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK((state.hidden == std::vector<uint32_t>{3u, 4u, 1u, 2u}));
+    CHECK((state.closed_groups == std::vector<uint32_t>{3u, 2u}));
+    CHECK((state.closed_pages == std::vector<uint64_t>{2u, 1u}));
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(dir.write("owner.luau", R"(
+        local g = vise.gameui
+        local id = assert(g.prompt("New"))
+        assert(not g.prompt_hide(id + 0.5))
+        assert(g.prompt_hide(id) and not g.prompt_hide(id))
+        assert(g.group("Replacement", {"OK"}))
+        assert(g.page("Replacement", "", {"OK"}))
+    )"));
+    CHECK(refresh() && host.logs.reload_failures == 1);
+    CHECK(dir.write("owner.luau", "vise.log('done')"));
+    CHECK(refresh() && has_info(host.logs, "done"));
+    host.plugin.stop();
+    CHECK((state.hidden == std::vector<uint32_t>{3u, 4u, 1u, 2u, 5u}));
+    CHECK((state.closed_groups == std::vector<uint32_t>{3u, 2u, 4u}));
+    CHECK((state.closed_pages == std::vector<uint64_t>{2u, 1u, 3u}));
+    return true;
+}
+
+bool gameui_pages()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("gameui-pages");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(lib / path, dir.path / "lib" / path));
+    }
+    struct State {
+        unsigned shown = 0;
+        unsigned closed = 0;
+    } state;
+    constexpr uint64_t page = 0xFEED000000000001ULL;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.page_show = [](void* ctx, const char*, const char*, const char* const* labels,
+                          uint32_t count, uint32_t priority, uint32_t background,
+                          uint64_t* handle) -> vise_status_t {
+        ++static_cast<State*>(ctx)->shown;
+        if (count != 5u || std::string_view(labels[4]) != "Fifth" || priority != 255u ||
+            background != 6u)
+            return VISE_ERR_INVALID_ARG;
+        *handle = page;
+        return VISE_OK;
+    };
+    bridge.page_poll = [](void*, uint64_t handle, int32_t* slot) -> vise_status_t {
+        if (handle != page)
+            return VISE_ERR_NOT_FOUND;
+        *slot = 5;
+        return VISE_OK;
+    };
+    bridge.page_close = [](void* ctx, uint64_t handle) -> vise_status_t {
+        if (handle != page)
+            return VISE_ERR_NOT_FOUND;
+        ++static_cast<State*>(ctx)->closed;
+        return VISE_OK;
+    };
+    CHECK(dir.write("pages.luau", R"(
+        local UI = require("game_ui")
+        local buttons = {"A", "B", "X", "Y", "Fifth"}
+        local presses = 0
+        local first = true
+        vise.on_tick(function()
+            if first then
+                first = false
+                local id, reason = UI.page({
+                    title = "Choose", body = "One", buttons = buttons, priority = 255,
+                    background = 6, on_button = function(slot) presses += slot end,
+                })
+                assert(id, tostring(reason))
+                assert(not vise.gameui.page("Bad", "", {"a","b","c","d","e","f"}))
+                assert(not vise.gameui.page("Bad", "", buttons, -1, 6))
+                assert(not vise.gameui.page("Bad", "", buttons, 255, 7))
+                assert(not vise.gameui.page("Bad", "", buttons, 1.5, 6))
+            end
+            UI.update()
+            assert(presses == 5)
+            vise.log("fifth button ok")
+        end)
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int tick = 0; tick < 4; ++tick)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    CHECK(host.logs.last_info() == "fifth button ok");
+    CHECK(state.shown == 1u && state.closed == 1u);
+    CHECK(dir.write("pages.luau", R"(
+        local g = table.clone(vise.gameui)
+        local pages, groups, polls, clicks = 0, 0, 0, 0
+        g.page = function() return "123" end
+        g.page_poll = function() polls += 1 return 1 end
+        g.page_close = function()
+            pages += 1
+            if pages % 2 == 1 then return false, "unavailable" end
+            return true
+        end
+        g.group = function() return 7 end
+        g.group_poll = function() error("closing group polled") end
+        g.group_close = function()
+            groups += 1
+            if groups % 2 == 1 then return false, "unavailable" end
+            return true
+        end
+        local p = assert(require("game_ui_native").provider_from(g))
+        local opts = {on_button = function() clicks += 1 end}
+        local id = assert(p.page_show(opts))
+        local group = assert(p.group({options = {"OK"}}))
+        assert(not p.page_close(id))
+        assert(not group:remove())
+        assert(p.page_close(id))
+        assert(group:remove())
+        assert(not group:exists())
+        p.update()
+        assert(polls == 0 and clicks == 0)
+
+        assert(p.page_show(opts))
+        p.update()
+        assert(polls == 1 and clicks == 1 and pages == 3)
+        p.update()
+        assert(polls == 1 and clicks == 1 and pages == 4)
+
+        assert(p.page_show(opts))
+        assert(p.group({options = {"OK"}}))
+        p.close_all()
+        p.close_all()
+        p.close_all()
+        assert(groups == 4 and pages == 6 and clicks == 1)
+
+        -- A selection callback can register its successor. Poll it next tick.
+        local picks = 0
+        local function open()
+            assert(p.group({options = {{text = "Next", on_select = function()
+                picks += 1
+                if picks == 1 then open() end
+            end}}}))
+        end
+        g.group_poll = function() return 1 end
+        open()
+        p.update()
+        assert(picks == 1)
+        p.update()
+        assert(picks == 2)
+        vise.log("retry cleanup ok")
+    )"));
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.last_info() == "retry cleanup ok");
+    CHECK(dir.write("pages.luau", R"(
+        local adapter = require("game_ui_native")
+        local g = table.clone(vise.gameui)
+        local touched = 0
+        local function stale() touched += 1 end
+        g.group = function() return 7 end
+        g.group_poll, g.group_close = stale, stale
+        g.page = function() return "123" end
+        g.page_poll, g.page_close = stale, stale
+        local p = assert(adapter.provider_from(g))
+        local handle = assert(p.group({options = {"OK"}}))
+        local id = assert(p.page_show({}))
+        local before = g.generation()
+        vise.on_tick(function()
+            if before == g.generation() then
+                assert(handle:exists())
+                return
+            end
+            assert(not handle:exists() and not handle:remove())
+            local next_provider = assert(adapter.provider_from(g))
+            next_provider.update()
+            next_provider.close_all()
+            assert(touched == 0)
+            assert(next_provider.page_show({}) ~= id)
+            vise.log("fresh bridge")
+        end)
+    )"));
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0);
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0 && host.logs.last_info() == "fresh bridge");
+    host.plugin.stop();
+    return true;
+}
+
+bool gameui_partial_bridge()
+{
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &bridge;
+    bridge.status = [](void*, const char** text) -> vise_status_t {
+        *text = "active";
+        return VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.queue(R"(
+        local g = vise.gameui
+        assert(g.available() and g.status() == "active")
+        local missing = {
+            g.notice,
+            g.hud,
+            g.hud_poll,
+            g.cancel,
+            g.prompt,
+            g.prompt_pressed,
+            g.prompt_hide,
+            g.group,
+            g.group_poll,
+            g.group_close,
+            g.page,
+            g.page_close,
+            g.page_update,
+            g.page_poll,
+            g.phone.reminder_add,
+            g.phone.message_send,
+            g.phone.feed_post,
+            g.phone.wallpaper_set,
+            g.phone.picture_set,
+            g.pause.row_add,
+            g.pause.row_remove,
+            g.settings.section_add,
+            g.settings.section_remove,
+            g.settings.row_remove,
+            g.radio.station_add,
+            g.radio.station_remove,
+            g.radio.tile_set,
+            g.picture_load,
+            g.picture_release,
+            g.picture_bind,
+        }
+        assert(#missing == 30)
+        for index, fn in ipairs(missing) do
+            local ok, why = fn()
+            assert(ok == false and why == "not_supported", tostring(index))
+        end
+        vise.log("partial bridge ok")
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.last_info() == "partial bridge ok");
+    host.plugin.stop();
+    return true;
+}
+
+bool gameui_radio_owners()
+{
+    struct State {
+        unsigned removes = 0;
+        unsigned tiles = 0;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.radio_station_add = [](void*, const char*, uint64_t, uint32_t* id) -> vise_status_t {
+        *id = 42u; // The core reuses IDs for matching display names.
+        return VISE_OK;
+    };
+    bridge.radio_tile_set = [](void* ctx, uint32_t, uint64_t) -> vise_status_t {
+        ++static_cast<State*>(ctx)->tiles;
+        return VISE_OK;
+    };
+    bridge.radio_station_remove = [](void* ctx, uint32_t) -> vise_status_t {
+        return ++static_cast<State*>(ctx)->removes == 1u ? VISE_ERR_UNAVAILABLE : VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.queue(R"(
+        local r = vise.gameui.radio
+        assert(r.station_add("Radio") == 42 and r.station_add("Radio") == 42)
+        vise.on_unload(function() assert(r.station_remove(42)) end)
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.logs.reload_failures == 0);
+    CHECK(host.queue(R"(
+        assert(vise.gameui.radio.station_add("Radio") == 42)
+        error("abort candidate")
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.logs.reload_failures == 1);
+    CHECK(state.removes == 0u);
+    CHECK(host.queue(R"(
+        local r = vise.gameui.radio
+        assert(not r.station_remove(42) and not r.tile_set(42, 7))
+        assert(r.station_add("Radio") == 42)
+        vise.on_tick(function()
+            assert(r.tile_set(42, 7))
+            assert(not r.station_remove(42))
+            assert(r.station_remove(42))
+            assert(not r.tile_set(42, 7))
+            assert(r.station_add("Radio") == 42)
+            vise.log("radio replaced")
+        end)
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "radio replaced"));
+    CHECK(host.logs.tick_failures == 0 && host.logs.unload_failures == 0);
+    CHECK(state.removes == 2u && state.tiles == 1u);
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK && state.removes == 3u);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    host.plugin.stop();
+    CHECK(state.removes == 3u);
+    return true;
+}
+
+bool gameui_cleanup()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("gameui-cleanup");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(lib / path, dir.path / "lib" / path));
+    }
+    struct State {
+        uint32_t next = 0;
+        std::vector<uint32_t> attempts;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.pause_row_add = [](void* ctx, const char*, uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.radio_station_add = [](void* ctx, const char*, uint64_t, uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.pause_row_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& calls = static_cast<State*>(ctx)->attempts;
+        calls.push_back(id);
+        if (id == 2u || id == 4u)
+            return VISE_ERR_INVALID_ARG;
+        return id == 3u && std::count(calls.begin(), calls.end(), 3u) == 1
+                   ? VISE_ERR_UNAVAILABLE : VISE_OK;
+    };
+    bridge.radio_station_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->attempts.push_back(id);
+        return id == 2u || id == 4u ? VISE_OK : VISE_ERR_INVALID_ARG;
+    };
+    bridge.settings_section_add = bridge.pause_row_add;
+    bridge.settings_row_add_ex = [](void* ctx, uint32_t, const char*, int32_t, int32_t,
+                                    uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.settings_row_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->attempts.push_back(id);
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.settings_section_remove = bridge.pause_row_remove;
+    CHECK(dir.write("owner.luau", R"(
+        local adapter = require("game_ui_native")
+        local resolve = adapter.provider_from
+        local probes, online = 0, true
+        adapter.provider_from = function(g)
+            probes += 1
+            if online then return resolve(g) end
+            return nil
+        end
+        local UI = require("game_ui")
+        local done = false
+        vise.on_tick(function()
+            probes = 0
+            UI.update()
+            assert(probes == 1, "provider probes per update: " .. tostring(probes))
+            assert(UI.capabilities.pause_rows == (if online then "native" else false))
+            if done then
+                online = true
+                return
+            end
+            done = true
+            assert(UI.pause.remove(assert(UI.pause.row({text = "first"}))))
+            assert(UI.radio.remove_station(assert(UI.radio.add_station({name = "first"}))))
+            assert(UI.pause.row({text = "second"}) == 3)
+            assert(UI.radio.add_station({name = "second"}) == 4)
+            assert(UI.settings.section({title = "Display"}) == 5)
+            assert(UI.settings.row({section = 5, label = "Timer"}) == 6)
+            UI.close_all()
+            online = false
+        end)
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(settle());
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    // Section removal retires its failed row. Only the pause row needs retry.
+    CHECK(state.attempts == std::vector<uint32_t>({1u, 2u, 3u, 4u, 6u, 5u}));
+    CHECK(dir.write("owner.luau", "vise.log('replacement')"));
+    CHECK(settle());
+    CHECK(host.logs.tick_failures == 0 && host.logs.unload_failures == 0);
+    CHECK(host.logs.last_info() == "replacement");
+    CHECK(state.attempts == std::vector<uint32_t>({1u, 2u, 3u, 4u, 6u, 5u, 3u}));
+    host.plugin.stop();
+    return true;
+}
+
+bool settings_callbacks()
+{
+    struct Settings {
+        uint32_t next = 0;
+        std::vector<uint32_t> polls;
+    } settings;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &settings;
+    bridge.settings_row_add_ex = [](void* ctx, uint32_t, const char*, int32_t, int32_t,
+                                    uint32_t* out) -> vise_status_t {
+        *out = ++static_cast<Settings*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.settings_row_remove = [](void*, uint32_t) -> vise_status_t { return VISE_OK; };
+    bridge.settings_section_remove = bridge.settings_row_remove;
+    bridge.settings_row_poll = [](void* ctx, uint32_t id, int32_t* value,
+                                  int32_t* changed) -> vise_status_t {
+        static_cast<Settings*>(ctx)->polls.push_back(id);
+        *value = id == 1u ? 0 : 1;
+        *changed = 1;
+        return VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.queue(R"(
+        local s = vise.gameui.settings
+        assert(not s.row_add(10, "bad", 0.5, 0))
+        assert(not s.row_add(10, "bad", 0, 0.5))
+        assert(not s.row_add(10, "bad", 0, {}))
+        local first, second
+        first = assert(s.row_add(10, "first", "bool", false, function(value)
+            assert(value == false)
+            assert(s.row_remove(first))
+            assert(s.row_remove(second))
+            assert(s.row_add(10, "replacement", 0, 1, function(on)
+                assert(on == true)
+                vise.log("replacement")
+                assert(s.section_remove(10))
+            end))
+            error("removed callback")
+        end))
+        second = assert(s.row_add(10, "second", 0, 1, function() error("stale") end))
+        assert(s.row_add(10, "third", 0, 0, function(value)
+            assert(value == true)
+            vise.log("third")
+        end))
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls == std::vector<uint32_t>({1u, 3u}));
+    CHECK(host.logs.last_info() == "third");
+    CHECK(host.logs.errors.size() == 2u && host.logs.errors[1].find("removed callback") != std::string::npos);
+    settings.polls.clear();
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls == std::vector<uint32_t>({3u, 4u}));
+    CHECK(host.logs.last_info() == "replacement");
+    settings.polls.clear();
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls.empty() && host.logs.errors.size() == 2u);
+
+    // Rebinding the same table preserves callbacks. A new host may reuse
+    // every numeric ID, so none of the old rows may be polled there.
+    CHECK(host.queue(R"(
+        assert(vise.gameui.settings.row_add(11, "old host", 0, true, function()
+            vise.log("old row")
+        end))
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls == std::vector<uint32_t>({5u, 5u}));
+    Settings other;
+    auto replacement = bridge;
+    replacement.ctx = &other;
+    CHECK(host.set_gameui_bridge(&replacement) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(other.polls.empty());
+    host.plugin.stop();
+    return true;
+}
+
+bool module_reload()
+{
+    TempDir dir("module-reload");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib/sub"));
+    CHECK(dir.write("independent.luau", "vise.log('independent init')"));
+    CHECK(dir.write("consumer.luau", R"(
+        local value = require("wrapper")
+        vise.log("consumer init")
+        vise.on_tick(function() vise.log(value) end)
+    )"));
+    CHECK(dir.write("lib/wrapper.luau", "return require('sub/value')"));
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 1);
+
+    // Repair a missing transitive dependency without touching the root.
+    CHECK(dir.write("lib/sub/value.luau", "return 'one'"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "one");
+    CHECK(dir.write("lib/sub/value.luau", "return 'two'"));
+    CHECK(poll() && host.logs.last_info() == "one");
+    CHECK(poll() && host.logs.last_info() == "two");
+
+    // A broken edit is logged once. Reverting preserves the running VM.
+    CHECK(dir.write("lib/sub/value.luau", "return ("));
+    CHECK(poll() && poll() && poll() && poll());
+    CHECK(host.logs.reload_failures == 2 && host.logs.last_info() == "two");
+    CHECK(dir.write("lib/sub/value.luau", "return 'two'"));
+    CHECK(poll() && poll());
+    CHECK(std::filesystem::remove(dir.path / "lib/sub/value.luau"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 3 && host.logs.last_info() == "two");
+    CHECK(dir.write("lib/wrapper.luau", "return 'new'"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "new");
+    CHECK(dir.write("lib/sub/value.luau", "return 'unused'"));
+    CHECK(poll() && poll());
+    const auto& logs = host.logs.infos;
+    CHECK(std::count(logs.begin(), logs.end(), "consumer init") == 3);
+    CHECK(std::count(logs.begin(), logs.end(), "independent init") == 1);
+    CHECK(host.logs.tick_failures == 0);
+    host.plugin.stop();
+    return true;
+}
+
 bool require_and_config_limits()
 {
     // 1. Unit tests: vise.ini limit parsing and safe clamping.
@@ -3808,6 +4846,73 @@ bool linux_evdev_input_tests()
     return true;
 }
 
+bool menu_owner_tests()
+{
+    // This scenario runs in its own process. Redirect the mailbox before loading the DLL.
+    TempDir dir("menu-owners");
+    CHECK(dir.path.is_absolute());
+#ifdef _WIN32
+    CHECK(_wputenv_s(L"LOCALAPPDATA", dir.path.c_str()) == 0);
+#else
+    CHECK(::setenv("TMPDIR", dir.path.c_str(), 1) == 0);
+#endif
+    const auto mailbox = dir.path / "VISE";
+    CHECK(vise::luau::resolve_menu_bridge_dir() == mailbox);
+    const auto file = mailbox / "custom_menu.json";
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"a","title":"Alpha"}]}'))
+    )"));
+    CHECK(dir.write("b.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"b","title":"Bravo"}]}'))
+    )"));
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    std::string json;
+    auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK &&
+               read_file_text(file, json);
+    };
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 0);
+    CHECK(json.find("Alpha") != std::string::npos && json.find("Bravo") != std::string::npos);
+    const auto both = json;
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"c","title":"Charlie"}]}'))
+        error("abort replacement")
+    )"));
+    CHECK(settle() && json == both && host.logs.reload_failures == 1);
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.menu.sync('{"menus":[{"id":"b","title":"Collision"}]}'))
+    )"));
+    CHECK(settle() && json == both && host.logs.reload_failures == 2);
+    CHECK(dir.write("a.luau", R"(
+        vise.on_tick(function()
+            assert(vise.menu.sync('{"menus":[{"id":"c","title":"Charlie"}]}'))
+            if vise.menu.poll_cmd() then vise.log("owner received click") end
+        end)
+    )"));
+    CHECK(settle());
+    CHECK(json.find("Alpha") == std::string::npos && json.find("Charlie") != std::string::npos &&
+          json.find("Bravo") != std::string::npos);
+    CHECK(dir.write("listener.luau", R"(
+        assert(not vise.menu.sync('{"menus":[{"id":"c!","title":"Collision"}]}'))
+        vise.on_tick(function() assert(vise.menu.poll_cmd() == nil) end)
+    )"));
+    CHECK(dir.write("VISE/custom_menu_cmd.json",
+                    R"({"seq":1,"menu_id":"c","item_id":"run","type":"action"})"));
+    CHECK(settle() && host.logs.tick_failures == 0);
+    CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(), "owner received click") > 0);
+    CHECK(std::filesystem::remove(dir.path / "b.luau"));
+    CHECK(settle());
+    CHECK(json.find("Charlie") != std::string::npos && json.find("Bravo") == std::string::npos);
+    CHECK(dir.write("a.luau", "return true"));
+    CHECK(settle() && json == R"({"menus":[]})");
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 2);
+    host.plugin.stop();
+    return true;
+}
+
 bool menu_bridge_and_libs_tests()
 {
     // 1. Unit tests for sandboxed C++ menu bridge helpers (in isolated TempDir).
@@ -3856,6 +4961,42 @@ bool menu_bridge_and_libs_tests()
         std::string bridge_src;
         CHECK(read_file_text(lib_src_dir / "math_helpers.luau", math_src));
         CHECK(read_file_text(lib_src_dir / "menu_bridge.luau", bridge_src));
+
+        // A newly loaded bridge must ignore the last command left on disk.
+        // Simulate the mailbox without touching the user's menu files.
+        {
+            TempDir mailbox("menu-mailbox");
+            CHECK(!mailbox.path.empty());
+            CHECK(std::filesystem::create_directories(mailbox.path / "lib"));
+            CHECK(mailbox.write("lib/menu_bridge.luau", std::string(R"(
+                local reads = 0
+                local vise = { menu = { poll_cmd = function()
+                    reads += 1
+                    local seq = if reads <= 2 then 12 else 13
+                    return '{"seq":' .. seq .. ',"menu_id":"tools","item_id":"run","type":"action"}'
+                end } }
+            )") + bridge_src));
+            CHECK(mailbox.write("menu.luau", R"(
+                local bridge = require("menu_bridge").new()
+                local hits = 0
+                bridge:add_menu("tools", "Tools"):add_action("run", "Run", "", function()
+                    hits += 1
+                end)
+                assert(bridge:poll() == nil and hits == 0)
+                assert(bridge:poll().seq == 13 and hits == 1)
+                assert(bridge:poll() == nil and hits == 1)
+                local reset = '{"session":"next","seq":1,"menu_id":"tools","item_id":"run","type":"action"}'
+                assert(bridge:dispatch_command_json(reset) and hits == 2)
+                assert(bridge:dispatch_command_json(reset) == nil and hits == 2)
+                assert(bridge:dispatch_command_json('{"seq":2,"menu_id":"tools","item_id":"run","type":"toggle"}') == nil)
+                vise.log("mailbox ok")
+            )"));
+            Host host;
+            CHECK(host.start() && host.watch(mailbox.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.last_info() == "mailbox ok");
+            host.plugin.stop();
+        }
 
         TempDir root("lib-modules-vm");
         CHECK(!root.path.empty());
@@ -3926,6 +5067,14 @@ bool menu_bridge_and_libs_tests()
                 end)
 
                 local json_out = bridge:to_json()
+                assert(not pcall(function() page:add_action("cruise_engaged!", "Duplicate") end))
+                assert(not pcall(function() page:add_toggle("speed_up?", "Duplicate") end))
+                assert(not pcall(function() MenuBridge.new():add_menu("cruise_control!", "Duplicate") end))
+                assert(bridge:to_json() == json_out)
+                local euro = string.char(226, 130, 172)
+                assert(MenuBridge.sanitize_text("ab" .. euro, 4) == "ab")
+                assert(MenuBridge.sanitize_text("ab" .. euro, 5) == "ab" .. euro)
+                assert(MenuBridge.sanitize_text("abc", 0) == "")
                 assert(string.find(json_out, '"menus":[{', 1, true) ~= nil)
                 assert(string.find(json_out, '"id":"cruise_control"', 1, true) ~= nil)
                 assert(string.find(json_out, '"type":"toggle","value":false', 1, true) ~= nil)
@@ -4542,6 +5691,18 @@ bool list_menu_helpers_tests()
         CHECK(list_logged(host, "EVENT picked 2"));
         st.calls.clear();
         CHECK(host.logs.tick_failures == 0u && host.logs.reload_failures == 0u);
+        // Reload with an open menu. The replacement does not import the helper
+        // and cannot clean up the old VM's labels or release gameplay input.
+        CHECK(list_tick(host, st, 0u, 1));
+        CHECK(st.words.size() == 2u);
+        st.calls.clear();
+        CHECK(dir.write("list_driver.luau", "vise.log('replaced')"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(st.words.size() == 2u);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(list_logged(host, "replaced"));
+        CHECK(list_calls_are(st, "reload", {"close", "clear INTERACT_DEFUSE", "clear INTERACT_INTIMIDATE"}));
+        CHECK(st.words.empty() && host.logs.unload_failures == 0u);
         host.plugin.stop();
     }
 
@@ -4610,6 +5771,16 @@ bool directory_watch_unit_tests()
         CHECK(snapshot->contains(u8"ok.luau"));
         CHECK(watch.oversized().size() == 1u);
         CHECK(watch.oversized().contains(u8"too_big.luau"));
+        CHECK(watch.poll(0.25) == nullptr);
+
+        // Content changes must be detected even when metadata is identical.
+        const auto modified = std::filesystem::last_write_time(dir.path / "ok.luau");
+        CHECK(dir.write("ok.luau", "return 2\n"));
+        std::filesystem::last_write_time(dir.path / "ok.luau", modified);
+        CHECK(watch.poll(0.25, true) == nullptr);
+        snapshot = watch.poll(0.25, true);
+        CHECK(snapshot && snapshot->at(u8"ok.luau") == "return 2\n");
+        CHECK(watch.poll(0.25, true) == snapshot);
         CHECK(watch.poll(0.25) == nullptr);
 
         // Still oversized at another size: the same snapshot, nothing new to report.
@@ -4787,15 +5958,71 @@ bool directory_watch_unit_tests()
     return true;
 }
 
-bool has_info(const Logs& logs, std::string_view line)
-{
-    return std::find(logs.infos.begin(), logs.infos.end(), line) != logs.infos.end();
-}
-
 // vise.on_unload: cleanup handlers that run when a script is replaced by a reload, removed from
 // the watched folder, or released at plugin shutdown.
+bool prompt_unload_test()
+{
+    TempDir dir("prompt-unload");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    std::string source;
+    CHECK(read_file_text(lib / "prompt_helpers.luau", source));
+    CHECK(dir.write("lib/prompt_helpers.luau", source));
+    CHECK(dir.write("prompt.luau", R"(
+        local Prompt = require("prompt_helpers")
+        local created = false
+        vise.on_tick(function()
+            if created then return end
+            created = true
+            assert(Prompt.at(1, 2, 3) == 41)
+            assert(Prompt.at(1, 2, 3) == 42)
+            assert(Prompt.remove(41))
+        end)
+    )"));
+
+    vise::core::NativeRegistry reg;
+    uint64_t next_id = 41u;
+    std::vector<uint64_t> removed;
+    auto create = [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64((*static_cast<uint64_t*>(user))++);
+        return VISE_OK;
+    };
+    auto ok = [](void*, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto remove = [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<std::vector<uint64_t>*>(user)->push_back(ctx.arg_u64(0u));
+        return VISE_OK;
+    };
+    CHECK(reg.register_native(1u, create, &next_id, "PLAYER::_REGISTER_STANDALONE_INTERACTION") == VISE_OK);
+    CHECK(reg.register_native(2u, ok, nullptr, "VISE::_SET_INTERACTION_PROMPT_TEXT") == VISE_OK);
+    CHECK(reg.register_native(3u, ok, nullptr, "PLAYER::_GRANT_INTERACTION") == VISE_OK);
+    CHECK(reg.register_native(4u, ok, nullptr, "PLAYER::IS_PLAYER_CONTROL_ON") == VISE_OK);
+    CHECK(reg.register_native(5u, remove, &removed, "PLAYER::_UNREGISTER_STANDALONE_INTERACTION") == VISE_OK);
+    Host host;
+    host.core.set_native_registry(&reg);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(settle());
+    CHECK(host.logs.tick_failures == 0 && removed.size() == 1u && removed.front() == 41u);
+    CHECK(dir.write("prompt.luau", "error('bad edit')"));
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 1 && removed.size() == 1u);
+    CHECK(std::filesystem::remove(dir.path / "prompt.luau"));
+    CHECK(settle());
+    CHECK(host.logs.unload_failures == 0 && removed.size() == 2u && removed.back() == 42u);
+    host.plugin.stop();
+    return true;
+}
+
 bool unload_handlers_tests()
 {
+    CHECK(prompt_unload_test());
     // Part 1: watched folder. Reload, rejected reload, removal and shutdown.
     {
         unsigned cleanup_calls = 0;
@@ -5679,6 +6906,92 @@ bool game_ui_map_points_tests()
     CHECK(ticks(40));
     CHECK(title.adds == 2 && title.live.empty());
     CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+
+    // Closing a map must survive the periodic blip repair pass. New points
+    // are still live, and saving one keeps previously closed persistent rows.
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        local first = true
+        vise.on_tick(function()
+            if first then
+                first = false
+                assert(UI.map.poi("Saved", {7, 8, 9}, "custom"))
+                assert(UI.map.poi("Temp", {7, 8, 9}, "custom", {persist = false}))
+                UI.close_all()
+                assert(UI.map.poi("New", {7, 8, 9}, "custom"))
+                local rows = vise.storage.get("gameui_map_pois")
+                assert(#rows == 2 and rows[1].name == "Saved" and rows[2].name == "New")
+            end
+            UI.update()
+        end)
+    )"));
+    CHECK(ticks(65));
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    CHECK(title.adds == 5 && title.live.size() == 1u);
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        vise.on_tick(function()
+            UI.update()
+            if #UI.map.list_pois() == 2 then
+                assert(UI.map.clear())
+                vise.log("cleared restored points")
+            end
+        end)
+    )"));
+    CHECK(ticks(4));
+    CHECK(has_info(host.logs, "cleared restored points"));
+    CHECK(title.adds == 7 && title.live.empty());
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+
+    // Every labelled point costs seven JSON nodes. A full list must survive
+    // both the per-value storage limit and a fresh VM reading the file.
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        local count = 0
+        vise.on_tick(function()
+            if count == 128 then return end
+            count += 1
+            local id, err = UI.map.poi("Point " .. count, {7, 8, 9}, "custom", {label = 123})
+            assert(id == count and err == nil, tostring(err))
+            if count == 128 then
+                local rows = vise.storage.get("gameui_map_pois")
+                assert(#rows == 128 and rows[128].label == 123)
+                vise.log("full map saved")
+            end
+        end)
+    )"));
+    CHECK(ticks(130));
+    CHECK(host.logs.tick_failures == 0 && has_info(host.logs, "full map saved"));
+    CHECK(dir.write("points.luau", R"(
+        local rows = require("game_ui").map.list_pois()
+        assert(#rows == 128 and rows[128].name == "Point 128")
+        vise.log("full map loaded")
+    )"));
+    CHECK(ticks(2));
+    CHECK(host.logs.reload_failures == 0 && has_info(host.logs, "full map loaded"));
+    CHECK(title.live.empty());
+
+    // A read-only store returns false without throwing. A point can still be
+    // displayed, but the caller must know it was not saved.
+    CHECK(dir.write(".data/points.json", "{broken"));
+    CHECK(dir.write("points.luau", R"(
+        local UI = require("game_ui")
+        vise.on_tick(function()
+            local id, warning = UI.map.poi("Unsaved", {7, 8, 9}, "custom")
+            assert(id and string.find(warning, "could not be saved", 1, true))
+            local removed, err = UI.map.remove_poi(id)
+            assert(not removed and err)
+            local temp = assert(UI.map.poi("Temporary", {7, 8, 9}, "custom", {persist = false}))
+            assert(UI.map.remove_poi(temp))
+            vise.log("write failure reported")
+        end)
+    )"));
+    CHECK(ticks(2));
+    CHECK(host.logs.tick_failures == 0 && has_info(host.logs, "write failure reported"));
+    CHECK(title.live.empty());
+    std::string original;
+    CHECK(read_file_text(dir.path / ".data/points.json", original) && original == "{broken");
+    host.plugin.stop();
     return true;
 }
 
@@ -6555,6 +7868,31 @@ bool ui_kit_tests()
             assert(released[TABS] == 1 and released[CONTROLS] == nil, "tabs given back after 11 s unused")
             Draw.begin_frame(5.5)
             assert(released[TABS] == 1, "given back once")
+            -- A temporary refusal must not lose the last hold or spin every frame.
+            local attempts = 0
+            Draw.hooks.texture_set_release = function(set)
+                attempts += 1
+                if attempts == 1 then return false, "unavailable" end
+                return true
+            end
+            Draw.begin_frame(5.5)
+            assert(attempts == 1)
+            Draw.begin_frame(0.5)
+            assert(attempts == 1)
+            Draw.begin_frame(0.5)
+            assert(attempts == 2, "retry the failed release")
+            Draw.icon("lock", 0, 0, 32, 32)
+
+            -- No keys or delayed releases from the old host survive a rebind.
+            Draw.hooks.generation = function() return 100 end
+            Draw.hooks.game_atlas = function() return nil, "building" end
+            Draw.state.atlas_key = "stale"
+            Draw.begin_frame(11)
+            assert(Draw.state.atlas_key == nil and Draw.font_source() == "kit")
+            assert(attempts == 2, "old holds belong to the old host")
+            Draw.text("A", 0, 0, {size = 30})
+            assert(Draw.state.record[1][10] ~= GAME)
+            Draw.hooks.generation = nil
             Draw.hooks.game_atlas, Draw.hooks.texture_set, Draw.hooks.texture_set_release = nil, nil, nil
             vise.log("UI_KIT_LOOK_OK")
         end)
@@ -6636,6 +7974,7 @@ struct FakeSetBridge {
     int releases = 0;
     int shared_asks = 0;
     int shared_releases = 0;
+    bool refuse_release = false;
 };
 FakeSetBridge g_fake_sets;
 
@@ -6657,6 +7996,10 @@ vise_status_t VISE_CALL fake_texture_set_request(void*, uint64_t key, int32_t* o
 vise_status_t VISE_CALL fake_texture_set_release(void*, uint64_t key)
 {
     if (key == 0x4444u) {
+        if (g_fake_sets.refuse_release) {
+            g_fake_sets.refuse_release = false;
+            return VISE_ERR_UNAVAILABLE;
+        }
         ++g_fake_sets.shared_releases;
         return VISE_OK;
     }
@@ -6801,8 +8144,52 @@ bool gameui_atlas_tests()
     CHECK(g_fake_sets.asks == 2 && g_fake_sets.releases == 1);
     CHECK(has_info(host.logs, "SHARE_A_RELEASED") && has_info(host.logs, "SHARE_B_RELEASED"));
     CHECK(g_fake_sets.shared_asks == 3 && g_fake_sets.shared_releases == 1);
+
+    const auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(dir.write("owner.luau", R"(
+        local ok, err = vise.gameui.texture_set_release("0x4444")
+        assert(not ok and err == "not_found")
+        assert(vise.gameui.texture_set("0x4444"))
+    )"));
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 0 && g_fake_sets.shared_releases == 1);
+    CHECK(dir.write("owner.luau", R"(
+        assert(vise.gameui.texture_set("0x4444"))
+        error("abort replacement")
+    )"));
+    CHECK(settle());
+    CHECK(host.logs.reload_failures == 1 && g_fake_sets.shared_releases == 1);
+    CHECK(std::filesystem::remove(dir.path / "owner.luau"));
+    CHECK(settle());
+    CHECK(g_fake_sets.shared_releases == 2);
+
+    // Rebinding the same host keeps its hold. A different host must never
+    // receive a release for a key acquired through the original table.
+    CHECK(dir.write("owner.luau", "assert(vise.gameui.texture_set('0x4444'))"));
+    CHECK(settle());
+    CHECK(host.set_gameui_bridge(&fake.api) == VISE_OK && g_fake_sets.shared_releases == 2);
+    auto replacement = fake.api;
+    CHECK(host.set_gameui_bridge(&replacement) == VISE_OK && g_fake_sets.shared_releases == 3);
+    CHECK(std::filesystem::remove(dir.path / "owner.luau"));
+    CHECK(settle() && g_fake_sets.shared_releases == 3);
+    CHECK(dir.write("owner.luau", "assert(vise.gameui.texture_set('0x4444'))"));
+    CHECK(settle());
     CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+    CHECK(g_fake_sets.shared_releases == 4);
+    CHECK(host.set_gameui_bridge(&fake.api) == VISE_OK);
+    g_fake_sets.refuse_release = true;
+    CHECK(dir.write("owner.luau", R"(
+        assert(vise.gameui.texture_set("0x4444"))
+        local ok, err = vise.gameui.texture_set_release("0x4444")
+        assert(not ok and err == "unavailable")
+        assert(vise.gameui.texture_set_release("0x4444"))
+        assert(vise.gameui.texture_set("0x4444"))
+    )"));
+    CHECK(settle() && host.logs.reload_failures == 1 && g_fake_sets.shared_releases == 5);
     host.plugin.stop();
+    CHECK(g_fake_sets.shared_releases == 6);
     return true;
 }
 
@@ -6967,6 +8354,321 @@ bool error_messages_tests()
         CHECK(calls == 1u);
         host.plugin.stop();
     }
+    return true;
+}
+
+bool phone_home_apps_tests()
+{
+    struct PhoneHome {
+        uint32_t launches = 0u;
+        bool present = false;
+        bool supported = false;
+        unsigned pictures = 0u;
+    } phone;
+    constexpr uint64_t icon_key = 0xF123456789ABCDEFull;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &phone;
+    bridge.status = [](void* ctx, const char** out) -> vise_status_t {
+        *out = static_cast<PhoneHome*>(ctx)->supported ? "phone_app_events=ready"
+                                                     : "phone_app_events=not_supported";
+        return VISE_OK;
+    };
+    bridge.picture_load = [](void* ctx, const char* path, const char*, uint64_t* out) -> vise_status_t {
+        ++static_cast<PhoneHome*>(ctx)->pictures;
+        if (std::strcmp(path, "icons/eats.png") != 0)
+            return VISE_ERR_NOT_FOUND;
+        *out = icon_key;
+        return VISE_OK;
+    };
+    bridge.phone_app_add = [](void* ctx, const char* name, const char* label, uint64_t key,
+                              uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<PhoneHome*>(ctx);
+        if (std::strcmp(name, "eats") != 0 || !label || std::strcmp(label, "ViceEats") != 0 ||
+            key != icon_key)
+            return VISE_ERR_INVALID_ARG;
+        state.present = true;
+        *out = 19u;
+        return VISE_ERR_UNAVAILABLE; // id assigned while the phone is closed
+    };
+    bridge.phone_app_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& state = *static_cast<PhoneHome*>(ctx);
+        if (id != 19u || !state.present)
+            return VISE_ERR_NOT_FOUND;
+        state.present = false;
+        state.launches = 0u;
+        return VISE_OK;
+    };
+    bridge.phone_app_poll = [](void* ctx, uint32_t id, uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<PhoneHome*>(ctx);
+        if (id != 19u || !state.present)
+            return VISE_ERR_NOT_FOUND;
+        *out = state.launches != 0u ? id : 0u;
+        if (*out != 0u)
+            --state.launches;
+        return VISE_OK;
+    };
+
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("phone-home-apps");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+    for (const char* name : {"game_ui", "game_ui_native", "phone_app", "prompt_helpers",
+                             "list_menu_helpers"}) {
+        std::string source;
+        const auto path = std::string(name) + ".luau";
+        CHECK(read_file_text(lib / path, source));
+        CHECK(dir.write(("lib/" + path).c_str(), source));
+    }
+    CHECK(dir.write("phone-home.luau", R"lua(
+        local GameUI = require("game_ui")
+        local PhoneApp = require("phone_app")
+        local phase = 0
+        local launches = 0
+        vise.on_tick(function()
+            phase += 1
+            GameUI.update()
+            if phase == 1 then
+                assert(GameUI.capabilities.phone_app_events == false)
+                local unavailable, why = GameUI.phone.app({
+                    id = "eats", icon_path = "icons/eats.png", on_open = function() end,
+                })
+                assert(unavailable == nil and why == "not_supported")
+                vise.log("PHONE_APP_UNSUPPORTED")
+            elseif phase == 2 then
+                assert(GameUI.capabilities.phone_app_events == "native")
+                assert(GameUI.phone.app({ id = "eats" }) == nil)
+                assert(GameUI.phone.app({ id = "eats", icon_path = "icons/missing.png" }) == nil)
+                assert(PhoneApp.register_home({
+                    id = "eats", label = "ViceEats", icon_path = "icons/eats.png",
+                    on_open = function(id)
+                        launches += 1
+                        assert(id == 19)
+                        assert(GameUI.phone.remove("app", id))
+                    end,
+                }) == 19)
+                assert(vise.gameui.phone.app_poll(19) == 0)
+                vise.log("PHONE_APP_QUEUED")
+            elseif phase == 3 then
+                assert(launches == 1)
+                assert(vise.gameui.phone.app_poll(19) == false)
+                assert(GameUI.phone.app({
+                    id = "eats", label = "ViceEats", icon_key = "0xF123456789ABCDEF",
+                    on_open = function()
+                        launches += 1
+                    end,
+                }) == 19)
+                vise.log("PHONE_APP_REPLACED")
+            elseif phase == 4 then
+                assert(launches == 1)
+                GameUI.close_all()
+                assert(vise.gameui.phone.app_poll(19) == false)
+                vise.log("PHONE_APP_CLOSED")
+            end
+        end)
+    )lua"));
+
+    {
+        Host legacy_host(false);
+        CHECK(legacy_host.start() && legacy_host.set_gameui_bridge != nullptr);
+        auto legacy = bridge;
+        legacy.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_app_poll));
+        CHECK(legacy_host.set_gameui_bridge(&legacy) == VISE_OK);
+        CHECK(legacy_host.queue(R"lua(
+            local opened, why = vise.gameui.phone.app_poll(19)
+            assert(opened == false and why == "not_supported")
+            vise.log("PHONE_APP_LEGACY")
+        )lua") == VISE_OK);
+        CHECK(legacy_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(legacy_host.logs, "PHONE_APP_LEGACY"));
+        legacy_host.plugin.stop();
+    }
+    Host host(false);
+    CHECK(host.start() && host.set_gameui_bridge != nullptr);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int i = 0; i < 4 && !has_info(host.logs, "PHONE_APP_UNSUPPORTED"); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_UNSUPPORTED") && phone.pictures == 0u);
+    phone.supported = true;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_QUEUED") && phone.present && phone.pictures == 2u);
+    phone.launches = 1u;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_REPLACED") && phone.present && phone.launches == 0u);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "PHONE_APP_CLOSED") && !phone.present);
+    host.plugin.stop();
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    return true;
+}
+
+bool phone_contacts_tests()
+{
+    struct Contacts {
+        std::array<bool, 2> live{};
+        std::array<uint32_t, 2> polls{};
+        uint32_t called = 0u;
+        bool supported = false;
+    } contacts;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &contacts;
+    bridge.status = [](void* ctx, const char** out) -> vise_status_t {
+        *out = static_cast<Contacts*>(ctx)->supported
+            ? "phone_contacts=ready"
+            : "phone_contacts=not_supported";
+        return VISE_OK;
+    };
+    bridge.phone_contact_add = [](void* ctx, uint32_t id, const char* name, const char* subtitle,
+                                  uint64_t picture, uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<Contacts*>(ctx);
+        if (!state.supported)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (std::strcmp(name, "Handler") == 0 &&
+            (std::strcmp(subtitle, "Contracts") != 0 || picture != 0x1234u))
+            return VISE_ERR_INVALID_ARG;
+        if (id != 0u) {
+            if (id > state.live.size() || !state.live[id - 1u])
+                return VISE_ERR_NOT_FOUND;
+            *out = id;
+            return VISE_OK;
+        }
+        for (std::size_t i = 0u; i < state.live.size(); ++i) {
+            if (state.live[i])
+                continue;
+            state.live[i] = true;
+            *out = static_cast<uint32_t>(i + 1u);
+            return VISE_OK;
+        }
+        return VISE_ERR_OUT_OF_MEMORY;
+    };
+    bridge.phone_contact_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& state = *static_cast<Contacts*>(ctx);
+        if (id == 0u || id > state.live.size() || !state.live[id - 1u])
+            return VISE_ERR_NOT_FOUND;
+        state.live[id - 1u] = false;
+        if (state.called == id)
+            state.called = 0u;
+        return VISE_OK;
+    };
+    bridge.phone_contact_poll = [](void* ctx, uint32_t id, uint32_t* out) -> vise_status_t {
+        auto& state = *static_cast<Contacts*>(ctx);
+        if (id == 0u || id > state.live.size() || !state.live[id - 1u])
+            return VISE_ERR_NOT_FOUND;
+        ++state.polls[id - 1u];
+        *out = state.called == id ? id : 0u;
+        if (*out != 0u)
+            state.called = 0u;
+        return VISE_OK;
+    };
+
+    {
+        auto legacy = bridge;
+        legacy.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_contact_add));
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&legacy) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local id, err = vise.gameui.phone_contact_add("Handler")
+            assert(id == false and err == "not_supported")
+            local called, why = vise.gameui.phone_contact_poll(1)
+            assert(called == false and why == "not_supported")
+            vise.log("LEGACY_CONTACTS_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "LEGACY_CONTACTS_OK"));
+        host.plugin.stop();
+    }
+
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("phone-contacts");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        std::string source;
+        const auto path = std::string(name) + ".luau";
+        CHECK(read_file_text(lib / path, source));
+        CHECK(dir.write(("lib/" + path).c_str(), source));
+    }
+    CHECK(dir.write("contacts.luau", R"lua(
+        local GameUI = require("game_ui")
+        local registered: number? = nil
+        local phase = 0
+        local called = 0
+        vise.on_tick(function()
+            phase += 1
+            GameUI.update()
+            if phase == 1 then
+                assert(GameUI.capabilities.phone_contacts == false)
+                assert(GameUI.capabilities.phone_dial == false)
+                assert(GameUI.capabilities.phone_call == false)
+                local id, err = GameUI.phone.contact({ name = "Handler" })
+                assert(id == nil and err == "not_supported")
+                vise.log("CONTACTS_UNSUPPORTED")
+            elseif phase == 2 then
+                assert(GameUI.capabilities.phone_contacts == "native")
+                local id = assert(GameUI.phone.contact({
+                    name = "Handler", subtitle = "Contracts", picture = "0x1234",
+                    on_call = function()
+                        called = -1
+                    end,
+                }))
+                registered = id
+                assert(GameUI.phone.contact({
+                    id = id, name = "Updated", on_call = function(value)
+                        called = value
+                    end,
+                }) == id)
+                local other = assert(GameUI.phone.contact({ name = "Dispatcher" }))
+                local extra, why = GameUI.phone.contact({ name = "Capacity" })
+                assert(extra == nil and why == "out_of_memory")
+                GameUI.update()
+                assert(GameUI.phone.remove("contact", other))
+                local bad, err = vise.gameui.phone_contact_add("bad\0name")
+                assert(bad == false and err == "invalid_arg")
+                vise.log("CONTACTS_REGISTERED")
+            elseif phase == 3 then
+                assert(called == registered)
+                assert(vise.gameui.phone_contact_poll(registered) == 0)
+                GameUI.close_all()
+                assert(vise.gameui.phone_contact_poll(registered) == false)
+                vise.log("CONTACTS_CLOSED")
+            elseif phase == 4 then
+                assert(type(vise.gameui.phone_contact_add("Unload")) == "number")
+                vise.log("CONTACTS_UNLOAD_READY")
+            end
+        end)
+    )lua"));
+
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge != nullptr);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int i = 0; i < 4 && !has_info(host.logs, "CONTACTS_UNSUPPORTED"); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_UNSUPPORTED"));
+    contacts.supported = true;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_REGISTERED"));
+    CHECK(contacts.live[0] && !contacts.live[1]);
+    CHECK(contacts.polls[1] == 1u);
+    contacts.called = 1u;
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_CLOSED"));
+    CHECK(!contacts.live[0] && !contacts.live[1]);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(has_info(host.logs, "CONTACTS_UNLOAD_READY"));
+    CHECK(contacts.live[0]);
+    host.plugin.stop();
+    CHECK(!contacts.live[0] && !contacts.live[1]);
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
     return true;
 }
 
@@ -7588,8 +9290,24 @@ int main(int argc, char** argv)
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
+    if (scenario == "gameui_choices")
+        return gameui_choices() ? 0 : 1;
+    if (scenario == "gameui_demo")
+        return gameui_demo() ? 0 : 1;
+    if (scenario == "gameui_ownership")
+        return gameui_ownership() ? 0 : 1;
+    if (scenario == "gameui_pages")
+        return gameui_pages() ? 0 : 1;
+    if (scenario == "gameui_cleanup")
+        return gameui_partial_bridge() && gameui_cleanup() && gameui_radio_owners() ? 0 : 1;
+    if (scenario == "settings_callbacks")
+        return settings_callbacks() ? 0 : 1;
+    if (scenario == "module_reload")
+        return module_reload() ? 0 : 1;
     if (scenario == "require_and_config")
         return require_and_config_limits() ? 0 : 1;
+    if (scenario == "menu_owners")
+        return menu_owner_tests() ? 0 : 1;
     if (scenario == "menu_bridge_and_libs")
         return menu_bridge_and_libs_tests() ? 0 : 1;
     if (scenario == "list_menu_helpers")
@@ -7606,12 +9324,16 @@ int main(int argc, char** argv)
         return error_messages_tests() ? 0 : 1;
     if (scenario == "phone_canvas")
         return phone_canvas_tests() ? 0 : 1;
+    if (scenario == "phone_contacts")
+        return phone_contacts_tests() ? 0 : 1;
+    if (scenario == "phone_home_apps")
+        return phone_home_apps_tests() ? 0 : 1;
     if (scenario == "ui_kit")
         return ui_kit_tests() ? 0 : 1;
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

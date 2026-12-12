@@ -4,8 +4,8 @@
 
 ## Phone
 
-Phone surfaces are being landed in milestones. M0 (wallpaper) and M1 (one grid app) are live; the
-rest answer **NOT_SUPPORTED** with argument validation in place. The phone is not native UI: its home
+The native bridge tracks the wallpaper key and adds custom tiles to the home grid.
+Tile launches use the phone event queue. See the [1.0.2.1 bindings and render-target trace](../re-deep/phone-3d-apps-1.0.2.1.md). The phone is not native UI: its home
 grid, reminders, WhatUp conversations, social feed and wallpaper are **script-heap objects owned by
 the phone's script** (`cellphone` `0xC44A10D7`). The handbook's proven implementations hook the
 script command stream and mutate those objects with the VM's type registration, GC handles and list
@@ -14,7 +14,10 @@ an unregistered object and no draw.
 
 | Surface | State | Missing piece |
 |---|---|---|
-| `phone.app_add` / `app_remove` | implemented | One grid icon added inside the phone's fill window; remove takes only ours out. |
+| `phone.app_add` / `app_remove` | implemented | Tiles use an explicit picture key and land during the title?s fill window. |
+| `phone.app_poll` | implemented | Consumes pending launches for a registered home tile. |
+| `phone.app_add(..., stock_id)` | implemented | Clone tile: opens a stock app, named with the mod's label. |
+| `phone.app_lock` | implemented | The game's "not available" line in the pill. |
 | `phone.reminder_add` | NOT_SUPPORTED | reminder item `0x3233D6B0` in the home object's list `+0x30` |
 | `phone.message_send` | NOT_SUPPORTED | WhatUp `0xCBA665B2` conversation `0xE6AAEE78` and its message list |
 | `phone.feed_post` | NOT_SUPPORTED | social app `0x09D28E26` / post `0x94B462FC` list |
@@ -59,7 +62,7 @@ the handbook but is not used: the registration hook yields the live object point
 avoids relying on the runtime hash table and handle encoding. All phone symbols are byte-checked
 (14/14) before any hook installs; a mismatch leaves the surface `NOT_SUPPORTED`.
 
-### Phone grid app (M1: one icon)
+### Phone grid apps
 
 The second milestone adds one icon of ours to the home grid. It allocates, so it does so **only inside
 the phone's own fill window**.
@@ -68,8 +71,9 @@ the phone's own fill window**.
   changes `list+0x14`; storage length at `storage+0x8`, room at `storage+0xC`, elements from
   `storage+0x28`). A `NearHook` (first 13 bytes) on `_EVENTS_UI_NOTIFY_ARRAY_CLEARED` (handler
   `0x044CC860`) sees `&home+0x28` and opens the window. A `NearHook` (first 14 bytes) on
-  `_CREATE_LOCALIZED_TEXT` (handler `0x037589B0`) sees the `0xA7853678` card text the script creates
-  immediately after the grid and closes it; the hash is accepted in any of the three arguments.
+  `_CREATE_LOCALIZED_TEXT` (handler `0x037589B0`) sees the card-count text the script creates
+  immediately after the grid and closes it (`0xCC808DDD` "No Notifications", `0xB779D600`
+  "1 Notification" or `0xA7853678` "~1~ Notifications", by count); the hash is accepted in any of the three arguments.
   Nothing is allocated at any other time. A home registration never closes an open window: the script
   can clear the grid before it registers the (new) home on a reopen, and that clear is the only fill
   start available. A new home only marks every tracked app not-yet-added, so the pending app lands in
@@ -83,18 +87,15 @@ the phone's own fill window**.
 - **Diagnostics.** The fill logs `grid clear field=... home=...` (and a near-home mismatch when the
   clear is on another field), `fill end args=...`, one `text during fill args=...` line per distinct
   call while the window is open, `app add id=... home=... pending fill=active|closed`,
-  `app add id=... landing count=... room=... length=... template_icon=0x...`, `app add id=... landed`,
+  `app add id=... landing count=... room=... length=... icon=0x...`, `app add id=... landed`,
   and `app add id=... write failed at <step>` (step names: `grid read`, `grid full`, `wrapper alloc`,
   `wrapper park`, `array length`, `item alloc`, `live wrapper read`, `item fields`,
   `wrapper fields`, `field notify`, `item verify`, `count write`, `append notify`). The `landing` line
-  prints the counts the append is about to write and the stock icon it clones.
-- **Item layout (0x5E564F80, 0x20 bytes).** `+0x0` u32 app id (joaat of the name),
-  `+0x4` u32 label text hash, `+0x8` u64 icon asset key (TxdStore/asset-override key, not a
-  dictionary/texture pair or a text handle), `+0x10` u8 red-dot badge, `+0x11`/`+0x12` two bools not
-  read by the UI. The rest is copied from the template. The stock keys are answered by the title's
-  own asset table, so they need no gate. A picture of ours is the same kind of key and needs the
-  picture gate (ready test and natural size), which this build leaves off; until then a custom icon
-  may draw blank while the stock clone is visible.
+  prints the current array counts and the custom icon key.
+- **Item layout.** Class `0x5E564F80` has a u32 app ID at `+0x0`, a label hash at
+  `+0x4`, and a u64 asset key at `+0x8`. The dot, enabled flag and pulse flag are at
+  `+0x10`, `+0x11` and `+0x12`. Mod PNGs go through the picture resolver and the checked
+  readiness and natural-size gates.
 - **Template.** The wrapper class must be `0x3300F2B0` and the item class `0x5E564F80`. The template
   is the last grid element that has a non-zero stock icon key (falling back to the last valid
   element), so cloning a trailing blank/dot element cannot make our app invisible. The wrapper class
@@ -117,15 +118,24 @@ the phone's own fill window**.
   template scan is bounded by count (at most 64). `new_array` `0x140AEB590` is byte-checked but not
   called. `_REGISTER_TYPE` is not called (the script registers the type and fields at each open), and
   no GC handle is made (the notify makes its own). At most 8 apps of ours are tracked.
-- **API.** `phone.app_add(name, label?, icon?)` returns a stable synthetic id (`0x4C415001..`) and
-  deduplicates by `joaat(name)`. The label is a text-hook hash. The icon is a `picture_load` key the
-  asset override answers; when it is 0 the template's stock icon key is kept, so the app draws a stock
-  icon instead of an empty cell or a lone badge. The dot is 0. While the phone is open it returns
-  `OK` (the app is queued and lands at the next grid clear); while the phone is closed it returns
-  `UNAVAILABLE` and keeps the app for the next open. `phone.app_remove(id)` untracks it and, when the
-  live list still holds that id, moves later elements down, nulls the last slot, decrements
-  count/increments changes and calls `_EVENTS_UI_NOTIFY_ARRAY_REMOVED_AT` (`0x145E526E0`). It only
-  ever removes a wrapper whose item id is ours.
+- **API.** `phone.app_add(name, label, icon_key)` returns a stable synthetic ID. Pass a
+  nonzero key from `picture_load` or a known title asset. The C bridge returns
+  `UNAVAILABLE` with the assigned ID if the home is closed. The Lua bridge returns
+  that ID so the script can remove a queued tile. `phone.app_remove(id)` removes the
+  tile, restores its focused label if needed, and clears pending launches.
+- **Clone tiles.** `phone.app_add(name, label, icon, stock_id)` (C `phone_app_add_clone`) makes the
+  tile carry a stock app's id, so the phone script opens that app from it: a mod borrows a stock
+  screen. The clone stays queued until its stock app is in the grid during a fill. VISE uses the
+  focus event's index and checks the tile's id and synthetic label. Focus and launch go on to the
+  script, which records the focused app that a launch opens. VISE writes the mod's label into the
+  pill. When the script then
+  writes the stock app's values, the field-notify detour keeps them for the restore and puts ours
+  back. A launch from the clone opens the stock app and is also counted for `app_poll`.
+  `app_remove` matches the clone's landed id and label. The API accepts one clone per stock app.
+- **Locked apps.** `phone.app_lock(id, locked)`: while a locked app of ours has the focus the pill
+  gets what the phone script writes for a stock app it locks: `+0x44` `0x29A913F4` (the lock line,
+  "not available"), `+0x48` `0xFF4552BE`, `+0x98` 0. Taken at the next focus. Launches are still
+  reported; refusing them is the caller's.
 - **Crash risk.** This is the first core path that writes the title's script heap. It is not run in
   game. Every write is gated by the home class/name, the wrapper and item class type hashes, list
   bounds and null checks, and the whole fill runs under the fault guard; one fault turns the phone
@@ -134,9 +144,28 @@ the phone's own fill window**.
   object is old and stable across openings per the handbook, but a collection could move the list
   storage; that is why every step re-reads it. Do not hold a pointer from one tick to the next.
 
-### Custom Phone App UI & Live RGBA8 Canvas API
+### Home tile launches
 
-Mods can render either native-styled phone app pages or full-rate custom pixel framebuffers (60-144 FPS) directly inside GTA VI's phone screen region using the overlay bridge and `scripts/lib/phone_app.luau`.
+Call `GameUI.update()` from the script tick to dispatch `on_open`. The callback
+receives the tile ID. Use the returned ID with `GameUI.phone.remove("app", id)`.
+
+```lua
+local GameUI = require("game_ui")
+local tile, reason = GameUI.phone.app({
+    id = "vice-eats",
+    label = "ViceEats",
+    icon_path = "icons/vice-eats.png",
+    on_open = function(id)
+        vise.log("Opened ViceEats tile " .. tostring(id))
+    end,
+})
+vise.on_tick(GameUI.update)
+```
+
+### Phone app overlay toolkit
+
+`PhoneApp.create_app` and `PhoneApp.create_canvas` draw in a calibrated overlay
+rectangle. Native live drawing on the phone glass remains unavailable.
 
 **Requires `enable_overlay = true` in `vise.ini`.** It is `false` by default; without it `vise.ui.canvas_create` returns `nil`, `vise.ui.on_hud` callbacks never run and nothing is drawn. `vise.ui.available()` tells a script whether the overlay is there.
 

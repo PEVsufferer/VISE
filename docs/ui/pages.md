@@ -2,6 +2,13 @@
 
 [Back to the UI docs index](README.md)
 
+## Luau page lifetime
+
+Only the script that opened a page with `vise.gameui.page` can poll, update or close
+its handle. Polling a button leaves the page open. Call `vise.gameui.page_close` when
+finished. VISE attempts to close outstanding pages when initialization fails, a script
+unloads, or the host changes. Discard cached handles when `vise.gameui.generation()` changes.
+
 ## Pages and the text hook
 
 Every title label is a hash resolved through the text tables, so pages need a text hook before they

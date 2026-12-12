@@ -177,11 +177,10 @@ typedef struct vise_gameui_api_v1 {
         const char* body);
     vise_status_t (VISE_CALL* page_poll)(void* ctx, uint64_t handle, int32_t* out_slot);
 
-    /* Phone surfaces: wallpaper and one home-grid app are implemented; the
-     * other phone surfaces are not. app_add returns a synthetic id tracked by
-     * this table and lands at the phone's next grid fill (the call allocates
-     * only inside the script's own fill window). wallpaper_set keeps the key
-     * and re-applies it at each phone open. */
+    /* Home-grid apps require a nonzero icon key. app_add allocates a synthetic
+     * id and inserts the tile during the title's grid fill. When the home is
+     * closed, it returns VISE_ERR_UNAVAILABLE with the queued id in out_id.
+     * wallpaper_set keeps the key and re-applies it at each phone open. */
     vise_status_t (VISE_CALL* phone_app_add)(
         void* ctx,
         const char* name,
@@ -273,7 +272,8 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* picture_release)(void* ctx, uint64_t key);
     /* Answer an existing title asset id with one of our pictures. Useful for
      * replacing a stock phone icon or radio tile; the picture must be loaded
-     * and the alias is removed with its picture. */
+     * and the alias is removed with its picture. Picture key 0 removes the
+     * alias of `asset_key` (NOT_FOUND when there is none). */
     vise_status_t (VISE_CALL* picture_bind)(
         void* ctx,
         uint64_t asset_key,
@@ -324,6 +324,45 @@ typedef struct vise_gameui_api_v1 {
         float y,
         float w,
         float h);
+
+    /* Contacts. Pass id = 0 to register, or an existing id to update.
+     * subtitle may be NULL. The phone's main list renders the name and portrait.
+     * A zero picture_key uses a stock portrait. Accepting a custom row queues
+     * its callback directly. Poll consumes one event and writes id, or 0 when
+     * there is no event. Changes are applied by the phone script. */
+    vise_status_t (VISE_CALL* phone_contact_add)(
+        void* ctx,
+        uint32_t id,
+        const char* name,
+        const char* subtitle,
+        uint64_t picture_key,
+        uint32_t* out_id);
+    vise_status_t (VISE_CALL* phone_contact_remove)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* phone_contact_poll)(void* ctx, uint32_t id, uint32_t* out_called_id);
+
+    // Consume one home-grid launch. Returns zero when no launch is pending.
+    vise_status_t (VISE_CALL* phone_app_poll)(void* ctx, uint32_t id, uint32_t* out_opened_id);
+    /* The flag SET_MISSION_FLAG sets (1.0.2.1 has no getter native): 1 while
+     * a mission holds it. NOT_SUPPORTED when the setter's bytes differ. */
+    vise_status_t (VISE_CALL* mission_flag_get)(void* ctx, int32_t* out_on);
+    /* Like phone_app_add, but the tile carries the stock app `stock_id`'s id,
+     * so the phone opens that app from it (one clone per stock app; 0 makes
+     * an ordinary tile). While the clone has the focus the pill names it with
+     * `label`; its launches open the stock app and are also reported to
+     * phone_app_poll. A clone lands when the stock app is in the grid.
+     * Changes take effect at the next landing. */
+    vise_status_t (VISE_CALL* phone_app_add_clone)(
+        void* ctx,
+        const char* name,
+        const char* label,
+        uint64_t icon_key,
+        uint32_t stock_id,
+        uint32_t* out_id);
+    /* Locked (nonzero): while the app has the focus the pill shows the game's
+     * lock line ("not available"), as for a stock app the game locks. Taken
+     * at the next focus. Launches are still reported; refusing them is the
+     * caller's. */
+    vise_status_t (VISE_CALL* phone_app_lock)(void* ctx, uint32_t id, int32_t locked);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

@@ -1111,6 +1111,8 @@ private:
 
     // Internal helpers (thread-safe enqueue + logging/toast).
     void enqueue(std::function<void()> fn);
+    void invoke_extension_item(vise_menu_ext_handle_t handle, std::string label,
+                               std::optional<bool> enabled = std::nullopt);
     void log(vise_log_level_t level, const std::string& msg) const;
     void notify(std::string msg);
 

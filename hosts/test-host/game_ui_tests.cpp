@@ -94,6 +94,9 @@ struct Fake {
     uint32_t phone_removed_index = 0u;
     std::array<uint8_t, 8u * 0x40u> phone_pool{};
     uint32_t phone_pool_used = 0u;
+    uint8_t* phone_bound_object = nullptr;
+    uint8_t* phone_grown_array = nullptr;
+    bool phone_peek_has_event = false;
 };
 
 Fake g_fake;
@@ -1051,6 +1054,7 @@ bool test_group_prompts()
     CHECK(api->group_show(api->ctx, "Larp", choices, 2u, &id) == VISE_OK);
     CHECK(id >= 0x40000001u);
     CHECK(g_prompts.begin == 2);
+    CHECK(g_last_action == gameui_group_control_actions[1]);
     CHECK(g_fake.prompt_text == "Larp Pop the hood");
 
     int32_t choice = 0;
@@ -1150,12 +1154,46 @@ bool test_picture_insertion()
 
     const uint64_t asset_key = 0x1234567890ABCDEFull;
     CHECK(api->picture_bind(api->ctx, asset_key, key) == VISE_OK);
+    CHECK(api->picture_bind(api->ctx, asset_key, 0u) == VISE_OK); // unbind
+    CHECK(api->picture_bind(api->ctx, asset_key, 0u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->picture_bind(api->ctx, asset_key, key) == VISE_OK);
     game_ui_set_override_ready(runtime, true);
     uint64_t reference[2] = {0u, asset_key};
-    CHECK(game_ui_picture_ready(reference) == 4);
-    uint16_t size[2] = {0u, 0u};
-    CHECK(game_ui_picture_size(size, asset_key));
-    CHECK(size[0] == 2u && size[1] == 2u);
+    CHECK(game_ui_picture_ready(reference) == 1u);
+    float size[3] = {0.0f, 0.0f, 17.0f};
+    game_ui_picture_size(size, asset_key);
+    CHECK(size[0] == 2.0f && size[1] == 2.0f && size[2] == 17.0f);
+
+    struct ImageLookup {
+        uint32_t flags = 0u;
+        uint64_t key = 0u;
+        uint32_t hash = 0u;
+        bool aligned = false;
+        std::array<float, 4> rectangle{};
+        int calls = 0;
+        int image_reference = 0;
+    } lookup;
+    runtime.game.store_picture = [](void* renderer, uint32_t flags, uint64_t lookup_key,
+                                    uint32_t hash, const void* rect) -> void* {
+        auto& args = *static_cast<ImageLookup*>(renderer);
+        args.flags = flags;
+        args.key = lookup_key;
+        args.hash = hash;
+        args.aligned = (reinterpret_cast<uintptr_t>(rect) % 16u) == 0u;
+        std::memcpy(args.rectangle.data(), rect, sizeof(args.rectangle));
+        ++args.calls;
+        return &args.image_reference;
+    };
+    void* context[4] = {nullptr, nullptr, nullptr, &lookup};
+    uint32_t data[5] = {0u, 0u, 0u, 0u, 0x81u};
+    std::array<float, 4> rectangle = {1.0f, 2.0f, 128.0f, 128.0f};
+    CHECK(game_ui_asset_override(context, data, asset_key, rectangle.data()) ==
+          &lookup.image_reference);
+    CHECK(lookup.calls == 1 && lookup.flags == 0x81u && lookup.key == key &&
+          lookup.hash == joaat("vise_test_quadrants") && lookup.aligned &&
+          lookup.rectangle == rectangle);
+    CHECK(game_ui_asset_override(context, data, 0u, rectangle.data()) == nullptr);
+    CHECK(lookup.calls == 1);
     game_ui_set_override_ready(runtime, false);
 
     CHECK(api->picture_release(api->ctx, key) == VISE_OK);
@@ -2042,6 +2080,415 @@ bool test_phone_validation()
     return true;
 }
 
+bool test_phone_contacts_unverified()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, phone_contact_poll) +
+                       sizeof(api->phone_contact_poll));
+
+    uint32_t id = 42u;
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 0u, &id) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "", nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_add(api->ctx, 0u, nullptr, nullptr, 0u, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", "bad\ntag", 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    const std::string long_name(256u, 'x');
+    CHECK(api->phone_contact_add(api->ctx, 0u, long_name.c_str(), nullptr, 0u, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 0u, nullptr) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_remove(api->ctx, 0u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_remove(api->ctx, 42u) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_contact_poll(api->ctx, 42u, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_poll(api->ctx, 0u, &id) == VISE_ERR_INVALID_ARG && id == 0u);
+
+    // The installed home-grid bridge and a live phone do not enable Contacts.
+    runtime.phone_symbols_ok = true;
+    runtime.phone_ready.store(true);
+    runtime.phone_home.store(1u);
+    id = 42u;
+    CHECK(api->phone_contact_add(api->ctx, 42u, "Handler", "Work", 123u, &id) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    id = 42u;
+    CHECK(api->phone_contact_poll(api->ctx, 42u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
+    CHECK(g_fake.phone_notify_calls == 0);
+    CHECK(g_fake.phone_appended_calls == 0);
+    CHECK(g_fake.phone_removed_calls == 0);
+    return true;
+}
+
+bool test_phone_contacts_bridge()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t contacts[0x98]{};
+    alignas(8) uint8_t contacts_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t stock_array[0x30]{};
+    alignas(8) uint8_t grown_array[0x68]{};
+    alignas(8) uint8_t wrapper[0x20]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t row[0x28]{};
+    alignas(8) uint8_t row_class[0x80]{};
+    alignas(8) uint8_t registry[0x10]{};
+    alignas(8) uint8_t group[0x190]{};
+    alignas(8) uint8_t binding[0x4D0]{};
+    const auto store = [](uint8_t* base, std::size_t offset, auto value) {
+        std::memcpy(base + offset, &value, sizeof(value));
+    };
+    const auto read32 = [](const uint8_t* base, std::size_t offset) {
+        uint32_t value = 0u;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    const auto read_ptr = [](const uint8_t* base, std::size_t offset) {
+        uint8_t* value = nullptr;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    store(contacts, 0u, &contacts_class[0]);
+    store(contacts_class, 0x18u, 0x3EE8D224u);
+    store(contacts, 0x10u, 0xF462DF36u);
+    store(contacts, 0x40u, &list[0]);
+    store(list, 8u, &stock_array[0]);
+    store(list, 0x10u, 1u);
+    store(stock_array, 8u, 1u); // full so the first add must grow the VM array
+    store(stock_array, 0xCu, 1u);
+    store(stock_array, 0x20u, &wrapper_class[0]);
+    store(stock_array, 0x28u, &wrapper[0]);
+    store(wrapper, 0u, &wrapper_class[0]);
+    store(wrapper, 8u, &row[0]);
+    store(wrapper, 0x10u, uint64_t{0x56});
+    store(row, 0u, &row_class[0]);
+    store(row_class, 0x18u, 0xAD18E33Au);
+    store(row, 8u, 42u);
+    store(row, 0xCu, 0x8C36CF96u);
+    store(row, 0x18u, uint64_t{123});
+
+    store(registry, 0u, 1u);
+    store(registry, 8u, &group[0]);
+    std::memset(group, 0x80, 16u);
+    group[0] = 0x20u;
+    store(group, 0x10u, 0xC863AC9Eu);
+    store(group, 0x18u, &binding[0]);
+    store(binding, 0x4C0u, 0x80000002u);
+    store(binding, 0x4C4u, 10u);
+    store(binding, 0x4C8u, 0x3EE8D224u);
+    g_fake.phone_bound_object = contacts;
+    g_fake.phone_grown_array = grown_array;
+    runtime.game.phone_binding_registry = registry;
+    runtime.game.phone_vm_thread_id = []() -> uint32_t { return 10u; };
+    runtime.game.phone_resolve_ui_handle = [](uint32_t handle) -> void* {
+        return handle == 0x80000002u ? g_fake.phone_bound_object : nullptr;
+    };
+    runtime.game.phone_new_array = [](uint32_t length, uint32_t room, void* klass) -> void* {
+        auto* array = g_fake.phone_grown_array;
+        if (!array || room > 8u)
+            return nullptr;
+        std::memcpy(array + 8u, &length, sizeof(length));
+        std::memcpy(array + 0xCu, &room, sizeof(room));
+        std::memcpy(array + 0x20u, &klass, sizeof(klass));
+        return array;
+    };
+    // The fake objects reside outside both GC windows.
+    const uint64_t young = 1u, old = 1u, cards = 1u;
+    runtime.game.phone_young_base = &young;
+    runtime.game.phone_old_base = &old;
+    runtime.game.phone_cards = &cards;
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = g_fake.phone_peek_has_event ? 1u : 0u;
+    })};
+    constexpr uint32_t select = 0xB841988Cu;
+    struct Event {
+        uint32_t type;
+        uint32_t index;
+        uint32_t hash;
+        uint32_t unused;
+        uint64_t extra;
+    };
+    const auto peek = [&](bool has_event, Event& event, uint32_t channel = 0xC44A10D7u) {
+        g_fake.phone_peek_has_event = has_event;
+        uint64_t args[]{channel, reinterpret_cast<uint64_t>(&event)};
+        PeekCell cell{args, args}; // the return overwrites the original channel
+        game_ui_phone_peek_message(&cell, &original);
+        return args[0];
+    };
+
+    uint32_t id = 0u;
+    uint32_t called = 0u;
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK);
+    CHECK(std::string_view(status).find("phone_contacts=ready") != std::string_view::npos);
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 412u, &id) == VISE_OK);
+    CHECK(id != 0u);
+    Event event{};
+    CHECK(peek(false, event, 1u) == 0u && read32(list, 0x10u) == 1u);
+    store(binding, 0x4C4u, 11u);
+    CHECK(peek(false, event) == 0u && read32(list, 0x10u) == 1u);
+    store(binding, 0x4C4u, 10u);
+    CHECK(peek(false, event) == 0u && read32(list, 0x10u) == 2u);
+    CHECK(g_fake.phone_appended_calls == 1 && read_ptr(list, 8u) == grown_array);
+    CHECK(read_ptr(grown_array, 0x28u) == wrapper && read32(row, 8u) == 42u);
+    auto* custom_row = read_ptr(read_ptr(grown_array, 0x30u), 8u);
+    CHECK(read32(custom_row, 8u) == id && read32(custom_row, 0x18u) == 412u);
+
+    event = Event{select, 0u, 42u, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select);
+    event = Event{select, 1u, 0x6273D2EDu, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select);
+    event = Event{select, 1u, id, 0u, 0u};
+    CHECK(peek(true, event, 1u) == 1u && event.type == select);
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == id);
+    CHECK(api->phone_contact_poll(api->ctx, id, &called) == VISE_OK && called == id);
+    CHECK(api->phone_contact_poll(api->ctx, id, &called) == VISE_OK && called == 0u);
+
+    uint32_t updated = 0u;
+    CHECK(api->phone_contact_add(api->ctx, id, "Dispatcher", nullptr, 0u, &updated) == VISE_OK);
+    CHECK(updated == id && peek(false, event) == 0u);
+    CHECK(read32(custom_row, 0x10u) == game_ui_text_add("Dispatcher"));
+    CHECK(read32(custom_row, 0x18u) == 123u && g_fake.phone_appended_calls == 1);
+    CHECK(api->phone_contact_remove(api->ctx, id) == VISE_OK);
+    CHECK(api->phone_contact_poll(api->ctx, id, &called) == VISE_ERR_NOT_FOUND && called == 0u);
+    CHECK(peek(false, event) == 0u && read32(list, 0x10u) == 1u);
+    CHECK(g_fake.phone_removed_calls == 1 && g_fake.phone_removed_index == 1u);
+    CHECK(read_ptr(grown_array, 0x30u) == nullptr);
+    event = Event{select, 1u, id, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u);
+
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
+struct FakeItemSourceState {
+    uint8_t* base = nullptr;
+    uint8_t* slots = nullptr;
+    uint32_t reset_calls = 0u;
+    void* last_reset_src = nullptr;
+    uint32_t last_reset_count = 0u;
+    int32_t last_reset_mode = -99;
+    uint32_t orig_request_calls = 0u;
+    uint32_t last_orig_start = 0u;
+    uint32_t last_orig_end = 0u;
+    uint32_t bind_calls = 0u;
+    void* last_bind_src = nullptr;
+    uint32_t last_bind_global = 0u;
+    uint32_t last_bind_slot = 0u;
+    uint32_t last_bind_list = 0u;
+    uint32_t last_bind_prefab = 0u;
+};
+
+FakeItemSourceState g_item_source;
+
+void fake_item_source_orig_request(void* base, uint32_t start, uint32_t end)
+{
+    ++g_item_source.orig_request_calls;
+    g_item_source.last_orig_start = start;
+    g_item_source.last_orig_end = end;
+    if (base == g_item_source.base && g_item_source.slots && start < end) {
+        uint32_t win_start = 0u;
+        std::memcpy(&win_start, static_cast<uint8_t*>(base) + 0x118u, sizeof(win_start));
+        const uint64_t fake_path = 0x100000ull;
+        const uint32_t prefab = 0x8C36CF96u;
+        for (uint32_t i = start; i < end; ++i) {
+            if (i < win_start || i - win_start >= 4u)
+                continue;
+            auto* const slot = g_item_source.slots + static_cast<std::size_t>(i - win_start) * 0x30u;
+            std::memcpy(slot + 0x18u, &fake_path, sizeof(fake_path));
+            std::memcpy(slot + 0x20u, &prefab, sizeof(prefab));
+        }
+    }
+}
+
+void fake_item_source_bind(
+    void* src_plus_8,
+    uint32_t global_index,
+    uint32_t slot_index,
+    uint32_t list_index,
+    uint32_t prefab_type)
+{
+    ++g_item_source.bind_calls;
+    g_item_source.last_bind_src = src_plus_8;
+    g_item_source.last_bind_global = global_index;
+    g_item_source.last_bind_slot = slot_index;
+    g_item_source.last_bind_list = list_index;
+    g_item_source.last_bind_prefab = prefab_type;
+}
+
+void fake_item_source_reset(void* src_plus_8, uint32_t new_count, int32_t scroll_mode)
+{
+    ++g_item_source.reset_calls;
+    g_item_source.last_reset_src = src_plus_8;
+    g_item_source.last_reset_count = new_count;
+    g_item_source.last_reset_mode = scroll_mode;
+    auto* const base = static_cast<uint8_t*>(src_plus_8) + 8u;
+    const uint32_t zero = 0u;
+    std::memcpy(base + 0x118u, &zero, sizeof(zero));
+    std::memcpy(base + 0x11Cu, &new_count, sizeof(new_count));
+    std::memcpy(base + 0x128u, &new_count, sizeof(new_count));
+    game_ui_phone_item_source_request(base, 0u, new_count);
+}
+
+bool test_phone_contacts_item_source_sync()
+{
+    reset_fake();
+    g_item_source = {};
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    runtime.phone_item_source_symbols_ok = true;
+    runtime.game.phone_item_source_bind = &fake_item_source_bind;
+    runtime.game.phone_item_source_reset = &fake_item_source_reset;
+    game_ui_phone_item_source_original().store(
+        reinterpret_cast<void*>(&fake_item_source_orig_request), std::memory_order_release);
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+    game_ui_set_phone_item_source_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t contacts[0x98]{};
+    alignas(8) uint8_t contacts_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t stock_array[0x68]{};
+    alignas(8) uint8_t wrapper[0x20]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t row[0x28]{};
+    alignas(8) uint8_t row_class[0x80]{};
+    alignas(8) uint8_t item_source[0x240]{};
+    alignas(8) uint8_t slots[4 * 0x30]{};
+    const auto store = [](uint8_t* base, std::size_t offset, auto value) {
+        std::memcpy(base + offset, &value, sizeof(value));
+    };
+
+    store(contacts, 0u, &contacts_class[0]);
+    store(contacts_class, 0x18u, 0x3EE8D224u);
+    store(contacts, 0x10u, 0xF462DF36u);
+    store(contacts, 0x40u, &list[0]);
+    store(contacts, 0x78u, &item_source[0]);
+    store(list, 8u, &stock_array[0]);
+    store(list, 0x10u, 1u);
+    store(stock_array, 8u, 1u);
+    store(stock_array, 0xCu, 8u);
+    store(stock_array, 0x20u, &wrapper_class[0]);
+    store(stock_array, 0x28u, &wrapper[0]);
+    store(wrapper, 0u, &wrapper_class[0]);
+    store(wrapper, 8u, &row[0]);
+    store(wrapper, 0x10u, uint64_t{0x56});
+    store(row, 0u, &row_class[0]);
+    store(row_class, 0x18u, 0xAD18E33Au);
+    store(row, 8u, 42u);
+    store(row, 0xCu, 0x8C36CF96u);
+    store(row, 0x18u, uint64_t{123});
+
+    store(item_source, 0x08u, runtime.image_base + 0x06625680ull);
+    store(item_source, 0x10u, runtime.image_base + 0x066256B0ull);
+    uint8_t* const base = item_source + 0x10u;
+    g_item_source.base = base;
+    g_item_source.slots = slots;
+    store(base, 0x104u, 4u);
+    store(base, 0x108u, &slots[0]);
+    store(base, 0x118u, 0u);
+    store(base, 0x11Cu, 1u);
+    store(base, 0x124u, int32_t{0});
+    store(base, 0x128u, 1u);
+    store(slots, 0x18u, uint64_t{0x100000ull});
+    store(slots, 0x20u, uint32_t{0x12345678u});
+
+    runtime.phone_contacts_obj.store(reinterpret_cast<uint64_t>(contacts),
+                                     std::memory_order_release);
+    const uint64_t young = 1u, old = 1u, cards = 1u;
+    runtime.game.phone_young_base = &young;
+    runtime.game.phone_old_base = &old;
+    runtime.game.phone_cards = &cards;
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = 0u;
+    })};
+    uint32_t event[6]{};
+    const auto tick_peek = [&]() {
+        uint64_t args[]{0xC44A10D7u, reinterpret_cast<uint64_t>(&event)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+    };
+
+    uint32_t id = 0u;
+    CHECK(api->phone_contact_add(api->ctx, 0u, "The Broker", nullptr, 0u, &id) == VISE_OK);
+    tick_peek();
+
+    CHECK(g_item_source.reset_calls == 1u);
+    CHECK(g_item_source.last_reset_src == item_source + 8u);
+    CHECK(g_item_source.last_reset_count == 2u);
+    CHECK(g_item_source.last_reset_mode == 0);
+    CHECK(g_item_source.orig_request_calls == 1u);
+    CHECK(g_item_source.last_orig_start == 0u);
+    CHECK(g_item_source.last_orig_end == 2u);
+    CHECK(g_item_source.bind_calls == 0u);
+
+    // A second tick with total_count already synced must not reset again.
+    tick_peek();
+    CHECK(g_item_source.reset_calls == 1u);
+
+    // If the script delegate leaves a custom slot unbound, fallback binds it with 0x8C36CF96.
+    std::memset(slots, 0, sizeof(slots));
+    game_ui_phone_item_source_original().store(
+        reinterpret_cast<void*>(+[](void*, uint32_t, uint32_t) {}), std::memory_order_release);
+    store(base, 0x118u, 1u);
+    store(base, 0x11Cu, 2u);
+    game_ui_phone_item_source_request(base, 1u, 2u);
+    CHECK(g_item_source.bind_calls == 1u);
+    CHECK(g_item_source.last_bind_global == 1u);
+    CHECK(g_item_source.last_bind_slot == 0u);
+    CHECK(g_item_source.last_bind_list == 0u);
+    CHECK(g_item_source.last_bind_prefab == 0x8C36CF96u);
+    game_ui_phone_item_source_original().store(
+        reinterpret_cast<void*>(&fake_item_source_orig_request), std::memory_order_release);
+
+    // Removing the contact shrinks the item source back to 1.
+    CHECK(api->phone_contact_remove(api->ctx, id) == VISE_OK);
+    tick_peek();
+    CHECK(g_item_source.reset_calls == 2u);
+    CHECK(g_item_source.last_reset_count == 1u);
+    CHECK(g_item_source.orig_request_calls == 2u);
+    CHECK(g_item_source.last_orig_end == 1u);
+    CHECK(g_item_source.bind_calls == 1u);
+
+    game_ui_phone_item_source_original().store(nullptr, std::memory_order_release);
+    game_ui_set_phone_item_source_ready(runtime, false);
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
 bool test_pause_settings_validation()
 {
     reset_fake();
@@ -2244,6 +2691,39 @@ bool test_pause_parser_detour()
     return true;
 }
 
+// SET_MISSION_FLAG's setter, laid out as 1.0.2.1 has it, with the flag after it.
+bool test_mission_flag_get()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    int32_t on = -1;
+    CHECK(api->mission_flag_get(api->ctx, nullptr) == VISE_ERR_INVALID_ARG);
+    runtime.image_base = 0u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_ERR_UNAVAILABLE);
+
+    alignas(16) std::array<uint8_t, 48> code{};
+    const uint8_t setter[15] = {0x38, 0x0D, 0, 0, 0, 0, 0x74, 0x06, 0x88, 0x0D, 0, 0, 0, 0, 0xC3};
+    std::memcpy(code.data(), setter, sizeof(setter));
+    const int32_t cmp_disp = 32 - 6;  // rip after the cmp
+    const int32_t mov_disp = 32 - 14; // rip after the mov
+    std::memcpy(code.data() + 2u, &cmp_disp, sizeof(cmp_disp));
+    std::memcpy(code.data() + 10u, &mov_disp, sizeof(mov_disp));
+    runtime.image_base = reinterpret_cast<uintptr_t>(code.data()) - 0x3E95DE0u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_OK && on == 0);
+    code[32] = 1u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_OK && on == 1);
+
+    // Displacements that disagree, or other code: not this build.
+    const int32_t other_disp = mov_disp + 1;
+    std::memcpy(code.data() + 10u, &other_disp, sizeof(other_disp));
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_ERR_NOT_SUPPORTED && on == 0);
+    code[0] = 0x90u;
+    CHECK(api->mission_flag_get(api->ctx, &on) == VISE_ERR_NOT_SUPPORTED);
+    return true;
+}
+
 bool test_phone_app_grid()
 {
     reset_fake();
@@ -2326,8 +2806,54 @@ bool test_phone_app_grid()
     CHECK(g_fake.phone_fields.back() ==
           reinterpret_cast<uint64_t>(home) + 8u + 0x28u);
 
+    uint32_t opened = 17u;
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_ERR_NOT_SUPPORTED && opened == 0u);
+    runtime.phone_event_symbols_ok = true;
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+    constexpr uint32_t channel = 0xC44A10D7u;
+    uint8_t* fields = home + 8u;
+    fields[0x40u] = 1u;
+    *reinterpret_cast<uint32_t*>(fields + 0x44u) = 111u;
+    *reinterpret_cast<uint32_t*>(fields + 0x48u) = 222u;
+    const auto launch = [](uint32_t expected_type) {
+        uint32_t accept[6] = {0xB841988Cu, 7u, 0xE15DE0A1u};
+        return game_ui_phone_event_peek(channel, accept) == 1u &&
+               accept[0] == expected_type && accept[1] == 7u && accept[2] == 0xE15DE0A1u;
+    };
+    CHECK(launch(0xB841988Cu));
+    uint32_t focus[6] = {0x984750E7u, 2u, id};
+    CHECK(game_ui_phone_event_peek(42u, focus) == 1u && focus[0] == 0x984750E7u);
+    CHECK(game_ui_phone_event_peek(channel, focus) == 1u && focus[0] == 0u);
+    CHECK(fields[0x90u] == 1u);
+    CHECK(*reinterpret_cast<uint32_t*>(fields + 0x44u) ==
+          *reinterpret_cast<uint32_t*>(item + 0xCu));
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == 0u);
+    CHECK(launch(0u));
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == id);
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == 0u);
+    uint32_t back[6] = {0xBB5C7348u, 0u, 0xDE4D21CBu};
+    CHECK(game_ui_phone_event_peek(channel, back) == 1u && back[0] == 0xBB5C7348u);
+    CHECK(*reinterpret_cast<uint32_t*>(fields + 0x44u) == 111u);
+    CHECK(*reinterpret_cast<uint32_t*>(fields + 0x48u) == 222u);
+    CHECK(fields[0x90u] == 0u);
+    CHECK(launch(0xB841988Cu));
+    uint32_t focus_again[6] = {0x984750E7u, 2u, id};
+    CHECK(game_ui_phone_event_peek(channel, focus_again) == 1u && focus_again[0] == 0u);
+    CHECK(launch(0u));
+    uint32_t stock_focus[6] = {0x984750E7u, 0u, 0x1000u};
+    CHECK(game_ui_phone_event_peek(channel, stock_focus) == 1u && stock_focus[0] == 0x984750E7u);
+    CHECK(launch(0xB841988Cu));
+
     // Remove takes only our item out of the live grid.
+    uint32_t focus_removed[6] = {0x984750E7u, 2u, id};
+    CHECK(game_ui_phone_event_peek(channel, focus_removed) == 1u && focus_removed[0] == 0u);
     CHECK(api->phone_app_remove(api->ctx, id) == VISE_OK);
+    CHECK(fields[0x90u] == 0u);
+    CHECK(launch(0xB841988Cu));
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_ERR_NOT_FOUND && opened == 0u);
+    game_ui_phone_event_original().store(nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x14u) == 3u);
     CHECK(*reinterpret_cast<void**>(array + 0x28u + 2u * 8u) == nullptr);
@@ -2335,15 +2861,16 @@ bool test_phone_app_grid()
     CHECK(g_fake.phone_removed_index == 2u);
     CHECK(api->phone_app_remove(api->ctx, id) == VISE_ERR_NOT_FOUND);
 
-    // An app with no picture key clones the template's stock icon so it stays
-    // visible instead of drawing a blank cell (or a lone dot).
+    // A missing icon cannot silently copy a stock tile.
     uint32_t stock = 0u;
-    CHECK(api->phone_app_add(api->ctx, "vise_stock", "Stock", 0u, &stock) == VISE_OK);
+    CHECK(api->phone_app_add(api->ctx, "vise_stock", "Stock", 0u, &stock) == VISE_ERR_INVALID_ARG);
+    CHECK(stock == 0u);
+    CHECK(api->phone_app_add(api->ctx, "vise_stock", "Stock", 0xB0Cull, &stock) == VISE_OK);
     CHECK(stock != 0u);
     uint64_t clear_stock[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
     void* clear_stock_cell[1] = {clear_stock};
     game_ui_phone_array_cleared(clear_stock_cell, nullptr);
-    uint64_t text_stock[3] = {0u, 0xA7853678ull, 0u};
+    uint64_t text_stock[3] = {0u, 0xB779D600ull, 0u}; // "1 Notification"
     void* text_stock_cell[1] = {text_stock};
     game_ui_phone_text_created(text_stock_cell, nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 3u);
@@ -2353,7 +2880,7 @@ bool test_phone_app_grid()
     auto* const stock_item = *reinterpret_cast<uint8_t**>(stock_wrapper + 8u);
     CHECK(stock_item != nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(stock_item + 8u) == stock);
-    CHECK(*reinterpret_cast<uint64_t*>(stock_item + 0x10u) == 0x3001ull); // template icon
+    CHECK(*reinterpret_cast<uint64_t*>(stock_item + 0x10u) == 0xB0Cull);
     CHECK(stock_item[0x18u] == 0u);                                     // no dot
     CHECK(api->phone_app_remove(api->ctx, stock) == VISE_OK);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
@@ -2361,7 +2888,7 @@ bool test_phone_app_grid()
     // A full storage refuses the append and leaves the app tracked.
     *reinterpret_cast<uint32_t*>(array + 0xCu) = 2u;
     uint32_t second = 0u;
-    CHECK(api->phone_app_add(api->ctx, "vise_full", "Full", 0u, &second) == VISE_OK);
+    CHECK(api->phone_app_add(api->ctx, "vise_full", "Full", 0xABCu, &second) == VISE_OK);
     uint64_t clear2[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
     void* clear2_cell[1] = {clear2};
     game_ui_phone_array_cleared(clear2_cell, nullptr);
@@ -2376,7 +2903,7 @@ bool test_phone_app_grid()
     void* close_cell[1] = {close_args};
     game_ui_phone_unregister_object(close_cell, nullptr);
     uint32_t third = 0u;
-    CHECK(api->phone_app_add(api->ctx, "vise_later", "Later", 0u, &third) ==
+    CHECK(api->phone_app_add(api->ctx, "vise_later", "Later", 0xABCu, &third) ==
           VISE_ERR_UNAVAILABLE);
     CHECK(third != 0u);
 
@@ -2413,14 +2940,14 @@ bool test_phone_app_grid()
     void* cell2[1] = {args2};
     game_ui_phone_register_object(cell2, nullptr);
     uint32_t fourth = 0u;
-    CHECK(api->phone_app_add(api->ctx, "vise_home2", "Home2", 0u, &fourth) == VISE_OK);
+    CHECK(api->phone_app_add(api->ctx, "vise_home2", "Home2", 0xABCu, &fourth) == VISE_OK);
     uint64_t clear3[1] = {reinterpret_cast<uint64_t>(home2) + 8u + 0x28u};
     void* clear3_cell[1] = {clear3};
     game_ui_phone_array_cleared(clear3_cell, nullptr);
     uint64_t args3[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home3)};
     void* cell3[1] = {args3};
     game_ui_phone_register_object(cell3, nullptr);
-    uint64_t text3[3] = {0u, 0xA7853678ull, 0u};
+    uint64_t text3[3] = {0u, 0xCC808DDDull, 0u}; // "No Notifications"
     void* text3_cell[1] = {text3};
     game_ui_phone_text_created(text3_cell, nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(list3 + 0x10u) == 4u);
@@ -2439,6 +2966,163 @@ bool test_phone_app_grid()
     game_ui_phone_unregister_object(close3_cell, nullptr);
 
     game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
+// A clone tile carries a stock app's id: the phone opens that app from it.
+// Its focus and launch go on to the script; the pill keeps our label against
+// the script's own writes, and a lock shows the game's "not available" line.
+bool test_phone_app_clone()
+{
+    reset_fake();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t home[0x100]{};
+    alignas(8) uint8_t home_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t array[0x100]{};
+    alignas(8) uint8_t wrappers[2][0x20]{};
+    alignas(8) uint8_t items[2][0x30]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t item_class[0x80]{};
+    *reinterpret_cast<void**>(home) = home_class;
+    *reinterpret_cast<uint32_t*>(home_class + 0x18u) = 0x910D6A0Fu;
+    *reinterpret_cast<void**>(home + 8u + 0x28u) = list;
+    *reinterpret_cast<void**>(list + 8u) = array;
+    *reinterpret_cast<uint32_t*>(list + 0x10u) = 2u;
+    *reinterpret_cast<uint32_t*>(list + 0x14u) = 1u;
+    *reinterpret_cast<uint32_t*>(array + 0x8u) = 2u;
+    *reinterpret_cast<uint32_t*>(array + 0xCu) = 16u;
+    *reinterpret_cast<uint32_t*>(array + 0x10u) = 8u;
+    *reinterpret_cast<uint32_t*>(array + 0x14u) = 1u;
+    *reinterpret_cast<void**>(array + 0x20u) = wrapper_class;
+    *reinterpret_cast<uint32_t*>(wrapper_class + 0x18u) = 0x3300F2B0u;
+    *reinterpret_cast<uint32_t*>(item_class + 0x18u) = 0x5E564F80u;
+    constexpr uint32_t stock_id = 0x1001u;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        *reinterpret_cast<void**>(wrappers[i]) = wrapper_class;
+        *reinterpret_cast<void**>(wrappers[i] + 8u) = items[i];
+        *reinterpret_cast<void**>(items[i]) = item_class;
+        *reinterpret_cast<uint32_t*>(items[i] + 8u) = 0x1000u + i;
+        *reinterpret_cast<uint32_t*>(items[i] + 0xCu) = 0x2000u + i;
+        *reinterpret_cast<uint64_t*>(items[i] + 0x10u) = 0x3000u + i;
+        *reinterpret_cast<void**>(array + 0x28u + i * 8u) = wrappers[i];
+    }
+
+    uint64_t args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
+    void* cell[1] = {args};
+    game_ui_phone_register_object(cell, nullptr);
+
+    uint32_t missing = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_missing", "Missing", 0xABCull, 0x7777u,
+                                   &missing) == VISE_OK);
+    CHECK(missing != 0u);
+    uint32_t id = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_clone", "Clone", 0xABCull, stock_id, &id) ==
+          VISE_OK);
+    CHECK(id != 0u);
+    uint32_t other = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_own", "Own", 0xABCull, id, &other) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_twice", "Twice", 0xABCull, stock_id, &other) ==
+          VISE_ERR_ALREADY_REGISTERED);
+
+    uint64_t clear_args[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
+    void* clear_cell[1] = {clear_args};
+    game_ui_phone_array_cleared(clear_cell, nullptr);
+    uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
+    void* text_cell[1] = {text_args};
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 3u);
+    CHECK(api->phone_app_remove(api->ctx, missing) == VISE_OK);
+    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 3u);
+    auto* const wrapper = *reinterpret_cast<uint8_t**>(array + 0x28u + 2u * 8u);
+    CHECK(wrapper != nullptr);
+    auto* const item = *reinterpret_cast<uint8_t**>(wrapper + 8u);
+    CHECK(*reinterpret_cast<uint32_t*>(item + 8u) == stock_id);
+    CHECK(*reinterpret_cast<uint64_t*>(item + 0x10u) == 0xABCull);
+    const uint32_t our_label = *reinterpret_cast<uint32_t*>(item + 0xCu);
+
+    runtime.phone_event_symbols_ok = true;
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+    constexpr uint32_t channel = 0xC44A10D7u;
+    uint8_t* fields = home + 8u;
+    fields[0x40u] = 1u;
+    *reinterpret_cast<uint32_t*>(fields + 0x44u) = 111u;
+    *reinterpret_cast<uint32_t*>(fields + 0x48u) = 222u;
+    fields[0x98u] = 1u;
+    const auto label = [fields] { return *reinterpret_cast<uint32_t*>(fields + 0x44u); };
+    const auto script_writes = [fields](uint64_t offset) {
+        uint64_t field_args[1] = {reinterpret_cast<uint64_t>(fields) + offset};
+        void* field_cell[1] = {field_args};
+        game_ui_phone_field_changed(field_cell, nullptr);
+    };
+
+    // The stock tile with the same id is not ours.
+    uint32_t stock_focus[6] = {0x984750E7u, 1u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, stock_focus) == 1u && stock_focus[0] == 0x984750E7u);
+    CHECK(label() == 111u);
+
+    // Our tile: the event goes on to the script, the pill names our app.
+    uint32_t focus[6] = {0x984750E7u, 2u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, focus) == 1u && focus[0] == 0x984750E7u);
+    CHECK(label() == our_label && fields[0x90u] == 1u);
+    // The script names the stock app it found; ours goes back.
+    *reinterpret_cast<uint32_t*>(fields + 0x44u) = 333u;
+    script_writes(0x44u);
+    CHECK(label() == our_label);
+
+    // A launch opens the stock app and is reported too.
+    uint32_t accept[6] = {0xB841988Cu, 7u, 0xE15DE0A1u};
+    CHECK(game_ui_phone_event_peek(channel, accept) == 1u && accept[0] == 0xB841988Cu);
+    uint32_t opened = 0u;
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == id);
+
+    // Leaving our tile gives the pill the script's last words back.
+    uint32_t lost[6] = {0xDA4D50F6u, 2u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, lost) == 1u);
+    CHECK(label() == 333u);
+    script_writes(0x44u);
+    CHECK(label() == 333u);
+
+    // Locked: the lock line, and the app shown as not available.
+    CHECK(api->phone_app_lock(api->ctx, id, 1) == VISE_OK);
+    CHECK(api->phone_app_lock(api->ctx, 0x7777u, 1) == VISE_ERR_NOT_FOUND);
+    uint32_t focus_locked[6] = {0x984750E7u, 2u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, focus_locked) == 1u);
+    CHECK(label() == 0x29A913F4u && *reinterpret_cast<uint32_t*>(fields + 0x48u) == 0xFF4552BEu);
+    CHECK(fields[0x98u] == 0u);
+    fields[0x98u] = 1u;
+    script_writes(0x98u);
+    CHECK(fields[0x98u] == 0u);
+    uint32_t back[6] = {0xBB5C7348u, 0u, 0xDE4D21CBu};
+    CHECK(game_ui_phone_event_peek(channel, back) == 1u);
+    CHECK(label() == 333u && fields[0x98u] == 1u);
+    game_ui_phone_event_original().store(nullptr);
+
+    // A name update is queued. Removing the app still finds the landed tile,
+    // even if the source tile changed before the grid rebuild.
+    uint32_t updated = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_clone", "Updated", 0xABCull, 0x1000u,
+                                   &updated) == VISE_OK);
+    CHECK(updated == id);
+    *reinterpret_cast<uint32_t*>(items[1] + 8u) = 0x1002u;
+    CHECK(api->phone_app_remove(api->ctx, id) == VISE_OK);
+    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
+    CHECK(*reinterpret_cast<void**>(array + 0x28u + 1u * 8u) == wrappers[1]);
+    CHECK(*reinterpret_cast<void**>(array + 0x28u + 2u * 8u) == nullptr);
+    CHECK(g_fake.phone_removed_index == 2u);
     return true;
 }
 
@@ -3149,11 +3833,11 @@ bool test_teardown_clears_active_runtime_and_null_image_base()
         (void)make_game_ui_api(temp);
     }
     // After temp is destroyed, detours must not touch freed memory.
-    game_ui_override_hook_install(nullptr, nullptr, nullptr);
     uint64_t ref[2] = {0u, 0x1234ull};
     CHECK(game_ui_picture_ready(ref) == 0);
-    uint16_t sz[2] = {0u, 0u};
-    CHECK(!game_ui_picture_size(sz, 0x1234ull));
+    float sz[2] = {1.0f, 1.0f};
+    game_ui_picture_size(sz, 0x1234ull);
+    CHECK(sz[0] == 0.0f && sz[1] == 0.0f);
     game_ui_radio_hook_install(nullptr);
     game_ui_radio_parser(nullptr, nullptr);
     game_ui_settings_hook_install(nullptr, nullptr);
@@ -3198,11 +3882,15 @@ int main()
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
         !test_texture_sets_go_back_on_the_game_thread() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_page() ||
-        !test_radio() || !test_phone_validation() || !test_phone_wallpaper() ||
-        !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
+        !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
+        !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
+        !test_phone_wallpaper() ||
+        !test_phone_app_grid() || !test_phone_app_clone() || !test_thread_gate() ||
+        !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
-        !test_pause_parser_detour() || !test_null_ctx_and_out_param_zeroing() ||
+        !test_pause_parser_detour() || !test_mission_flag_get() ||
+        !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||
         !test_thread_gate_all_surfaces() || !test_group_capacity_no_prompt_leak() ||
         !test_text_hook_fixed_double_buffer_and_no_slot_leaks() ||

@@ -177,6 +177,8 @@ class PackageLinuxBundleTests(unittest.TestCase):
                 self.assertEqual(manifest["version"], "0.9.1")
                 self.assertEqual(manifest["bundled_plugins"], ["plugins/libvise-luau.so"])
                 self.assertIn("VISE-Linux-Runner-Bundle-0.9.1-linux-x64/libvise_core.so", names)
+                for tool in ("validate-luau-scripts.py", "ragetools-pr-patches.json"):
+                    self.assertIn(f"VISE-Linux-Runner-Bundle-0.9.1-linux-x64/tools/{tool}", names)
                 self.assertIn(
                     "VISE-Linux-Runner-Bundle-0.9.1-linux-x64/plugins/.disabled/hello.so",
                     names,

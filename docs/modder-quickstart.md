@@ -164,7 +164,7 @@ vise.on_tick(function(_dt)
 end)
 ```
 
-Open **VISE Menu -> Extensions & Custom Menus** (or select **Refresh Script Menus (`custom_menu.json`)**). Under the hood, `vise.menu.sync()` writes up to 256 KiB of UTF-8 JSON to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` writes activations to `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "seq", "menu_id", "item_id", "type", "value" }`), which `vise.menu.poll_cmd()` returns to your script. See [`scripts/examples/vehicle_cruise_control.luau`](../scripts/examples/vehicle_cruise_control.luau) for a full end-to-end example.
+Open **VISE Menu -> Extensions & Custom Menus** (or select **Refresh Script Menus (`custom_menu.json`)**). Under the hood, `vise.menu.sync()` combines script pages into up to 32 KiB of UTF-8 JSON and writes it to `%LOCALAPPDATA%\VISE\custom_menu.json`, and `vise-menu` writes activations to `%LOCALAPPDATA%\VISE\custom_menu_cmd.json` (`{ "session", "seq", "menu_id", "item_id", "type", "value" }`), which `vise.menu.poll_cmd()` returns to your script. See [`scripts/examples/vehicle_cruise_control.luau`](../scripts/examples/vehicle_cruise_control.luau) for a full end-to-end example.
 
 ---
 
