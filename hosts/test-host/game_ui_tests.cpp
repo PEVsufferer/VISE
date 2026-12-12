@@ -2834,7 +2834,7 @@ bool test_phone_app_grid()
     uint64_t clear_stock[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
     void* clear_stock_cell[1] = {clear_stock};
     game_ui_phone_array_cleared(clear_stock_cell, nullptr);
-    uint64_t text_stock[3] = {0u, 0xA7853678ull, 0u};
+    uint64_t text_stock[3] = {0u, 0xB779D600ull, 0u}; // "1 Notification"
     void* text_stock_cell[1] = {text_stock};
     game_ui_phone_text_created(text_stock_cell, nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 3u);
@@ -2911,7 +2911,7 @@ bool test_phone_app_grid()
     uint64_t args3[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home3)};
     void* cell3[1] = {args3};
     game_ui_phone_register_object(cell3, nullptr);
-    uint64_t text3[3] = {0u, 0xA7853678ull, 0u};
+    uint64_t text3[3] = {0u, 0xCC808DDDull, 0u}; // "No Notifications"
     void* text3_cell[1] = {text3};
     game_ui_phone_text_created(text3_cell, nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(list3 + 0x10u) == 4u);

@@ -76,7 +76,10 @@ explicit icon key into each tile. A missing key fails registration.
 The Lua facade accepts a mod PNG via `icon_path` or a 64-bit `icon_key`.
 The allocation window begins at the grid clear (`0x016925..0x016928`,
 native `0x044CC860`). It ends at the card-count text call `0x0491BC`,
-native `0x037589B0`, with hash `0xA7853678` from `0x049181`. App count
+native `0x037589B0`, with hash `0xA7853678` from `0x049181`. The script
+picks that hash for two or more notifications; one gives `0xB779D600`
+("1 Notification") and none gives `0xCC808DDD` ("No Notifications").
+All three end the window. App count
 is bounded by the title list's capacity. Re-registration keeps the same ID
 and applies new tile fields at the next grid rebuild.
 
