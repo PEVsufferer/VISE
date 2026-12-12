@@ -246,6 +246,12 @@ public:
     {
     }
 
+    bool parse_storage(DataValue& out) noexcept
+    {
+        storage_root_ = true;
+        return parse(out);
+    }
+
     bool parse(DataValue& out) noexcept
     {
         try {
@@ -526,6 +532,13 @@ private:
                 if (!peek(ch) || ch != ':')
                     return false;
                 ++pos_;
+                if (storage_root_ && depth == 0u) {
+                    // Scripts write independent values. One large value must not
+                    // spend the next key's budget or make a valid save unreadable.
+                    if (obj.size() >= max_storage_keys || !is_valid_storage_key(key) || obj.contains(key))
+                        return false;
+                    nodes_ = 0u;
+                }
                 DataValue val;
                 if (!parse_value(val, depth + 1u))
                     return false;
@@ -551,6 +564,7 @@ private:
     std::size_t max_depth_ = 0;
     std::size_t max_nodes_ = 0;
     std::size_t nodes_ = 0;
+    bool storage_root_ = false;
 };
 
 std::filesystem::path normalize_dir_path(const std::filesystem::path& dir)
@@ -885,20 +899,12 @@ bool ScriptStorage::load() noexcept
             return true;
 
         DataValue parsed;
-        if (!parse_json(contents, parsed, max_bytes_))
+        // Preserve the reader's historical allowance for individual values
+        // in hand-edited files. The byte limit still applies to the whole store.
+        JsonParser parser(contents, max_data_depth + 2u, max_data_nodes * 2u);
+        if (!parser.parse_storage(parsed) || !parsed.is_object())
             return false;
-        if (!parsed.is_object())
-            return false;
-
-        auto& obj = std::get<DataObject>(parsed.value);
-        if (obj.size() > max_storage_keys)
-            return false;
-        for (const auto& entry : obj) {
-            if (!is_valid_storage_key(entry.first))
-                return false;
-        }
-
-        entries_ = std::move(obj);
+        entries_ = std::move(std::get<DataObject>(parsed.value));
         return true;
     } catch (...) {
         entries_.clear();

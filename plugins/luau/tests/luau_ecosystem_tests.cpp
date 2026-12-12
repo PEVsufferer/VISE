@@ -365,6 +365,23 @@ bool unit_storage_and_input()
         CHECK(store.get("greeting") != nullptr);
     }
 
+    // Three legal values together exceed the generic JSON parser's budget.
+    // The store must accept its own output without relaxing other JSON callers.
+    {
+        const auto path = good->parent_path() / "large.json";
+        vise::luau::ScriptStorage store(path);
+        const vise::luau::DataArray values(vise::luau::max_data_nodes - 1u, vise::luau::DataValue(1.0));
+        for (const char* key : {"first", "second", "third"})
+            CHECK(store.set(key, vise::luau::DataValue(values)));
+        std::string json;
+        CHECK(read_file_text(path, json) && !vise::luau::parse_json(json, parsed));
+        vise::luau::ScriptStorage reopened(path);
+        CHECK(reopened.load() && reopened.size() == 3u);
+        CHECK(reopened.get("third") && *reopened.get("third") == vise::luau::DataValue(values));
+        std::ofstream(path, std::ios::trunc) << R"({"key":1,"key":2})";
+        CHECK(!reopened.load() && reopened.size() == 0u);
+    }
+
     // A commit failure leaves the destination snapshot intact.
     {
         const auto blocked = good->parent_path() / "blocked.json";
