@@ -3076,7 +3076,8 @@ local api = require( --[[ shared API ]] "api")
             create_file = ctypes.windll.kernel32.CreateFileW
             create_file.restype = ctypes.c_void_p
             # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING: what a loaded DLL looks like to us.
-            handle = create_file(str(target / "xinput1_4.dll"), 0x80000000, 1, None, 3, 0x80, None)
+            # The plugin changes between versions; unchanged files are skipped and never opened for writing.
+            handle = create_file(str(target / "plugins" / "vise-menu.asi"), 0x80000000, 1, None, 3, 0x80, None)
             self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
             try:
                 with self.assertRaises(AssertionError) as caught:
