@@ -126,6 +126,11 @@ int run(const fs::path& directory, const fs::path& script = {})
 
     std::string command;
     while (std::cout << (walkthrough ? "demo> " : "watch> ") && std::getline(std::cin, command)) {
+        // A piped command can carry a UTF-8 byte order mark or stray spaces.
+        if (command.starts_with("\xEF\xBB\xBF"))
+            command.erase(0, 3);
+        command.erase(0, command.find_first_not_of(" \t\r"));
+        command.erase(command.find_last_not_of(" \t\r") + 1);
         if (command == "quit")
             break;
         if (!walkthrough && !command.empty()) {
