@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`sbuf` native argument for script structs:** some natives take a pointer to a struct as the game's scripts lay it out, an 8-byte header and then fields 16-byte aligned after it (`TASK::TASK_FOLLOW_NAV_MESH_TO_COORD` reads its target at `+0x08` with an aligned move, which faults through `buf`). `sbuf` passes a non-empty Luau buffer like `buf`, but at an address 8 bytes past a 16-byte boundary, through an aligned copy when needed, with the native's writes copied back. Arguments only; one buffer passed as `buf` and `sbuf` in one call is refused. `validate-luau-scripts.py` knows the token. Covered by `vise.offline.luau_ecosystem` and `scripts/test-validate-luau.py`; documented in `docs/luau-cookbook.md`.
+
 ### Fixed
 - **Upgrade recovery** — `vise-manage install` now skips identical files and rolls back earlier writes if an update fails. Both installers check bundled SHA-256 lists before copying from a separate release and respect the Windows proxy's off state.
 - **Mod manager** — `doctor` checks disabled mods in their current locations. CLI installs now include the UI kit atlas and example images. Both runner bundles include the GameUI demo pictures and click sound.

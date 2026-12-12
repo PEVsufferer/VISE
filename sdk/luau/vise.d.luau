@@ -13,7 +13,8 @@ type ViseHandle = string
 -- Common VISE ABI 1.1 native marshaling signatures ('<args>-><rets>').
 -- Slot tokens: i32, u32, b/bool, f32, i64, u64, h/handle, v3/vec3,
 -- str/string (text: a Luau string as an argument; a string, or nil, as a return);
--- arguments only: buf/buffer (a non-empty Luau buffer, passed as the address of its bytes).
+-- arguments only: buf/buffer (a non-empty Luau buffer, passed as the address of its bytes),
+-- sbuf (the same, for a script struct: the address is 8 bytes past a 16-byte boundary).
 type ViseNativeSignature =
     | "->"
     | "->b"

@@ -111,6 +111,7 @@ end
 | `h` / `handle` | `2` (16 B: `lo`, `hi`) | `1` opaque 16-byte string | GTA VI `1.0.2.1` 128-bit `(lo, hi)` entity handle; validate with `vise.native.handle_valid(h)` |
 | `v3` / `vec3` | `2` (16 B packed) | `3` numbers (`x, y, z`) | Packed `Vector3` (`x, y` in cell 0, `z` in cell 1) |
 | `buf` / `buffer` | `1` (8 B pointer) | `1` non-empty `buffer` | Arguments only. The slot is a 16-byte aligned address of the buffer's bytes, valid for the call |
+| `sbuf` | `1` (8 B pointer) | `1` non-empty `buffer` | Arguments only. A script struct: like `buf`, but the address is 8 bytes past a 16-byte boundary (see *Script Structs*) |
 
 ### 16-Byte `(lo, hi)` Entity Handles
 
@@ -171,6 +172,12 @@ end
 > - The address is always 16-byte aligned. Game code reads and writes vector arguments with aligned 16-byte moves, which fault on anything less, and a Luau buffer's bytes are only 8-byte aligned. So a buffer whose bytes are not 16-byte aligned reaches the native as an aligned copy, and whatever the native wrote is copied back into your buffer before `vise.native.call` returns. The same buffer passed twice in one call is one copy, so both arguments still point at the same bytes. You don't have to do anything: a `buffer.create(16)` works as a vector out-pointer.
 > - Buffer storage counts toward the **8 MiB** per-script VM allocator quota (`buffer.create` fails when the quota is exhausted).
 > - `buf` counts as one Lua argument in arity checks. `u64` is still valid when you already have a pointer; `buf` is how you own the bytes in Luau.
+
+### Script Structs (`sbuf`)
+
+Some natives take a pointer to a struct the way the game's scripts lay it out: an 8-byte header, then the fields, each 16-byte aligned after it. `TASK::TASK_FOLLOW_NAV_MESH_TO_COORD` is one: it reads its target vector at `+0x08` with an aligned 16-byte move. Through `buf` that address is 16-byte aligned, so the field at `+0x08` is not, and the game faults. `sbuf` passes the buffer so that its byte `0` sits 8 bytes past a 16-byte boundary, which puts `+0x08`, `+0x18`, `+0x28` ... on 16-byte boundaries.
+
+Write the fields at their offsets from the start of the buffer (`buffer.writef32(params, 0x08, x)`), as the game's scripts fill them. Everything else works as for `buf`: arguments only, never empty, copied back after the call when a copy was needed. One buffer cannot be passed as `buf` and as `sbuf` in the same call (the two alignments exclude each other), which is a Luau error before the native runs.
 
 ### Text (`str` / `string`)
 
