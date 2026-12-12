@@ -84,7 +84,7 @@ bool has_default_values(const CoreConfig& cfg) noexcept
            cfg.min_log_level == VISE_LOG_INFO &&
            cfg.enable_luau_watch &&
            !cfg.enable_plugin_watch &&
-           !cfg.enable_overlay &&
+           cfg.enable_overlay &&
            !cfg.stop_game_watchdog &&
            cfg.profiles_dir == "profiles" &&
            cfg.plugins_dir == "plugins" &&
@@ -229,7 +229,7 @@ bool test_valid_full_ini_parsing()
         const auto watchdog_on = parse_core_config("Stop_Game_Watchdog = true\n");
         CHECK(watchdog_on.ok);
         CHECK(watchdog_on.config.stop_game_watchdog);
-        CHECK(!watchdog_on.config.enable_overlay);
+        CHECK(watchdog_on.config.enable_overlay);
 
         const auto watchdog_one = parse_core_config("stop_game_watchdog = 1\n");
         CHECK(watchdog_one.ok);

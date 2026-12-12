@@ -112,7 +112,9 @@ private:
     static bool matches_filename(const std::filesystem::path& path, std::string_view utf8);
     static void release_generation(std::unique_ptr<Generation> generation) noexcept;
     std::unique_lock<std::mutex> lock_dispatch() const;
-    std::vector<std::filesystem::path> scan(const std::filesystem::path& directory) const;
+    void warn_symlink(const std::filesystem::path& path) const;
+    std::vector<std::filesystem::path> scan(const std::filesystem::path& directory);
+    std::vector<std::filesystem::path> skipped_links_;
     LoadedPlugin* find_path(const std::filesystem::path& path);
     PluginLoadDiagnostic load(LoadedPlugin& plugin, bool reload, bool allow_plain,
                               const std::optional<FileStamp>& stamp);

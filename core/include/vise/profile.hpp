@@ -224,6 +224,7 @@ struct Profile {
     std::vector<std::string> approved_runner_builds;
     std::vector<std::string> capabilities;
     std::string notes;
+    std::vector<LocatorStep> ped_spawn;
     std::optional<ScriptTickHook> script_tick;
     std::optional<ScriptContextProbe> script_context;
     std::optional<HudHintHook> hud_hint;

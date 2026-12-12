@@ -892,12 +892,13 @@ NativeMapParseResult parse_native_map_json(std::string_view json)
         result.notes = notes_val->str_val;
     }
 
-    static constexpr std::array<std::string_view, 5> allowed_entry_fields = {
+    static constexpr std::array<std::string_view, 6> allowed_entry_fields = {
         "hash",
         "name",
         "rva",
         "interface_type_id",
         "method_slot",
+        "verified_x64_sig",
     };
 
     std::unordered_set<uint64_t> seen_hashes;
@@ -917,6 +918,14 @@ NativeMapParseResult parse_native_map_json(std::string_view json)
                 return make_map_error(NativeMapError::unknown_field,
                                       "unknown native entry field '" + member.first + "'");
             }
+        }
+
+        // Tooling metadata only. The runtime still marshals each caller's signature.
+        if (const auto* sig = find_member(item, "verified_x64_sig")) {
+            if (sig->kind != JsonValue::Kind::string || sig->str_val.size() > 256u ||
+                sig->str_val.find("->") == std::string::npos)
+                return make_map_error(NativeMapError::invalid_field,
+                                      "entry 'verified_x64_sig' must be an ABI signature");
         }
 
         NativeMapEntry entry{};

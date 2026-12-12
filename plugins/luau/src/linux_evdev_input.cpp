@@ -250,16 +250,24 @@ bool is_event_device_name(const char* name) noexcept
     return true;
 }
 
+// glibc declares the request as unsigned long, musl as int. Preserve the
+// kernel's request bits without an implicit narrowing conversion.
+template <typename Request>
+constexpr Request ioctl_request(int (*)(int, Request, ...), unsigned long bits) noexcept
+{
+    return static_cast<Request>(bits);
+}
+
 bool device_has_keyboard_or_mouse_keys(int fd) noexcept
 {
     std::array<std::uint8_t, (EV_MAX + 1 + 7) / 8> ev_bits{};
-    if (::ioctl(fd, EVIOCGBIT(0, ev_bits.size()), ev_bits.data()) < 0)
+    if (::ioctl(fd, ioctl_request(&::ioctl, EVIOCGBIT(0, ev_bits.size())), ev_bits.data()) < 0)
         return false;
     if (!test_bit_in_bytes(ev_bits.data(), ev_bits.size(), EV_KEY))
         return false;
 
     std::array<std::uint8_t, evdev::kKeyBitmapBytes> key_bits{};
-    if (::ioctl(fd, EVIOCGBIT(EV_KEY, key_bits.size()), key_bits.data()) < 0)
+    if (::ioctl(fd, ioctl_request(&::ioctl, EVIOCGBIT(EV_KEY, key_bits.size())), key_bits.data()) < 0)
         return false;
 
     return test_bit_in_bytes(key_bits.data(), key_bits.size(), evdev::kKeyEsc) ||
@@ -272,7 +280,7 @@ bool device_has_keyboard_or_mouse_keys(int fd) noexcept
 void sync_fd_key_bitmap(int fd, EvdevKeyState& state) noexcept
 {
     std::array<std::uint8_t, evdev::kKeyBitmapBytes> live_bits{};
-    if (::ioctl(fd, EVIOCGKEY(live_bits.size()), live_bits.data()) >= 0)
+    if (::ioctl(fd, ioctl_request(&::ioctl, EVIOCGKEY(live_bits.size())), live_bits.data()) >= 0)
         state.apply_key_bitmap(live_bits.data(), live_bits.size());
 }
 

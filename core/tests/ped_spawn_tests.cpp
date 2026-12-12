@@ -18,12 +18,7 @@ void check(bool condition, const char* expr, int line)
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-struct Ctx {
-    uint64_t* args;
-    uint64_t* result;
-    int32_t arg_count;
-    int32_t reserved;
-};
+using Ctx = vise::core::PedSpawnCall;
 
 int g_request_calls = 0;
 uint64_t g_request_model = 0u;

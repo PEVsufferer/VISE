@@ -21627,7 +21627,8 @@
     {
       "hash": "0xA062B76B21937A68",
       "name": "PLAYER::IS_SPECIAL_ABILITY_ENABLED",
-      "rva": "0x04503960"
+      "rva": "0x04503960",
+      "verified_x64_sig": "h,i32->b"
     },
     {
       "hash": "0xBE0F39BFDF49C015",
@@ -21957,7 +21958,8 @@
     {
       "hash": "0x8C63A2329E25363C",
       "name": "PLAYER::_CHANGE_PED_SPECIAL_ABILITY_METER",
-      "rva": "0x044FCBF0"
+      "rva": "0x044FCBF0",
+      "verified_x64_sig": "h,i32,f32,b,b->"
     },
     {
       "hash": "0xA0A1CFBB9A79C349",
@@ -22377,7 +22379,8 @@
     {
       "hash": "0xCB46515410D66217",
       "name": "PLAYER::_GET_PLAYER_SPECIAL_ABILITY_METER",
-      "rva": "0x04501440"
+      "rva": "0x04501440",
+      "verified_x64_sig": "h,i32->f32"
     },
     {
       "hash": "0x23E1FA79050558B9",

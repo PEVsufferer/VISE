@@ -12,6 +12,26 @@
 #include <system_error>
 #include <vector>
 
+// Some loaders (including musl) keep shared objects mapped after dlclose.
+// Compare against an independently opened fixture so an unloadable module
+// must still disappear on platforms that support it.
+bool loader_keeps_modules_mapped()
+{
+#ifdef _WIN32
+    return false;
+#else
+    const std::filesystem::path fixture(missing_export_fixture);
+    void* handle = dlopen(fixture.c_str(), RTLD_NOW);
+    if (!handle || dlclose(handle) != 0)
+        return false;
+    handle = dlopen(fixture.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (!handle)
+        return false;
+    dlclose(handle);
+    return true;
+#endif
+}
+
 namespace {
 
 using vise::offline::Core;
@@ -19,6 +39,7 @@ using vise::offline::PluginLoadError;
 using vise::offline::PluginManager;
 
 struct FixtureLogs {
+    std::string warning;
     unsigned hello_init = 0;
     unsigned hello_ticks = 0;
     unsigned c_ticks = 0;
@@ -28,10 +49,12 @@ struct FixtureLogs {
     unsigned incompatible_abi_stops = 0;
 };
 
-void capture_log(void* ctx, vise_log_level_t, vise_str_view_t message) noexcept
+void capture_log(void* ctx, vise_log_level_t level, vise_str_view_t message) noexcept
 {
     auto& logs = *static_cast<FixtureLogs*>(ctx);
     const auto text = message.data ? vise::view(message) : std::string_view{};
+    if (level == VISE_LOG_WARN && text.find("symlinked plugin") != std::string_view::npos)
+        logs.warning = text;
     if (text == "hello-asi loaded")
         ++logs.hello_init;
     if (text == "hello-asi tick")
@@ -192,7 +215,7 @@ int test_directory_load_and_isolation()
     if (logs.c_stops != 1 || manager.loaded_count() != 0 || !manager.loaded_names().empty())
         return fail("unload_all did not stop and clear loaded plugins");
 
-    if (!manager.plain_names().empty() || module_resident(plain_path))
+    if (!manager.plain_names().empty() || module_resident(plain_path) != loader_keeps_modules_mapped())
         return fail("unload_all did not release the plain ASI");
 
     if (core.dispatch(0.375) != VISE_OK ||
@@ -374,6 +397,11 @@ int test_symlink_and_duplicate_load_rejection()
         }
     }
 
+    const auto link_name = symlink_plugin.u8string();
+    const std::string expected(reinterpret_cast<const char*>(link_name.data()), link_name.size());
+    if (symlink_created && !contains(logs.warning, expected))
+        return fail("direct load did not warn about the skipped symlink");
+    logs.warning.clear();
     // load_directory must load only the regular plugin and ignore the symlink.
     const auto report = manager.load_directory(plugin_dir.path());
     if (report.loaded != 1 ||
@@ -382,6 +410,10 @@ int test_symlink_and_duplicate_load_rejection()
         manager.loaded_names() != std::vector<std::string>{"01-hello.asi"}) {
         return fail("load_directory did not ignore symlinked .asi plugin");
     }
+
+    if (symlink_created && (!contains(logs.warning, expected) ||
+                            !contains(logs.warning, "regular file copy instead of a symlink")))
+        return fail("plugin scan did not explain how to replace the skipped symlink");
 
     // Attempting to load the same plugin a second time (same path or dot-segment alias)
     // must be rejected without re-initializing or duplicating ticks.

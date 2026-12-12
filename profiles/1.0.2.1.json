@@ -20,6 +20,14 @@
       "prologue": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC D8 04 00 00",
       "patch_len": 19
     },
+    "ped_spawn": {
+      "locate": [
+        {"name": "pin_task", "scan": "41 57 41 56 41 54 56 57 53 48 83 EC 38 48 89 D7 8B 05 06 EA 5E 03 65 48 8B 14 25 58 00 00 00 48 89 CE"},
+        {"name": "unpin_task", "scan": "41 57 41 56 41 54 56 57 53 48 83 EC 28 83 39 00 48 89 CE 0F 84 C4 00 00 00 48 8D 4C 24 20 BA 02 00 00 00"},
+        {"name": "release_site", "from": "unpin_task", "offset": "0xA0", "expect": "48 8B 88 70 14 00 00 49 63 06 48 81 C1 88 15 00 00 89 FA 49 8B 84 C7 B8 00 00 00 44 8A 80 81 00 00 00 41 80 E0 01 E8"},
+        {"name": "release_handle", "from": "release_site", "rel32": "0x27", "expect": "41 56 56 57 55 53 48 83 EC 30 85 D2 0F 89 F0 01 00 00 48 89 CE"}
+      ]
+    },
     "script_context": {
       "locate": [
         {"name": "function", "scan": "56 48 83 EC 30 48 8D 74 24 2C 48 89 F1 E8 ?? ?? ?? ?? 8B 0E E8 ?? ?? ?? ?? 48 85 C0 74 ?? 48 8B 80 78 03 00 00"}

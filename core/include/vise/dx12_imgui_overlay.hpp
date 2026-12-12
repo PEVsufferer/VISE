@@ -182,6 +182,7 @@ public:
     void uninstall() noexcept;
 
     bool installed() const noexcept;
+    bool wrapper_detected() const noexcept { return wrapped_.load(std::memory_order_relaxed); }
 
     void set_visible(bool visible) noexcept;
 
@@ -266,6 +267,8 @@ private:
 
     struct CachedTexture {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        Microsoft::WRL::ComPtr<ID3D12Resource> upload;
+        UINT64 upload_fence = 0u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
         D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
         int width = 0;
@@ -326,6 +329,8 @@ private:
     void hook_wndproc(HWND hwnd) noexcept;
     void unhook_wndproc() noexcept;
     void shutdown_renderer() noexcept;
+    HRESULT install_slots(IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
+                          ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
     void release_pinned_modules() noexcept;
     bool matches_swap_chain(IDXGISwapChain* swap_chain) const noexcept;
     void rebuild_custom_fonts();
@@ -366,7 +371,11 @@ private:
 
     IDXGISwapChain3* target_swap_chain_ = nullptr;
     ID3D12CommandQueue* target_command_queue_ = nullptr;
-    std::atomic<ID3D12CommandQueue*> observed_queue_{nullptr};
+    // Keep instance-owned vtables alive through CAS restoration.
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> hook_chain_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> hook_queue_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> observed_queue_;
+    std::atomic<bool> wrapped_{false};
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> command_queue_;

@@ -651,6 +651,12 @@ def load_catalog(natives_path: pathlib.Path, patches_path: Optional[pathlib.Path
             if h_raw:
                 patches_by_hash[h_raw.upper()] = patch
 
+    for entry in raw_natives.get("natives", []):
+        signature = entry.get("verified_x64_sig")
+        key = str(entry.get("hash", "")).strip().upper()
+        if key in by_hash and signature:
+            patches_by_hash.setdefault(key, {})["verified_x64_sig"] = signature
+
     return Catalog(
         build=build,
         by_hash=by_hash,
@@ -2716,6 +2722,9 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "app_remove",
             "app_poll",
             "app_lock",
+            "label_watch",
+            "label_show",
+            "label_rows",
             "reminder_add",
             "message_send",
             "feed_post",

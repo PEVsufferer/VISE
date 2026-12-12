@@ -565,6 +565,10 @@ int run()
     if (overlay.stats().imgui_initialized)
         return fail("ImGui should not initialize before Present + ExecuteCommandLists");
 
+    hr = dx12.swap_chain->Present(0u, DXGI_PRESENT_TEST);
+    if (FAILED(hr) || overlay.stats().present_calls != 0u)
+        return fail("test-only Present entered the renderer");
+
     // Present before any ExecuteCommandLists: must NOT initialize ImGui yet.
     hr = dx12.swap_chain->Present(0u, 0u);
     if (FAILED(hr))
@@ -717,6 +721,11 @@ int run()
         return fail_hr("Present (hidden between frames 2 and 3)", hr);
     if (overlay.stats().frames_rendered != 2u || state.c_render_callbacks != 2u)
         return fail("overlay rendered while hidden after VK_F2");
+
+    // A busy allocator skips overlay work. Make frame 3 deterministic.
+    hr = dx12.wait_for_gpu();
+    if (FAILED(hr))
+        return fail_hr("wait_for_gpu before frame 3", hr);
 
     // Toggle visible again and render Frame 3.
     overlay.toggle_visible();

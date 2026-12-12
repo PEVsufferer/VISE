@@ -4501,7 +4501,7 @@ type ViseNative_PLAYER =
     | "PLAYER::IS_PLAYER_TELEPORT_ACTIVE"
     | "PLAYER::IS_PLAYER_WANTED_LEVEL_GREATER"
     | "PLAYER::IS_SPECIAL_ABILITY_ACTIVE"
-    | "PLAYER::IS_SPECIAL_ABILITY_ENABLED"
+    | "PLAYER::IS_SPECIAL_ABILITY_ENABLED" -- [ABI] sig: h,i32->b
     | "PLAYER::PLAYER_ID" -- [ABI] sig: ->u64
     | "PLAYER::PLAYER_PED_ID"
     | "PLAYER::REPORT_POLICE_SPOTTED_PLAYER"
@@ -4567,7 +4567,7 @@ type ViseNative_PLAYER =
     | "PLAYER::_ALTER_PLAYER_ACTION_SET_LINKED_ENTITY" -- [HIGH] sig: u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64-> (avx2_byval_struct_param)
     | "PLAYER::_ARE_ANY_PEDS_SUSPICIOUS_OF_PLAYER"
     | "PLAYER::_BLOCK_PLAYER_ACTIVITY_FLAGS"
-    | "PLAYER::_CHANGE_PED_SPECIAL_ABILITY_METER"
+    | "PLAYER::_CHANGE_PED_SPECIAL_ABILITY_METER" -- [ABI] sig: h,i32,f32,b,b->
     | "PLAYER::_CHANGE_PLAYER_PERSCHAR_ASYNC" -- [ABI] sig: u32,b,b,b,u64,i32->u64
     | "PLAYER::_CHANGE_PLAYER_TO_PED"
     | "PLAYER::_CLEAR_ALLOW_PLAYER_ACTION_VERB"
@@ -4651,7 +4651,7 @@ type ViseNative_PLAYER =
     | "PLAYER::_GET_PLAYER_IDEAL_AIM_TARGET_BONE"
     | "PLAYER::_GET_PLAYER_ID_FROM_PED"
     | "PLAYER::_GET_PLAYER_ID_FROM_PLAYER_CHARACTER_HASH"
-    | "PLAYER::_GET_PLAYER_SPECIAL_ABILITY_METER"
+    | "PLAYER::_GET_PLAYER_SPECIAL_ABILITY_METER" -- [ABI] sig: h,i32->f32
     | "PLAYER::_GET_PROMPT_TARGET_ENTITY"
     | "PLAYER::_GET_PROSPECTIVE_ENTRY_VEHICLE"
     | "PLAYER::_GET_READY_STATE_OF_LOCAL_PLAYER" -- [MEDIUM] sig: ->b (hard_scalar_or_vector_type_mismatch)
@@ -7061,7 +7061,7 @@ type ViseNative_WEAPON =
     | "WEAPON::_TOGGLE_PED_WEAPON_BY_GUID"
     | "WEAPON::_WEAPON_GET_OBJECT_FROM_INVENTORY_ITEM"
 
--- Full-catalog union of all 6829 verified GTA VI 1.0.2.1 natives (58 namespaces, 1051 ABI-annotated).
+-- Full-catalog union of all 6829 verified GTA VI 1.0.2.1 natives (58 namespaces, 1054 ABI-annotated).
 type ViseKnownNativeName =
     | ViseNative_AICOVERPOINT
     | ViseNative_AITRANSPORT
@@ -7538,6 +7538,9 @@ type ViseGameUiPhoneApi = {
     app_remove: (id: number) -> (boolean, string?),
     app_poll: (id: number) -> (number | boolean, string?),
     app_lock: (id: number, locked: boolean) -> (boolean, string?),
+    label_watch: (hash: number, on: boolean?) -> (boolean, string?),
+    label_show: (hash: number, shown: number) -> (boolean, string?),
+    label_rows: (hash: number, on: boolean?) -> (boolean, string?),
     reminder_add: (title: string, body: string?) -> (number | boolean, string?),
     message_send: (thread: string, body: string) -> (number | boolean, string?),
     feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
@@ -7586,7 +7589,7 @@ type ViseGameUiApi = {
     group_poll: (id: number) -> (number | boolean, string?),
     group_close: (id: number) -> (boolean, string?),
     page: (title: string, body: string, buttons: { string }, priority: number?, background: number?) -> (string | boolean, string?),
-    page_update: (handle: ViseGameUiKey, title: string?, body: string) -> (boolean, string?),
+    page_update: (handle: ViseGameUiKey, title: string?, body: string, buttons: { string }?) -> (boolean, string?),
     page_poll: (handle: ViseGameUiKey) -> (number | boolean, string?),
     page_close: (handle: ViseGameUiKey) -> (boolean, string?),
     picture_load: (path: string, name: string?) -> (string | boolean, string?),

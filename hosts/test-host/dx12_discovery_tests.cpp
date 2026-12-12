@@ -226,6 +226,21 @@ int run()
         return fail("second probe returned different vtable pointers from first probe");
     }
 
+    using vise::core::compare_dx12_probes;
+    using vise::core::Dx12ProbeMatch;
+    if (compare_dx12_probes(first, first) != Dx12ProbeMatch::shared)
+        return fail("identical executable slots were refused");
+    auto wrapper = first;
+    wrapper.swapchain_present = reinterpret_cast<void*>(&run);
+    if (compare_dx12_probes(first, wrapper) != Dx12ProbeMatch::wrapped)
+        return fail("valid wrapper entry was refused");
+    wrapper.command_queue_execute_lists = &wrapper;
+    if (compare_dx12_probes(first, wrapper) != Dx12ProbeMatch::invalid)
+        return fail("data pointer was accepted as an executable slot");
+    wrapper.swapchain_present = nullptr;
+    if (compare_dx12_probes(wrapper, second) != Dx12ProbeMatch::invalid)
+        return fail("invalid first probe was accepted");
+
     // 3. Independent WARP ID3D12CommandQueue + IDXGISwapChain3: verify actual
     // COM vtable slots [8], [13], and [10] match the discovered pointers.
     HiddenWindow window;

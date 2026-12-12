@@ -168,8 +168,17 @@ std::optional<PluginManager::FileStamp> PluginManager::file_stamp(const std::fil
     return FileStamp{size, mtime};
 }
 
-std::vector<std::filesystem::path> PluginManager::scan(const std::filesystem::path& directory) const
+void PluginManager::warn_symlink(const std::filesystem::path& path) const
 {
+    const auto name = path.u8string();
+    core_.log(VISE_LOG_WARN, "Skipping symlinked plugin '" +
+              std::string(reinterpret_cast<const char*>(name.data()), name.size()) +
+              "'. Place a regular file copy instead of a symlink.");
+}
+
+std::vector<std::filesystem::path> PluginManager::scan(const std::filesystem::path& directory)
+{
+    std::vector<std::filesystem::path> links;
     std::vector<std::filesystem::path> paths;
     std::error_code ec;
     // Only inspect immediate files. Shadow copies and all other subdirectories
@@ -177,11 +186,19 @@ std::vector<std::filesystem::path> PluginManager::scan(const std::filesystem::pa
     for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end;
          it.increment(ec)) {
         std::error_code status_ec;
-        if (ascii_lower(it->path().extension().u8string()) == extension_ &&
-            std::filesystem::is_regular_file(it->symlink_status(status_ec))) {
+        if (ascii_lower(it->path().extension().u8string()) != extension_)
+            continue;
+        const auto status = it->symlink_status(status_ec);
+        if (std::filesystem::is_symlink(status)) {
+            // Avoid repeating the warning on every hot-reload poll.
+            if (std::find(skipped_links_.begin(), skipped_links_.end(), it->path()) == skipped_links_.end())
+                warn_symlink(it->path());
+            links.push_back(it->path());
+        } else if (std::filesystem::is_regular_file(status)) {
             paths.push_back(it->path());
         }
     }
+    skipped_links_ = std::move(links);
     std::sort(paths.begin(), paths.end());
     return paths;
 }
@@ -321,6 +338,8 @@ PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& pat
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
+    if (std::filesystem::is_symlink(status))
+        warn_symlink(path);
     if (ec || !std::filesystem::is_regular_file(status)) {
         return error(path, PluginLoadError::module_load_failed, VISE_ERR_UNAVAILABLE,
                      std::filesystem::is_symlink(status) ? "symbolic links are not allowed" :
@@ -389,6 +408,12 @@ PluginLoadDiagnostic PluginManager::reload(LoadedPlugin& plugin,
 
 PluginLoadDiagnostic PluginManager::reload_plugin(const std::filesystem::path& name_or_path)
 {
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(name_or_path, ec))) {
+        warn_symlink(name_or_path);
+        return error(name_or_path, PluginLoadError::module_load_failed, VISE_ERR_UNAVAILABLE,
+                     "symbolic links are not allowed");
+    }
     auto* plugin = find_path(normalized_path(name_or_path));
     if (!plugin && !name_or_path.has_parent_path()) {
         for (auto& candidate : plugins_) {
@@ -497,6 +522,7 @@ void PluginManager::unload_all() noexcept
     while (!plugins_.empty())
         plugins_.pop_back();
     observations_.clear();
+    skipped_links_.clear();
     watch_directory_.clear();
     cleaned_directories_.clear();
 }

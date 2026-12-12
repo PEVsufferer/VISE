@@ -294,6 +294,29 @@ struct TempDx12Objects {
 
 } // namespace
 
+Dx12ProbeMatch compare_dx12_probes(const Dx12VtableDiscovery& first,
+                                   const Dx12VtableDiscovery& second) noexcept
+{
+    const auto executable = [](const void* address) {
+        MEMORY_BASIC_INFORMATION info{};
+        constexpr DWORD flags = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                PAGE_EXECUTE_WRITECOPY;
+        return address && VirtualQuery(address, &info, sizeof(info)) == sizeof(info) &&
+               info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) && (info.Protect & flags);
+    };
+    const auto valid = [&](const Dx12VtableDiscovery& probe) {
+        return SUCCEEDED(probe.hr) && executable(probe.swapchain_present) &&
+               executable(probe.swapchain_resize_buffers) && executable(probe.command_queue_execute_lists);
+    };
+    if (!valid(first) || !valid(second))
+        return Dx12ProbeMatch::invalid;
+    if (first.swapchain_present != second.swapchain_present ||
+        first.swapchain_resize_buffers != second.swapchain_resize_buffers ||
+        first.command_queue_execute_lists != second.command_queue_execute_lists)
+        return Dx12ProbeMatch::wrapped;
+    return Dx12ProbeMatch::shared;
+}
+
 Dx12VtableDiscovery probe_dx12_vtables(bool prefer_warp) noexcept
 {
     Dx12VtableDiscovery result{};

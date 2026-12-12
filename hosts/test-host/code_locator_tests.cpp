@@ -553,6 +553,14 @@ bool test_profile_locators_find_their_layout()
     CHECK(!timecycle_vars_from_located(partial, *loaded.profile.timecycle_vars, timecycle_hook));
     CHECK(!timecycle_vars_from_located(failed, *loaded.profile.timecycle_vars, timecycle_hook));
 
+    Image ped_image(0x80000u, 0x1000u, 0x60000u);
+    const auto& ped = loaded.profile.ped_spawn;
+    CHECK(ped.size() == 4u);
+    const auto positions = lay_out(ped, ped_image, 0x2000u, 0x70000u);
+    const auto tasks = locate_code(ped, ped_image.view());
+    CHECK(tasks.ok);
+    CHECK(tasks.rva("release_handle") == positions.at("release_handle"));
+
     Image objective_image(0x80000u, 0x1000u, 0x60000u);
     const auto objective_placed = lay_out(objective_locator, objective_image, 0x2000u, 0x70000u);
     const auto objective_located = locate_code(objective_locator, objective_image.view());

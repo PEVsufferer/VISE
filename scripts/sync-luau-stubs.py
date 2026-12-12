@@ -578,7 +578,8 @@ def audit_luau_stubs(
     report = AuditReport()
 
     exports = extract_plugin_exports(plugin_cpp.read_text(encoding="utf-8"))
-    stub = extract_luau_stub(vise_d_luau.read_text(encoding="utf-8"))
+    stub_text = vise_d_luau.read_text(encoding="utf-8")
+    stub = extract_luau_stub(stub_text)
     catalog_names, _ = load_native_catalog(natives_json)
 
     runtime_paths = exports.all_vise_paths()
@@ -656,6 +657,11 @@ def audit_luau_stubs(
             )
 
     # 5. Native autocomplete blocks vs profiles/natives.1.0.2.1.json
+    for entry in json.loads(natives_json.read_text(encoding="utf-8")).get("natives", []):
+        sig = entry.get("verified_x64_sig")
+        name = entry.get("name")
+        if sig and f'"{name}" -- [ABI] sig: {sig}\n' not in stub_text:
+            report.issues.append(AuditIssue("error", "native_signature", f"Missing signature for {name}: {sig}"))
     total_stub_natives = 0
     for ns, names in sorted(stub.native_blocks.items()):
         total_stub_natives += len(names)

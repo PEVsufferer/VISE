@@ -1086,7 +1086,7 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
             return make_error(ProfileError::invalid_field, "field 'hooks' must be an object");
 
         for (const auto& entry : hooks_val->object()) {
-            if (entry.first == "hud_hint" || entry.first == "interaction_text" ||
+            if (entry.first == "ped_spawn" || entry.first == "hud_hint" || entry.first == "interaction_text" ||
                 entry.first == "text_labels" || entry.first == "text_messages" ||
                 entry.first == "outfit_collections" || entry.first == "vehicle_create" ||
                 entry.first == "timecycle_vars" ||
@@ -1096,6 +1096,25 @@ ProfileParseResult parse_profile_json(std::string_view json_text)
             if (entry.first != "script_tick" && entry.first != "script_context") {
                 return make_error(ProfileError::unknown_field,
                                   "unknown field 'hooks." + entry.first + "'");
+            }
+        }
+
+        if (const auto* ped = find_member(*hooks_val, "ped_spawn")) {
+            if (ped->kind != JsonValue::Kind::object)
+                return make_error(ProfileError::invalid_field, "hooks.ped_spawn must be an object");
+            const auto* locate = find_member(*ped, "locate");
+            if (!locate)
+                return make_error(ProfileError::missing_field, "hooks.ped_spawn needs locate");
+            if (ped->object().size() != 1u)
+                return make_error(ProfileError::unknown_field, "unknown field in hooks.ped_spawn");
+            ProfileError kind = ProfileError::none;
+            const auto problem = parse_locator(*locate, "hooks.ped_spawn.locate", profile.ped_spawn, kind);
+            if (!problem.empty())
+                return make_error(kind, problem);
+            for (const char* name : {"pin_task", "unpin_task", "release_handle"}) {
+                if (!locator_has_step(profile.ped_spawn, name))
+                    return make_error(ProfileError::missing_field,
+                                      std::string("hooks.ped_spawn.locate needs ") + name);
             }
         }
 

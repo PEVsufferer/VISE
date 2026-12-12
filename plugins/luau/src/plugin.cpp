@@ -63,7 +63,21 @@ namespace {
 // room for that plus live data and still stops a runaway script quickly. A
 // live-byte cap would need Luau's internal count and a page cap besides.
 constexpr std::size_t vm_quota = 8 * 1024 * 1024;
-constexpr unsigned interrupt_limit = 20000;
+// Luau starts a collection when its heap reaches gcgoal % (LUAI_GCGOAL, 200) of
+// what the last one left alive, and nothing collects to make room for an
+// allocation: a script with a little over a third of its budget alive is refused
+// memory while most of its heap is garbage, and then stays stuck (a refused
+// allocation does no GC work). So, between ticks, a heap past half the budget
+// gets a lower goal (Luau collects sooner), and one near the budget a full
+// collection, at most once for each further 1/32 of the budget it grows.
+constexpr int gc_goal_default = 200;
+constexpr int gc_goal_tight = 140;
+constexpr std::size_t gc_tight_at = vm_quota / 2;
+constexpr std::size_t gc_loose_at = vm_quota * 3 / 8;
+constexpr std::size_t gc_full_at = vm_quota * 7 / 8;
+constexpr std::size_t gc_full_step = vm_quota / 32;
+constexpr unsigned gc_full_logged = 3;
+constexpr unsigned interrupt_limit = 120000;
 constexpr std::size_t handler_limit = 8;
 constexpr std::size_t log_limit = 16;
 constexpr std::size_t log_length = 256;
@@ -1211,6 +1225,9 @@ private:
     static int gameui_phone_app_remove(lua_State*);
     static int gameui_phone_app_poll(lua_State*);
     static int gameui_phone_app_lock(lua_State*);
+    static int gameui_phone_label_watch(lua_State*);
+    static int gameui_phone_label_show(lua_State*);
+    static int gameui_phone_label_rows(lua_State*);
     static int gameui_phone_contact_add(lua_State*);
     static int gameui_phone_contact_remove(lua_State*);
     static int gameui_phone_contact_poll(lua_State*);
@@ -1253,6 +1270,7 @@ private:
     void release_thread(Handler& handler);
     void report(lua_State* vm, std::string_view phase);
     void reset_execution() noexcept;
+    void keep_heap_room() noexcept;
     void pump_gameui_settings();
 
     vise::Host host_;
@@ -1269,6 +1287,9 @@ private:
     bool enable_require_ = false;
     std::size_t used_ = 0;
     bool allocation_denied_ = false;
+    int gc_goal_ = gc_goal_default;      // the goal keep_heap_room last gave Luau
+    std::size_t gc_full_floor_ = 0;      // the heap after the last full collection
+    unsigned gc_full_count_ = 0;
     std::unique_ptr<lua_State, LuaStateDeleter> vm_;
     std::array<Handler, handler_limit> handlers_{};
     std::size_t handler_count_ = 0;
@@ -1295,6 +1316,9 @@ private:
     std::vector<uint32_t> owned_groups_;
     std::vector<uint64_t> owned_pages_;
     std::vector<uint32_t> owned_phone_apps_;
+    // Label watches this script holds. The core counts holders and puts forced
+    // rows back when the last one lets go, so a reloaded script keeps them.
+    std::vector<uint32_t> owned_label_watches_;
     std::vector<uint32_t> owned_phone_contacts_;
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
@@ -1403,6 +1427,39 @@ void Script::reset_execution() noexcept
 {
     interrupts_ = 0;
     allocation_denied_ = false;
+}
+
+void Script::keep_heap_room() noexcept
+{
+    auto* vm = vm_.get();
+    if (!vm)
+        return;
+    const int goal = used_ >= gc_tight_at ? gc_goal_tight
+                     : used_ < gc_loose_at ? gc_goal_default
+                                           : gc_goal_;
+    if (goal != gc_goal_) {
+        lua_gc(vm, LUA_GCSETGOAL, goal);
+        gc_goal_ = goal;
+    }
+    if (used_ < gc_full_at) {
+        gc_full_floor_ = 0;
+        return;
+    }
+    if (gc_full_floor_ != 0 && used_ < gc_full_floor_ + gc_full_step)
+        return;
+    const std::size_t before = used_;
+    lua_gc(vm, LUA_GCCOLLECT, 0);
+    gc_full_floor_ = used_;
+    if (++gc_full_count_ <= gc_full_logged) {
+        std::array<char, 160> text{};
+        const int length = std::snprintf(text.data(), text.size(),
+                                         "Luau heap near its %zu KiB budget: a full collection took it from %zu to %zu KiB",
+                                         vm_quota / 1024, before / 1024, used_ / 1024);
+        if (length > 0)
+            host_.log(VISE_LOG_INFO,
+                      std::string_view(text.data(), std::min<std::size_t>(static_cast<std::size_t>(length),
+                                                                          text.size() - 1)));
+    }
 }
 
 bool Script::load(const std::string& source, const char* chunk)
@@ -1716,7 +1773,7 @@ int Script::install_api(lua_State* vm)
     lua_pushcfunction(vm, gameui_save_set, "vise.gameui.save_set");
     lua_setfield(vm, -2, "save_set");
 
-    lua_createtable(vm, 0, 10);
+    lua_createtable(vm, 0, 15);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
     lua_setfield(vm, -2, "app_add");
     lua_pushcfunction(vm, gameui_phone_app_remove, "vise.gameui.phone.app_remove");
@@ -1725,6 +1782,12 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "app_poll");
     lua_pushcfunction(vm, gameui_phone_app_lock, "vise.gameui.phone.app_lock");
     lua_setfield(vm, -2, "app_lock");
+    lua_pushcfunction(vm, gameui_phone_label_watch, "vise.gameui.phone.label_watch");
+    lua_setfield(vm, -2, "label_watch");
+    lua_pushcfunction(vm, gameui_phone_label_show, "vise.gameui.phone.label_show");
+    lua_setfield(vm, -2, "label_show");
+    lua_pushcfunction(vm, gameui_phone_label_rows, "vise.gameui.phone.label_rows");
+    lua_setfield(vm, -2, "label_rows");
     lua_pushcfunction(vm, gameui_phone_reminder_add, "vise.gameui.phone.reminder_add");
     lua_setfield(vm, -2, "reminder_add");
     lua_pushcfunction(vm, gameui_phone_message_send, "vise.gameui.phone.message_send");
@@ -3479,6 +3542,7 @@ void Script::unload(UnloadReason reason)
 void Script::tick(double dt)
 {
     tick_log_count_ = 0;
+    keep_heap_room();
     for (std::size_t vk = 0; vk < input_watched_.size(); ++vk) {
         if (input_watched_[vk] != 0u) {
             input_prev_[vk] = input_curr_[vk];
@@ -5010,6 +5074,17 @@ int Script::gameui_page_update(lua_State* vm)
         return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     const char* heading = lua_isnoneornil(vm, 2) ? "" : luaL_checkstring(vm, 2);
     const char* body = luaL_checkstring(vm, 3);
+    if (!lua_isnoneornil(vm, 4)) {
+        if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, page_update_buttons),
+                               sizeof(bridge->page_update_buttons)) || !bridge->page_update_buttons)
+            return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+        std::vector<std::string> storage;
+        std::vector<const char*> buttons;
+        if (!read_gameui_strings(vm, 4, storage, buttons, 5) || buttons.empty())
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        return push_gameui_ok(vm, bridge->page_update_buttons(
+            bridge->ctx, handle, heading, body, buttons.data(), static_cast<uint32_t>(buttons.size())));
+    }
     return push_gameui_ok(vm, bridge->page_update(bridge->ctx, handle, heading, body));
 }
 
@@ -5146,6 +5221,82 @@ int Script::gameui_phone_app_lock(lua_State* vm)
     return push_gameui_ok(vm, bridge->phone_app_lock(bridge->ctx, id, lua_toboolean(vm, 2) ? 1 : 0));
 }
 
+// A label hash: a nonzero 32-bit number.
+bool read_gameui_hash(lua_State* vm, int index, uint32_t& hash)
+{
+    uint64_t value = 0u;
+    if (lua_type(vm, index) != LUA_TNUMBER || !read_gameui_u64(vm, index, value) ||
+        value == 0u || value > (std::numeric_limits<uint32_t>::max)())
+        return false;
+    hash = static_cast<uint32_t>(value);
+    return true;
+}
+
+// vise.gameui.phone.label_watch(hash, on?) -> true | false, reason
+int Script::gameui_phone_label_watch(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_label_watch),
+                           sizeof(bridge->phone_label_watch)) || !bridge->phone_label_watch)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    if (!read_gameui_hash(vm, 1, hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    auto& owned = script(vm).owned_label_watches_;
+    const auto it = std::find(owned.begin(), owned.end(), hash);
+    if ((it != owned.end()) == (on != 0))
+        return push_gameui_ok(vm, VISE_OK);
+    if (on) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+        const vise_status_t status = bridge->phone_label_watch(bridge->ctx, hash, 1);
+        if (status == VISE_OK)
+            owned.push_back(hash);
+        return push_gameui_ok(vm, status);
+    }
+    // Off always lets go of the hold; a status only tells about the rows.
+    owned.erase(it);
+    return push_gameui_ok(vm, bridge->phone_label_watch(bridge->ctx, hash, 0));
+}
+
+// vise.gameui.phone.label_show(hash, shown_hash) -> true | false, reason
+int Script::gameui_phone_label_show(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_label_show),
+                           sizeof(bridge->phone_label_show)) || !bridge->phone_label_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    uint32_t shown = 0u;
+    if (!read_gameui_hash(vm, 1, hash) || !read_gameui_hash(vm, 2, shown))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    return push_gameui_ok(vm, bridge->phone_label_show(bridge->ctx, hash, shown));
+}
+
+// vise.gameui.phone.label_rows(hash, on?) -> true | false, reason
+int Script::gameui_phone_label_rows(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_label_rows),
+                           sizeof(bridge->phone_label_rows)) || !bridge->phone_label_rows)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    if (!read_gameui_hash(vm, 1, hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    return push_gameui_ok(vm, bridge->phone_label_rows(bridge->ctx, hash, on));
+}
+
 bool gameui_contacts_present(const vise_gameui_api_v1& bridge) noexcept
 {
     return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, phone_contact_poll),
@@ -5249,7 +5400,8 @@ void Script::release_gameui_entries() noexcept
     }
     if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
                  owned_groups_.empty() && owned_pages_.empty() &&
-                 owned_phone_contacts_.empty() && owned_phone_apps_.empty()))
+                 owned_phone_contacts_.empty() && owned_phone_apps_.empty() &&
+                 owned_label_watches_.empty()))
         return;
     const auto* bridge = gameui_bridge(vm_.get());
     if (bridge && bridge->prompt_hide) {
@@ -5277,6 +5429,12 @@ void Script::release_gameui_entries() noexcept
             (void)bridge->phone_app_remove(bridge->ctx, id);
     }
     owned_phone_apps_.clear();
+    if (bridge && gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_label_watch),
+                                    sizeof(bridge->phone_label_watch)) && bridge->phone_label_watch) {
+        for (const auto hash : owned_label_watches_)
+            (void)bridge->phone_label_watch(bridge->ctx, hash, 0);
+    }
+    owned_label_watches_.clear();
     if (bridge && gameui_contacts_present(*bridge)) {
         for (const auto id : owned_phone_contacts_)
             (void)bridge->phone_contact_remove(bridge->ctx, id);

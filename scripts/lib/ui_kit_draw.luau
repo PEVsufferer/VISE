@@ -428,6 +428,12 @@ local function game_frame(): number?
     return if ok and type(n) == "number" then n else nil
 end
 
+-- True once this frame has asked for as many sprites as the game will show.
+-- Long text stops here: laying out the rest would only use up the tick.
+function Draw.full(): boolean
+    return state.count >= GAME.max_per_frame
+end
+
 function Draw.begin_frame(dt: number?)
     state.time += math.clamp(dt or (1 / 30), 0, 60)
     state.frames += 1

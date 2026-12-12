@@ -7,7 +7,7 @@
 
 namespace vise::luau {
 
-inline constexpr std::size_t default_max_scripts = 8u;
+inline constexpr std::size_t default_max_scripts = 32u;
 inline constexpr std::size_t min_max_scripts = 1u;
 inline constexpr std::size_t upper_max_scripts = 64u;
 

@@ -1018,18 +1018,19 @@ static_assert(sizeof(TextEntry) == 2u * sizeof(void*),
 static_assert(std::atomic<const char*>::is_always_lock_free,
               "TextEntry::text must be lock-free");
 
-bool VISE_CALL text_entry_get(TextEntry* entry, int, void* record) noexcept
+bool VISE_CALL text_entry_get(void* self, int, void* record) noexcept
 {
+    const auto* entry = static_cast<TextEntry*>(self);
     if (!entry || !record)
         return false;
     const char* const text = entry->text.load(std::memory_order_acquire);
     if (!text)
         return false;
-    *reinterpret_cast<const char**>(static_cast<uint8_t*>(record) + 0x18u) = text;
+    std::memcpy(static_cast<uint8_t*>(record) + 0x18u, &text, sizeof(text));
     return true;
 }
 
-bool VISE_CALL text_entry_other(TextEntry*, int, void*) noexcept
+bool VISE_CALL text_entry_other(void*, int, void*) noexcept
 {
     return false;
 }
@@ -1191,6 +1192,9 @@ struct PageEntry {
     uint64_t handle = 0u;
     uint32_t heading = 0u;
     int32_t action = 0;
+    uint64_t live = 0u;
+    uint8_t priority = 0u;
+    uint32_t background = 0u;
 };
 
 class PageEvents {
@@ -1201,21 +1205,23 @@ public:
         return events;
     }
 
-    bool add(uint64_t handle, uint32_t heading) noexcept
+    bool add(uint64_t handle, uint32_t heading, uint8_t priority = 0u,
+             uint32_t background = 0u) noexcept
     {
         if (handle == 0u)
             return false;
         std::lock_guard<std::mutex> guard(mutex_);
         for (auto& entry : pages_) {
             if (entry.handle == handle) {
-                entry.heading = heading;
-                entry.action = 0;
+                if (entry.live != handle)
+                    return false;
+                entry = {handle, heading, 0, handle, priority, background};
                 return true;
             }
         }
         for (auto& entry : pages_) {
             if (entry.handle == 0u) {
-                entry = {handle, heading, 0};
+                entry = {handle, heading, 0, handle, priority, background};
                 return true;
             }
         }
@@ -1251,7 +1257,7 @@ public:
             return;
         std::lock_guard<std::mutex> guard(mutex_);
         for (auto& entry : pages_) {
-            if (entry.handle == handle) {
+            if (entry.live == handle) {
                 entry.action = slot;
                 return;
             }
@@ -1271,24 +1277,25 @@ public:
         return -1;
     }
 
-    bool heading(uint64_t handle, uint32_t& out) noexcept
+    bool find(uint64_t handle, PageEntry& out) noexcept
     {
         std::lock_guard<std::mutex> guard(mutex_);
         for (const auto& entry : pages_) {
             if (entry.handle == handle) {
-                out = entry.heading;
+                out = entry;
                 return true;
             }
         }
         return false;
     }
 
-    void set_heading(uint64_t handle, uint32_t heading) noexcept
+    void update(uint64_t handle, uint32_t heading, uint64_t live) noexcept
     {
         std::lock_guard<std::mutex> guard(mutex_);
         for (auto& entry : pages_) {
             if (entry.handle == handle) {
                 entry.heading = heading;
+                entry.live = live;
                 return;
             }
         }
@@ -1300,7 +1307,7 @@ public:
         std::size_t count = 0u;
         for (const auto& entry : pages_) {
             if (entry.handle != 0u && count < max)
-                out[count++] = entry.handle;
+                out[count++] = entry.live;
         }
         return count;
     }
@@ -2818,6 +2825,24 @@ struct AlertButtonConfig {
 };
 static_assert(sizeof(AlertButtonConfig) == 0x18u);
 
+vise_status_t page_labels(AlertButtonConfig& config, const char* const* buttons,
+                          uint32_t button_count) noexcept
+{
+    if (!buttons || !button_count || button_count > 5u)
+        return VISE_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < button_count; ++i) {
+        std::string label;
+        if (!read_text(buttons[i], label) || label.empty())
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t hash = TextHook::instance().add(label);
+        if (hash == 0u)
+            return VISE_ERR_OUT_OF_MEMORY;
+        config.labels[i] = hash;
+    }
+
+    return VISE_OK;
+}
+
 struct PagePushCall {
     GameUiGame* game = nullptr;
     uint32_t heading = 0u;
@@ -2899,15 +2924,9 @@ vise_status_t page_show_impl(
         return VISE_ERR_INVALID_ARG;
 
     AlertButtonConfig config{};
-    for (uint32_t i = 0; i < button_count; ++i) {
-        std::string label;
-        if (!read_text(buttons[i], label) || label.empty())
-            return VISE_ERR_INVALID_ARG;
-        const uint32_t hash = TextHook::instance().add(label);
-        if (hash == 0u)
-            return VISE_ERR_OUT_OF_MEMORY;
-        config.labels[i] = hash;
-    }
+    const auto status = page_labels(config, buttons, button_count);
+    if (status != VISE_OK)
+        return status;
 
     const uint32_t heading_hash = TextHook::instance().add(heading_text);
     if (heading_hash == 0u)
@@ -2928,7 +2947,7 @@ vise_status_t page_show_impl(
     }
     if (call.handle == 0u)
         return VISE_ERR_INTERNAL;
-    if (!PageEvents::instance().add(call.handle, heading_hash)) {
+    if (!PageEvents::instance().add(call.handle, heading_hash, call.priority, call.background)) {
         // No room to track it: take it down rather than leave an unclosable page.
         PageHandleCall remove{&runtime.game, call.handle, 0u, nullptr, false, false};
         (void)invoke_guarded(page_handle_thunk, &remove);
@@ -2950,7 +2969,11 @@ vise_status_t page_close_impl(GameUiRuntime& runtime, uint64_t handle) noexcept
     // A hot reload clears the tracking map while the title still owns the
     // alert. Close must be idempotent: always ask the title to remove the
     // handle, and only report failure when the manager is gone.
-    (void)PageEvents::instance().remove(handle);
+    PageEntry page{};
+    if (PageEvents::instance().find(handle, page)) {
+        (void)PageEvents::instance().remove(handle);
+        handle = page.live;
+    }
 
     PageHandleCall call{};
     call.game = &runtime.game;
@@ -2969,7 +2992,9 @@ vise_status_t page_update_impl(
     GameUiRuntime& runtime,
     uint64_t handle,
     const char* heading,
-    const char* body) noexcept
+    const char* body,
+    const char* const* buttons = nullptr,
+    uint32_t button_count = 0u) noexcept
 {
     if (handle == 0u)
         return VISE_ERR_INVALID_ARG;
@@ -2978,9 +3003,10 @@ vise_status_t page_update_impl(
     if (!runtime.page_ready.load(std::memory_order_acquire))
         return runtime.page_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
 
-    uint32_t heading_hash = 0u;
-    if (!PageEvents::instance().heading(handle, heading_hash))
+    PageEntry page{};
+    if (!PageEvents::instance().find(handle, page))
         return VISE_ERR_NOT_FOUND;
+    uint32_t heading_hash = page.heading;
 
     std::string body_text;
     if (!read_page_text(body, body_text) || body_text.empty())
@@ -2994,9 +3020,36 @@ vise_status_t page_update_impl(
             return VISE_ERR_OUT_OF_MEMORY;
     }
 
+    // The title's alert_update accepts only heading and body. Push first so
+    // invalid labels or a refused replacement leave the original page intact.
+    if (buttons) {
+        AlertButtonConfig config{};
+        const auto status = page_labels(config, buttons, button_count);
+        if (status != VISE_OK)
+            return status;
+        PagePushCall push{&runtime.game, heading_hash, body_text.c_str(), &config,
+                          page.priority, page.background, 0u};
+        if (invoke_guarded(page_push_thunk, &push).faulted) {
+            runtime.page_ready.store(false, std::memory_order_release);
+            return VISE_ERR_INTERNAL;
+        }
+        if (!push.handle)
+            return VISE_ERR_UNAVAILABLE;
+        if (push.handle != page.live) {
+            PageHandleCall remove{&runtime.game, page.live, 0u, nullptr, false, false};
+            if (invoke_guarded(page_handle_thunk, &remove).faulted || !remove.removed) {
+                PageHandleCall rollback{&runtime.game, push.handle, 0u, nullptr, false, false};
+                (void)invoke_guarded(page_handle_thunk, &rollback);
+                return VISE_ERR_INTERNAL;
+            }
+        }
+        PageEvents::instance().update(handle, heading_hash, push.handle);
+        return VISE_OK;
+    }
+
     PageHandleCall call{};
     call.game = &runtime.game;
-    call.handle = handle;
+    call.handle = page.live;
     call.heading = heading_hash;
     call.body = body_text.c_str();
     call.update = true;
@@ -3007,7 +3060,7 @@ vise_status_t page_update_impl(
                        "game ui: page update faulted; pages are off until the game restarts");
         return VISE_ERR_INTERNAL;
     }
-    PageEvents::instance().set_heading(handle, heading_hash);
+    PageEvents::instance().update(handle, heading_hash, page.live);
     return VISE_OK;
 }
 
@@ -4400,6 +4453,10 @@ struct PhoneRegisterCall {
     void* cell = nullptr;
 };
 
+void phone_labels_forget() noexcept;
+void phone_labels_notified(GameUiRuntime& runtime, uint64_t field) noexcept;
+void phone_rows_notified(GameUiRuntime& runtime, uint64_t field) noexcept;
+
 void phone_register_checked(void* user)
 {
     auto& call = *static_cast<PhoneRegisterCall*>(user);
@@ -4440,6 +4497,7 @@ void phone_register_checked(void* user)
         // Do not close an already-open fill window here: the script can clear
         // the grid before it registers the object, and that clear is the only
         // fill start we get.
+        phone_labels_forget();
         std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
         call.runtime->phone_focus = {};
         for (auto& app : call.runtime->phone_apps) {
@@ -4477,6 +4535,7 @@ void phone_unregister_checked(void* user)
         return;
     call.runtime->phone_home.store(0u, std::memory_order_release);
     call.runtime->phone_fill_active.store(false, std::memory_order_release);
+    phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     call.runtime->phone_focus = {};
     for (auto& app : call.runtime->phone_apps) {
@@ -4494,8 +4553,12 @@ void phone_field_checked(void* user)
     if (!phone_cell_args(call.cell, args, 1u))
         return;
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
-    if (home != 0u && phone_focus_field_written(*call.runtime, home, args[0]))
-        return;
+    if (home != 0u) {
+        if (phone_focus_field_written(*call.runtime, home, args[0]))
+            return;
+        phone_labels_notified(*call.runtime, args[0]);
+        phone_rows_notified(*call.runtime, args[0]);
+    }
     const uint64_t wanted = call.runtime->phone_wallpaper.load(std::memory_order_acquire);
     if (home == 0u || wanted == 0u || args[0] != home + phone_field_wallpaper)
         return;
@@ -4709,6 +4772,390 @@ bool phone_write(uint64_t address, T value) noexcept
     return true;
 }
 
+// Live words on a stock screen: a watched label hash is found in the field the
+// script writes it to while the screen is built; phone.label_show then puts
+// another label hash there and notifies, so the UI looks the text up again
+// (it reads a screen's words once, when it builds). A write happens only while
+// the field still holds the watched hash or the one we put there; any other
+// value means the object moved or was reused, and nothing is written. Found
+// fields are forgotten when the home unregisters or another one registers.
+// A watch counts its holders (one per script), so a script reloaded while the
+// old one still holds it keeps it.
+// g_label_mutex guards the state only: the detour paths run under the fault
+// guard, so they read and write game memory outside it.
+struct PhoneLabelWatch {
+    uint32_t hash = 0u;
+    uint32_t shown = 0u;
+    uint32_t refs = 0u;
+    uint64_t value_at = 0u;  // where the hash sits
+    uint64_t notify_at = 0u; // the field the script notified for it
+};
+std::mutex g_label_mutex;
+std::array<PhoneLabelWatch, 8> g_label_watches{};
+
+// Rows a stock screen shows only in some saves: the Settings screen's plug-in
+// section and its two plug-in rows (gamemodes func_8bd45 sets the bools +0x48
+// _showPluginSection, +0x49 _plugin1Visible and +0x4A _plugin2Visible of its
+// data object from the player's plug-ins; the first row's label sits at +0x50).
+// phone.label_rows(hash, on) shows the section and the first row while a
+// screen of ours is up: the two bytes 8 and 7 bytes before the watched label
+// are set to 1 and notified (a count of 3 would show the second row too), the
+// script's own values are kept (also when it writes them again) and put back
+// when it is turned off. Written only while the label still sits there and the
+// bytes read 0 or 1. One label at a time.
+struct PhoneRowForce {
+    uint32_t hash = 0u; // armed for this watched label
+    uint64_t at = 0u;   // the label's address the saved bytes belong to
+    uint8_t saved[2]{};
+};
+PhoneRowForce g_row_force;
+constexpr uint64_t phone_rows_back = 8u;
+constexpr uint64_t phone_rows_count = 2u;
+
+void phone_labels_forget() noexcept
+{
+    std::lock_guard<std::mutex> guard(g_label_mutex);
+    for (auto& watch : g_label_watches) {
+        watch.shown = watch.hash;
+        watch.value_at = 0u;
+        watch.notify_at = 0u;
+    }
+    g_row_force.at = 0u;
+}
+
+// Under g_label_mutex.
+PhoneLabelWatch* phone_label_watch_of(uint32_t hash) noexcept
+{
+    for (auto& watch : g_label_watches) {
+        if (watch.hash == hash && hash != 0u)
+            return &watch;
+    }
+    return nullptr;
+}
+
+bool phone_label_still_at(uint64_t at, uint32_t hash, uint32_t shown) noexcept
+{
+    uint32_t current = 0u;
+    return phone_read(at, current) && (current == hash || current == shown);
+}
+
+bool phone_rows_read(uint64_t at, uint8_t (&current)[phone_rows_count]) noexcept
+{
+    for (uint64_t i = 0u; i < phone_rows_count; ++i) {
+        if (!phone_read(at - phone_rows_back + i, current[i]) || current[i] > 1u)
+            return false;
+    }
+    return true;
+}
+
+// Sets the row bytes before the label at `at` to 1, saving the script's values
+// first when they belong to another object. `caller_holds`: g_label_mutex is
+// held already (the API paths). NOT_SUPPORTED when the bytes are no bools,
+// INTERNAL when a write or notify failed.
+vise_status_t phone_rows_put(GameUiRuntime& runtime, uint64_t at, bool caller_holds) noexcept
+{
+    uint8_t current[phone_rows_count]{};
+    if (!phone_rows_read(at, current))
+        return VISE_ERR_NOT_SUPPORTED;
+    {
+        std::unique_lock<std::mutex> guard(g_label_mutex, std::defer_lock);
+        if (!caller_holds)
+            guard.lock();
+        if (g_row_force.at != at) {
+            for (uint64_t i = 0u; i < phone_rows_count; ++i)
+                g_row_force.saved[i] = current[i];
+            g_row_force.at = at;
+        }
+    }
+    const uint64_t first = at - phone_rows_back;
+    for (uint64_t i = 0u; i < phone_rows_count; ++i) {
+        if (current[i] == 1u)
+            continue;
+        if (!phone_write(first + i, uint8_t{1u}) || !phone_notify_field(runtime, first + i))
+            return VISE_ERR_INTERNAL;
+    }
+    return VISE_OK;
+}
+
+// Puts the script's values back where the rows are forced, while the label
+// still sits there and the bytes are bools, and disarms. Under g_label_mutex,
+// on the script thread. A write or notify fails only by a fault, which turns
+// the phone off until the hooks are set up again (forgetting every found
+// field), so there is nothing to retry: both bytes are tried once.
+bool phone_rows_restore(GameUiRuntime& runtime) noexcept
+{
+    const PhoneRowForce kept = g_row_force;
+    const uint64_t at = kept.at;
+    const PhoneLabelWatch* const watch = phone_label_watch_of(kept.hash);
+    g_row_force = {};
+    if (at == 0u || !watch || watch->value_at != at ||
+        !phone_label_still_at(at, watch->hash, watch->shown))
+        return true;
+    uint8_t current[phone_rows_count]{};
+    if (!phone_rows_read(at, current))
+        return true;
+    bool restored = true;
+    for (uint64_t i = 0u; i < phone_rows_count; ++i) {
+        const uint64_t byte = at - phone_rows_back + i;
+        if (current[i] != kept.saved[i] &&
+            (!phone_write(byte, kept.saved[i]) || !phone_notify_field(runtime, byte)))
+            restored = false;
+    }
+    return restored;
+}
+
+// The script notified one of the forced bytes: it wrote its own value, which
+// is kept for later, and ours goes back over a 0. Both bytes must read as
+// bools. While the label is not at its place nothing is written, but the
+// script's value is still kept: the same object may get the label back.
+void phone_rows_notified(GameUiRuntime& runtime, uint64_t field) noexcept
+{
+    uint64_t at = 0u;
+    uint32_t hash = 0u;
+    uint32_t shown = 0u;
+    {
+        std::lock_guard<std::mutex> guard(g_label_mutex);
+        const PhoneLabelWatch* const watch = phone_label_watch_of(g_row_force.hash);
+        if (watch && watch->value_at == g_row_force.at) {
+            at = g_row_force.at;
+            hash = watch->hash;
+            shown = watch->shown;
+        }
+    }
+    if (at == 0u || field < at - phone_rows_back || field >= at - phone_rows_back + phone_rows_count)
+        return;
+    uint8_t current[phone_rows_count]{};
+    if (!phone_rows_read(at, current))
+        return;
+    const uint64_t index = field - (at - phone_rows_back);
+    const uint8_t value = current[index];
+    {
+        std::lock_guard<std::mutex> guard(g_label_mutex);
+        if (g_row_force.at != at)
+            return;
+        g_row_force.saved[index] = value;
+    }
+    if (value == 0u && phone_label_still_at(at, hash, shown) && phone_write(field, uint8_t{1u}))
+        (void)phone_notify_field(runtime, field);
+}
+
+// The script notified `field`: the hash may sit at the field or just after a
+// short leading field in the same notify (seen: a 2-byte field before it).
+void phone_labels_notified(GameUiRuntime& runtime, uint64_t field) noexcept
+{
+    std::array<uint32_t, std::tuple_size_v<decltype(g_label_watches)>> hashes{};
+    uint32_t rows_hash = 0u;
+    {
+        std::lock_guard<std::mutex> guard(g_label_mutex);
+        for (std::size_t i = 0u; i < hashes.size(); ++i)
+            hashes[i] = g_label_watches[i].hash;
+        rows_hash = g_row_force.hash;
+    }
+    for (std::size_t i = 0u; i < hashes.size(); ++i) {
+        if (hashes[i] == 0u)
+            continue;
+        for (const uint64_t skip : {0u, 2u, 4u}) {
+            uint32_t value = 0u;
+            if (!phone_read(field + skip, value) || value != hashes[i])
+                continue;
+            bool found_new = false;
+            {
+                std::lock_guard<std::mutex> guard(g_label_mutex);
+                auto& watch = g_label_watches[i];
+                if (watch.hash != hashes[i])
+                    break;
+                found_new = watch.value_at != field + skip;
+                watch.value_at = field + skip;
+                watch.notify_at = field;
+                watch.shown = watch.hash;
+            }
+            if (found_new) {
+                char line[160] = {};
+                std::snprintf(line, sizeof(line), "game ui phone: label 0x%08X found at %p (notify +%u)",
+                              hashes[i], reinterpret_cast<void*>(static_cast<uintptr_t>(field + skip)),
+                              static_cast<unsigned>(skip));
+                report(runtime, line);
+            }
+            if (rows_hash == hashes[i] && phone_rows_put(runtime, field + skip, false) != VISE_OK)
+                report(runtime, "game ui phone: rows before the label not forced");
+            break;
+        }
+    }
+}
+
+bool phone_live_writes_ok(const GameUiRuntime& runtime) noexcept
+{
+    return runtime.phone_ready.load(std::memory_order_acquire) &&
+           !runtime.phone_disabled.load(std::memory_order_acquire) && runtime.thread_ready &&
+           runtime.thread_ready();
+}
+
+struct PhoneRowsCall {
+    GameUiRuntime* runtime = nullptr;
+    uint32_t hash = 0u;
+    bool on = false;
+    vise_status_t status = VISE_ERR_INTERNAL;
+};
+
+void phone_rows_restore_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneRowsCall*>(user);
+    call.status = phone_rows_restore(*call.runtime) ? VISE_OK : VISE_ERR_INTERNAL;
+}
+
+vise_status_t VISE_CALL api_phone_label_watch(void* ctx, uint32_t hash, int32_t on) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(g_label_mutex);
+    PhoneLabelWatch* const watch = phone_label_watch_of(hash);
+    if (on) {
+        if (watch) {
+            ++watch->refs;
+            return VISE_OK;
+        }
+        for (auto& free_slot : g_label_watches) {
+            if (free_slot.hash == 0u) {
+                free_slot = {hash, hash, 1u, 0u, 0u};
+                return VISE_OK;
+            }
+        }
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+    if (!watch || --watch->refs > 0u)
+        return VISE_OK;
+    // The last holder lets go: rows forced for it go back first where that can
+    // be done now, and are disarmed either way. The hold is gone whatever the
+    // status says.
+    vise_status_t status = VISE_OK;
+    if (g_row_force.hash == hash) {
+        if (phone_live_writes_ok(*runtime)) {
+            PhoneRowsCall call{runtime, hash, false};
+            if (invoke_guarded(phone_rows_restore_thunk, &call).faulted) {
+                disable_phone(*runtime, "game ui phone: a row write faulted");
+                status = VISE_ERR_INTERNAL;
+            } else {
+                status = call.status;
+            }
+        } else if (g_row_force.at != 0u) {
+            status = VISE_ERR_UNAVAILABLE;
+        }
+        g_row_force = {};
+    }
+    *watch = {};
+    return status;
+}
+
+struct PhoneLabelShowCall {
+    GameUiRuntime* runtime = nullptr;
+    PhoneLabelWatch* watch = nullptr;
+    uint32_t shown = 0u;
+    vise_status_t status = VISE_ERR_INTERNAL;
+};
+
+void phone_label_show_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneLabelShowCall*>(user);
+    auto& watch = *call.watch;
+    uint32_t current = 0u;
+    if (!phone_read(watch.value_at, current) || (current != watch.hash && current != watch.shown)) {
+        watch.value_at = 0u;
+        watch.notify_at = 0u;
+        call.status = VISE_ERR_UNAVAILABLE;
+        return;
+    }
+    if (current != call.shown) {
+        // The hash may sit behind a short field the script notified; the UI
+        // re-reads the text only for a notify of the hash's own field.
+        if (!phone_write(watch.value_at, call.shown) ||
+            !phone_notify_field(*call.runtime, watch.value_at) ||
+            (watch.notify_at != watch.value_at &&
+             !phone_notify_field(*call.runtime, watch.notify_at))) {
+            call.status = VISE_ERR_INTERNAL;
+            return;
+        }
+    }
+    watch.shown = call.shown;
+    call.status = VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_label_show(void* ctx, uint32_t hash, uint32_t shown) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u || shown == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!phone_live_writes_ok(*runtime) || runtime->phone_home.load(std::memory_order_acquire) == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    std::lock_guard<std::mutex> guard(g_label_mutex);
+    PhoneLabelWatch* const watch = phone_label_watch_of(hash);
+    if (!watch)
+        return VISE_ERR_NOT_FOUND;
+    if (watch->value_at == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    PhoneLabelShowCall call{runtime, watch, shown};
+    if (invoke_guarded(phone_label_show_thunk, &call).faulted) {
+        watch->value_at = 0u;
+        disable_phone(*runtime, "game ui phone: a label write faulted");
+        return VISE_ERR_INTERNAL;
+    }
+    return call.status;
+}
+
+void phone_rows_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneRowsCall*>(user);
+    auto& force = g_row_force;
+    const PhoneLabelWatch* const watch = phone_label_watch_of(call.hash);
+    if (!watch) {
+        call.status = VISE_ERR_NOT_FOUND;
+        return;
+    }
+    if (!call.on) {
+        call.status = VISE_OK;
+        if (force.hash == call.hash && !phone_rows_restore(*call.runtime))
+            call.status = VISE_ERR_INTERNAL;
+        return;
+    }
+    // One label at a time: another one's rows go back first.
+    if (force.hash != 0u && force.hash != call.hash && !phone_rows_restore(*call.runtime)) {
+        call.status = VISE_ERR_INTERNAL;
+        return;
+    }
+    call.status = VISE_OK;
+    const bool arming = force.hash != call.hash;
+    if (arming) {
+        force = {};
+        force.hash = call.hash;
+    }
+    // Not found yet, or the object moved: put when the script writes the label
+    // again (the next build of the screen).
+    if (watch->value_at == 0u || !phone_label_still_at(watch->value_at, watch->hash, watch->shown))
+        return;
+    call.status = phone_rows_put(*call.runtime, watch->value_at, true);
+    // A refused first request arms nothing; a refused repeat keeps the rows
+    // already forced, to be put back later.
+    if (call.status == VISE_ERR_NOT_SUPPORTED && arming)
+        force = {};
+}
+
+vise_status_t VISE_CALL api_phone_label_rows(void* ctx, uint32_t hash, int32_t on) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!phone_live_writes_ok(*runtime))
+        return VISE_ERR_UNAVAILABLE;
+    std::lock_guard<std::mutex> guard(g_label_mutex);
+    PhoneRowsCall call{runtime, hash, on != 0};
+    if (invoke_guarded(phone_rows_thunk, &call).faulted) {
+        g_row_force = {};
+        disable_phone(*runtime, "game ui phone: a row write faulted");
+        return VISE_ERR_INTERNAL;
+    }
+    return call.status;
+}
+
 struct PhoneEventCall {
     GameUiRuntime& runtime;
     void* event;
@@ -4822,8 +5269,9 @@ bool phone_focus_field_written(GameUiRuntime& runtime, uint64_t home, uint64_t f
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         focus = runtime.phone_focus;
     }
+    // Not held by a focus of ours: a stock field like any other.
     if (focus.id == 0u || (which == 3 && !focus.locked))
-        return true;
+        return false;
     uint32_t current = 0u;
     if (which < 2) {
         const uint32_t wanted = focus.shown_labels[static_cast<std::size_t>(which)];
@@ -6335,6 +6783,15 @@ vise_status_t VISE_CALL api_page_update(
 {
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     return runtime ? page_update_impl(*runtime, handle, heading, body) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_page_update_buttons(
+    void* ctx, uint64_t handle, const char* heading, const char* body,
+    const char* const* buttons, uint32_t count) noexcept
+{
+    if (!ctx || !buttons)
+        return VISE_ERR_INVALID_ARG;
+    return page_update_impl(*static_cast<GameUiRuntime*>(ctx), handle, heading, body, buttons, count);
 }
 
 vise_status_t VISE_CALL api_page_poll(
@@ -8951,6 +9408,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     runtime.phone_ready.store(runtime.phone_symbols_ok && hooks_installed, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
+    phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
     runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
     runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);
@@ -9694,6 +10152,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.page_show = &api_page_show;
     api.page_close = &api_page_close;
     api.page_update = &api_page_update;
+    api.page_update_buttons = &api_page_update_buttons;
     api.page_poll = &api_page_poll;
     api.phone_app_add = &api_phone_app_add;
     api.phone_app_remove = &api_phone_app_remove;
@@ -9731,6 +10190,9 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.mission_flag_get = &api_mission_flag_get;
     api.phone_app_add_clone = &api_phone_app_add_clone;
     api.phone_app_lock = &api_phone_app_lock;
+    api.phone_label_watch = &api_phone_label_watch;
+    api.phone_label_show = &api_phone_label_show;
+    api.phone_label_rows = &api_phone_label_rows;
     return &api;
 }
 
@@ -9819,6 +10281,7 @@ bool init_game_ui(
     runtime.phone_events_ready.store(false, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
+    phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
     runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
     runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);

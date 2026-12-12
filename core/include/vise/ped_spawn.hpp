@@ -28,6 +28,7 @@
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -36,6 +37,15 @@ namespace vise::core {
 inline constexpr uint64_t ped_spawn_native_hash = 0x5649534550454431ull; // "VISEPED1"
 inline constexpr const char* ped_spawn_native_name = "VISE::_CREATE_PED";
 inline constexpr uint32_t ped_spawn_native_args = 4u; // model + v3 + heading
+
+// GTA VI native handlers take a context of two qword arrays. The same shape is
+// in core_dll.cpp; the offline fixtures use this layout as well.
+struct PedSpawnCall {
+    uint64_t* args;
+    uint64_t* result;
+    int32_t arg_count;
+    int32_t reserved;
+};
 
 // The game functions the native calls, at their addresses in the running game
 // (or fakes, in tests). Both are GTA VI native handlers: void(ctx*) where ctx
@@ -65,6 +75,18 @@ struct PedSpawnNative {
     // still uses it and the next heap scan crashes. Optional: tests leave it
     // null and skip pinning.
     void (*pin_task)(void* holder, void* task) = nullptr;
+    // Owned and serviced on the script thread. A collector can move a task,
+    // so only its handle and owning table survive across ticks.
+    struct Holder {
+        std::array<uint32_t, 4> words{};
+        uintptr_t collector = 0u;
+    };
+    std::array<Holder, 32> holders{};
+    uintptr_t (*collector)() noexcept = nullptr;
+    bool (*finished)(uintptr_t collector, uint32_t handle) noexcept = nullptr;
+    void (*unpin_task)(void*, void*) = nullptr;
+    std::atomic<bool> stopping{false};
+    std::atomic<std::size_t> pending{0u};
     // Told about a fault in one call ("request_model", "create_ped", "pin_task").
     // Optional.
     void (*on_fault)(const char* step, const void* target,
@@ -72,6 +94,8 @@ struct PedSpawnNative {
     // Set after any fault: the native then refuses every call.
     std::atomic<bool> disabled{false};
 };
+
+void collect_ped_tasks(PedSpawnNative& native) noexcept;
 
 vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept;
 

@@ -311,6 +311,14 @@ def load_and_crossref(
     return synced, stats
 
 
+# Verified 1.0.2.1 signatures that supplement the published ABI audit.
+VERIFIED_SIGNATURES = {
+    0xA062B76B21937A68: "h,i32->b",
+    0xCB46515410D66217: "h,i32->f32",
+    0x8C63A2329E25363C: "h,i32,f32,b,b->",
+}
+
+
 def build_native_map_json(entries: list[SyncedNative]) -> str:
     payload = {
         "schema": SCHEMA_ID,
@@ -329,6 +337,7 @@ def build_native_map_json(entries: list[SyncedNative]) -> str:
                 "hash": e.hash_hex,
                 "name": e.json_full_name,
                 "rva": e.rva_hex,
+                **({"verified_x64_sig": VERIFIED_SIGNATURES[e.hash_val]} if e.hash_val in VERIFIED_SIGNATURES else {}),
             }
             for e in entries
         ],
@@ -481,7 +490,9 @@ def build_luau_definitions(
     patches_by_hash: dict[int, dict[str, object]] | None = None,
 ) -> tuple[str, int]:
     ns_groups: dict[str, list[tuple[str, int]]] = collections.defaultdict(list)
-    patches = patches_by_hash or {}
+    patches = dict(patches_by_hash or {})
+    for key, signature in VERIFIED_SIGNATURES.items():
+        patches[key] = {**patches.get(key, {}), "verified_x64_sig": signature}
 
     for e in entries:
         ns_groups[e.json_ns].append((e.json_full_name, e.hash_val))
@@ -728,13 +739,14 @@ def build_luau_definitions(
             "}",
             "",
             "type ViseEventsApi = {",
-            "    -- Subscribes to a named cross-script event. Returns a unique subscription token.",
-            "    -- Subscriptions are automatically cleaned up when the owning script hot-reloads or unloads.",
+            "    -- Subscribes to a named event from other Luau scripts or native C/C++ plugins (ABI 1.3).",
+            "    -- Returns a unique subscription token; cleaned up automatically when the script reloads or unloads.",
             "    on: (name: string, callback: (payload: any) -> ()) -> number,",
             "    -- Unsubscribes a previously registered listener token owned by this script.",
             "    off: (token: number) -> boolean,",
             "    -- Broadcasts a JSON-serializable payload (nil, boolean, finite number, string, or table)",
-            "    -- to all active subscribers across loaded scripts. Returns the number of listeners invoked.",
+            "    -- to active Luau subscribers and native C/C++ plugin listeners over the ABI 1.3 host event bus.",
+            "    -- Returns the number of Luau listeners invoked.",
             "    emit: (name: string, payload: any?) -> number,",
             "}",
             "",
@@ -997,6 +1009,9 @@ def build_luau_definitions(
             "    app_remove: (id: number) -> (boolean, string?),",
             "    app_poll: (id: number) -> (number | boolean, string?),",
             "    app_lock: (id: number, locked: boolean) -> (boolean, string?),",
+            "    label_watch: (hash: number, on: boolean?) -> (boolean, string?),",
+            "    label_show: (hash: number, shown: number) -> (boolean, string?),",
+            "    label_rows: (hash: number, on: boolean?) -> (boolean, string?),",
             "    reminder_add: (title: string, body: string?) -> (number | boolean, string?),",
             "    message_send: (thread: string, body: string) -> (number | boolean, string?),",
             "    feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),",
@@ -1045,7 +1060,7 @@ def build_luau_definitions(
             "    group_poll: (id: number) -> (number | boolean, string?),",
             "    group_close: (id: number) -> (boolean, string?),",
             "    page: (title: string, body: string, buttons: { string }, priority: number?, background: number?) -> (string | boolean, string?),",
-            "    page_update: (handle: ViseGameUiKey, title: string?, body: string) -> (boolean, string?),",
+            "    page_update: (handle: ViseGameUiKey, title: string?, body: string, buttons: { string }?) -> (boolean, string?),",
             "    page_poll: (handle: ViseGameUiKey) -> (number | boolean, string?),",
             "    page_close: (handle: ViseGameUiKey) -> (boolean, string?),",
             "    picture_load: (path: string, name: string?) -> (string | boolean, string?),",

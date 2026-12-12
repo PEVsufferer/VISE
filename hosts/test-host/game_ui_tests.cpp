@@ -1979,7 +1979,9 @@ bool test_text_hook()
     char record[0x30]{};
     const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
     CHECK(get_text(entry, 0, record));
-    CHECK(std::strcmp(*reinterpret_cast<const char**>(record + 0x18u), "Hello") == 0);
+    const char* text = nullptr;
+    std::memcpy(&text, record + 0x18u, sizeof(text));
+    CHECK(text && std::strcmp(text, "Hello") == 0);
 
     CHECK(game_ui_text_add("") == 0u);
     CHECK(game_ui_text_add(std::string(256u, 'a')) == 0u);
@@ -2043,6 +2045,19 @@ bool test_page()
     CHECK(api->page_update(api->ctx, handle, "New heading", "New body") == VISE_OK);
     CHECK(g_fake.page_update_calls == 1);
     CHECK(g_fake.page_heading == game_ui_text_add("New heading"));
+    const char* updated[] = {"Continue", "Cancel", "More"};
+    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Next", updated, 0u) == VISE_ERR_INVALID_ARG);
+    ++g_fake.page_handle;
+    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Next", updated, 3u) == VISE_OK);
+    CHECK(g_fake.page_heading == game_ui_text_add("New heading"));
+    CHECK(g_fake.page_label_count == 3u && g_fake.page_labels[0] == game_ui_text_add("Continue"));
+    CHECK(g_fake.page_labels[2] == game_ui_text_add("More"));
+    CHECK(g_fake.page_priority == 3u && g_fake.page_background == 0x750CBA04u);
+    CHECK(g_fake.page_remove_calls == 1);
+    payload.handle = g_fake.page_handle;
+    game_ui_button_event(nullptr, &payload);
+    CHECK(api->page_poll(api->ctx, handle, &slot) == VISE_OK && slot == 1);
+    g_fake.page_remove_calls = 0;
 
     CHECK(api->page_close(api->ctx, handle) == VISE_OK);
     CHECK(g_fake.page_remove_calls == 1);
@@ -3136,6 +3151,214 @@ bool test_phone_app_clone()
     return true;
 }
 
+// Words of a stock screen's data object: a watched label is found where the
+// script writes it, shown as another label, and rows a save lacks are shown.
+bool test_phone_label_watch_show_rows()
+{
+    reset_fake();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t home[0x100]{};
+    alignas(8) uint8_t home_class[0x80]{};
+    *reinterpret_cast<void**>(home) = home_class;
+    *reinterpret_cast<uint32_t*>(home_class + 0x18u) = 0x910D6A0Fu;
+    uint64_t args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
+    void* cell[1] = {args};
+    game_ui_phone_register_object(cell, nullptr);
+
+    constexpr uint32_t row_label = 0xC0FFEE01u;
+    constexpr uint32_t ours = 0xC0FFEE02u;
+    CHECK(api->phone_label_watch(api->ctx, 0u, 1) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_label_watch(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_UNAVAILABLE); // not seen yet
+    CHECK(api->phone_label_rows(api->ctx, 0xBADu, 1) == VISE_ERR_NOT_FOUND);
+
+    // The screen's data object: section and first-row bools at +0x48/+0x49,
+    // the first row's label at +0x50 behind a 2-byte field the notify names.
+    alignas(8) uint8_t screen[0x80]{};
+    std::memcpy(screen + 0x50u, &row_label, sizeof(row_label));
+    const auto notify = [](uint64_t field) {
+        uint64_t field_args[1] = {field};
+        void* field_cell[1] = {field_args};
+        game_ui_phone_field_changed(field_cell, nullptr);
+    };
+    const auto at = [&](std::size_t offset) { return reinterpret_cast<uint64_t>(screen) + offset; };
+
+    // While no app of ours has the focus, the home's pill label is a field like any other.
+    constexpr uint32_t pill_label = 0xC0FFEE03u;
+    uint8_t* const home_fields = home + 8u;
+    CHECK(api->phone_label_watch(api->ctx, pill_label, 1) == VISE_OK);
+    std::memcpy(home_fields + 0x44u, &pill_label, sizeof(pill_label));
+    notify(reinterpret_cast<uint64_t>(home_fields + 0x44u));
+    CHECK(api->phone_label_show(api->ctx, pill_label, ours) == VISE_OK);
+    CHECK(*reinterpret_cast<uint32_t*>(home_fields + 0x44u) == ours);
+    CHECK(api->phone_label_show(api->ctx, pill_label, pill_label) == VISE_OK);
+    CHECK(api->phone_label_watch(api->ctx, pill_label, 0) == VISE_OK);
+
+    notify(at(0x4Eu));
+    const auto read_label = [&]() {
+        uint32_t value = 0u;
+        std::memcpy(&value, screen + 0x50u, sizeof(value));
+        return value;
+    };
+
+    std::size_t before = g_fake.phone_fields.size();
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_OK);
+    CHECK(read_label() == ours);
+    CHECK(g_fake.phone_fields.size() == before + 2u); // the label's field and the notified one
+    CHECK(g_fake.phone_fields[before] == at(0x50u) && g_fake.phone_fields[before + 1u] == at(0x4Eu));
+    CHECK(api->phone_label_show(api->ctx, row_label, row_label) == VISE_OK);
+    CHECK(read_label() == row_label);
+
+    // Rows: both bytes set and notified.
+    const auto fields_since = [&](std::size_t from) {
+        return std::vector<uint64_t>(g_fake.phone_fields.begin() + static_cast<std::ptrdiff_t>(from),
+                                     g_fake.phone_fields.end());
+    };
+    before = g_fake.phone_fields.size();
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 1u && screen[0x4Au] == 0u);
+    CHECK((fields_since(before) == std::vector<uint64_t>{at(0x48u), at(0x49u)}));
+    // The script writes its 0 again: ours goes back and is notified.
+    screen[0x48u] = 0u;
+    before = g_fake.phone_fields.size();
+    notify(at(0x48u));
+    CHECK(screen[0x48u] == 1u);
+    CHECK((fields_since(before) == std::vector<uint64_t>{at(0x48u)}));
+    // The script writes a 1 (the player got the plug-in): kept for later, no write.
+    screen[0x49u] = 1u;
+    before = g_fake.phone_fields.size();
+    notify(at(0x49u));
+    CHECK(g_fake.phone_fields.size() == before);
+    // Asked again: nothing to write, the saved values stay.
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(g_fake.phone_fields.size() == before);
+    // Off: the script's values back, notified where they changed.
+    CHECK(api->phone_label_rows(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
+    CHECK((fields_since(before) == std::vector<uint64_t>{at(0x48u)}));
+
+    // A notified byte is forced back only while both bytes are bools.
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    screen[0x49u] = 2u;
+    screen[0x48u] = 0u;
+    before = g_fake.phone_fields.size();
+    notify(at(0x48u));
+    CHECK(screen[0x48u] == 0u && g_fake.phone_fields.size() == before);
+    // A repeat request on no bools is refused and keeps what it put back later.
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_ERR_NOT_SUPPORTED);
+    screen[0x48u] = 1u;
+    screen[0x49u] = 1u;
+    CHECK(api->phone_label_rows(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
+
+    // Off the script thread: no live write.
+    g_fake.thread_ok = false;
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_ERR_UNAVAILABLE);
+    g_fake.thread_ok = true;
+    CHECK(screen[0x48u] == 0u && read_label() == row_label);
+
+    // Another label's request leaves the active rows alone.
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 1u);
+    CHECK(api->phone_label_rows(api->ctx, 0xBADu, 1) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_label_rows(api->ctx, 0xBADu, 0) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_label_rows(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
+
+    // A failed notify is no refused layout; off still puts the byte back.
+    runtime.game.phone_notify_field = nullptr;
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_ERR_INTERNAL);
+    CHECK(screen[0x48u] == 1u);
+    CHECK(api->phone_label_rows(api->ctx, row_label, 0) == VISE_ERR_INTERNAL);
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
+    runtime.game.phone_notify_field = &fake_phone_notify_field;
+
+    // No bools there: refused and not armed for the next build.
+    screen[0x48u] = 2u;
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_ERR_NOT_SUPPORTED);
+    screen[0x48u] = 0u;
+    notify(at(0x4Eu));
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
+
+    // The label moved away: a notified byte is not forced back, but the
+    // script's value is kept, and the forced other byte is not taken for one.
+    screen[0x49u] = 0u;
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 1u);
+    const uint32_t moved = 0x0BADF00Du;
+    std::memcpy(screen + 0x50u, &moved, sizeof(moved));
+    screen[0x48u] = 0u;
+    notify(at(0x48u));
+    CHECK(screen[0x48u] == 0u);
+    std::memcpy(screen + 0x50u, &row_label, sizeof(row_label));
+    notify(at(0x4Eu));
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 1u);
+
+    // Two holders: the first to let go keeps the watch; the last puts the rows back.
+    CHECK(api->phone_label_watch(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(api->phone_label_watch(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(screen[0x48u] == 1u);
+    CHECK(api->phone_label_show(api->ctx, row_label, row_label) == VISE_OK);
+    CHECK(api->phone_label_watch(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 0u);
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_NOT_FOUND);
+
+    // The last holder lets go off the script thread: the hold is gone, the
+    // rows stay and the status says so.
+    CHECK(api->phone_label_watch(api->ctx, row_label, 1) == VISE_OK);
+    notify(at(0x4Eu));
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    g_fake.thread_ok = false;
+    CHECK(api->phone_label_watch(api->ctx, row_label, 0) == VISE_ERR_UNAVAILABLE);
+    g_fake.thread_ok = true;
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 1u);
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_NOT_FOUND);
+    // And when putting them back fails: the hold is gone too.
+    screen[0x48u] = 0u;
+    screen[0x49u] = 0u;
+    CHECK(api->phone_label_watch(api->ctx, row_label, 1) == VISE_OK);
+    notify(at(0x4Eu));
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    runtime.game.phone_notify_field = nullptr;
+    CHECK(api->phone_label_watch(api->ctx, row_label, 0) == VISE_ERR_INTERNAL);
+    runtime.game.phone_notify_field = &fake_phone_notify_field;
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 0u);
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_NOT_FOUND);
+
+    // Another home registers without an unregister: found fields are forgotten.
+    CHECK(api->phone_label_watch(api->ctx, row_label, 1) == VISE_OK);
+    notify(at(0x4Eu));
+    CHECK(api->phone_label_show(api->ctx, row_label, row_label) == VISE_OK);
+    alignas(8) uint8_t home2[0x100]{};
+    *reinterpret_cast<void**>(home2) = home_class;
+    uint64_t args2[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home2)};
+    void* cell2[1] = {args2};
+    game_ui_phone_register_object(cell2, nullptr);
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_UNAVAILABLE);
+    CHECK(read_label() == row_label);
+    notify(at(0x4Eu));
+
+    // Another value in the field: the object moved, nothing is written.
+    const uint32_t other = 0x12345678u;
+    std::memcpy(screen + 0x50u, &other, sizeof(other));
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_UNAVAILABLE);
+    CHECK(read_label() == other);
+    CHECK(api->phone_label_watch(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(api->phone_label_show(api->ctx, row_label, ours) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
 bool test_phone_wallpaper()
 {
     reset_fake();
@@ -3895,7 +4118,8 @@ int main()
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
         !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() ||
-        !test_phone_app_grid() || !test_phone_app_clone() || !test_thread_gate() ||
+        !test_phone_app_grid() || !test_phone_app_clone() ||
+        !test_phone_label_watch_show_rows() || !test_thread_gate() ||
         !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||

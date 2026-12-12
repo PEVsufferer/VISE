@@ -113,6 +113,7 @@ struct LiveScriptBridge {
     // VISE::_SET_TEXT_LABEL's state when it is offered: its words are put back
     // after each tick. Set and cleared with `core`, under g_core_dispatch_mutex.
     vise::core::TextLabelsNative* text_labels = nullptr;
+    vise::core::PedSpawnNative* ped_spawn = nullptr;
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
     vise::core::ScriptTickScheduler scheduler{};
@@ -1232,19 +1233,72 @@ uint32_t find_ped_task_token_impl() noexcept
     return 0u;
 }
 
-// Registers VISE::_CREATE_PED when this profile's build has the two game
-// functions it calls at their verified addresses. Returns why the native is
-// not offered, or "" when it is.
-std::string offer_ped_spawn(uint64_t image_base,
+template <typename T>
+bool read_ped_field(uintptr_t base, uintptr_t offset, T& out) noexcept
+{
+    if (base < 0x10000u || base > UINTPTR_MAX - offset - sizeof(T))
+        return false;
+    SIZE_T copied = 0u;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(base + offset),
+                             &out, sizeof(T), &copied) && copied == sizeof(T);
+}
+
+uintptr_t ped_collector() noexcept
+{
+    // Both holder helpers use TLS slot zero, even on DLL hosts.
+    const auto block = read_tls_block(0);
+    uintptr_t owner = 0u;
+    uintptr_t thread = 0u;
+    uint32_t index = 0u;
+    uintptr_t state = 0u;
+    const auto& bridge = g_script_bridge;
+    constexpr uintptr_t states = 0x0ABC3B80u + 0xB8u;
+    if (!read_ped_field(block, 0x1470u, owner) || owner < 0x10000u ||
+        !read_ped_field(block, 0x1478u, thread) || !is_readable_addr(thread, 16u) ||
+        !read_ped_field(block, 0x1458u, index) || index >= 128u ||
+        states + (index + 1u) * sizeof(state) > bridge.image_size ||
+        !read_ped_field(bridge.image_base, states + index * sizeof(state), state) ||
+        state < 0x10000u || !is_readable_addr(state, 0xA0u) ||
+        !is_readable_addr(owner, 0x17D4u))
+        return 0u;
+    return owner;
+}
+
+bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept
+{
+    const auto index = (handle >> 4u) & 0xFFFFFFu;
+    uintptr_t table = 0u;
+    uint32_t count = 0u;
+    uint32_t stride = 0u;
+    uint64_t tagged = 0u;
+    uint8_t status = 0u;
+    return (handle & 0x8000000Fu) == 0x80000002u &&
+           read_ped_field(owner, 0x1610u, table) &&
+           read_ped_field(owner, 0x1618u, count) && index < count && count <= 65536u &&
+           read_ped_field(owner, 0x161Cu, stride) && stride >= sizeof(tagged) && stride <= 4096u &&
+           read_ped_field(table, index * stride, tagged) && (tagged >> 56u) != 0u &&
+           read_ped_field(static_cast<uintptr_t>(tagged & 0x00FFFFFFFFFFFFFFull), 0x12u, status) &&
+           status >= 5u;
+}
+
+std::string offer_ped_spawn(const vise::core::LocatorResult& located,
+                            uint64_t image_base,
                             uint32_t image_size,
                             vise::core::PedSpawnNative& state,
                             vise::core::NativeRegistry& registry)
 {
-    // Both addresses are verified for 1.0.2.1 only; another build gets no
+    // These addresses are verified for 1.0.2.1 only; another build gets no
     // native rather than a call into whatever now sits at these RVAs.
     constexpr uint32_t create_ped_rva = 0x04BC8DC0u;   // PED::_CREATE_PED_OUTFIT
     constexpr uint32_t request_model_rva = 0x04461060u; // STREAMING::REQUEST_MODEL
-    constexpr uint32_t pin_task_rva = 0x0381A110u;      // strong-handle pin helper
+    if (!located.ok || located.rva("pin_task") != 0x0381A110u ||
+        located.rva("unpin_task") != 0x0205D410u || located.rva("release_handle") != 0x00C18C80u)
+        return "task holder helpers did not match the verified build";
+    const auto pin_task_rva = *located.rva("pin_task");
+    const auto unpin_task = image_base + *located.rva("unpin_task");
+    if (!is_exec_in_image_bounds(unpin_task, image_base, image_size) ||
+        !is_exec_in_image_bounds(image_base + *located.rva("release_handle"), image_base, image_size))
+        return "task release helper is not executable game code";
     const uint64_t create_ped = image_base + create_ped_rva;
     const uint64_t request_model = image_base + request_model_rva;
     const uint64_t pin_task = image_base + pin_task_rva;
@@ -1257,6 +1311,9 @@ std::string offer_ped_spawn(uint64_t image_base,
 
     state.game.create_ped = reinterpret_cast<void*>(create_ped);
     state.game.request_model = reinterpret_cast<void*>(request_model);
+    state.collector = &ped_collector;
+    state.finished = &ped_task_finished;
+    state.unpin_task = reinterpret_cast<void (*)(void*, void*)>(unpin_task);
     state.pin_task = reinterpret_cast<void (*)(void*, void*)>(pin_task);
     state.natives = &registry;
     state.find_ped_task_token = &find_ped_task_token_impl;
@@ -1794,6 +1851,8 @@ void script_tick_detour(void* script_thread)
                             try {
                                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                                 if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
+                                    if (g_script_bridge.ped_spawn)
+                                        vise::core::collect_ped_tasks(*g_script_bridge.ped_spawn);
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
@@ -3211,7 +3270,9 @@ private:
                                        matched_profile->build +
                                        "' has no hooks.game_watchdog; the game's watchdog keeps running");
             }
-            if (locate_context || locate_hint || locate_text || locate_labels || locate_messages ||
+            vise::core::LocatorResult ped_located{};
+            const bool locate_ped = !matched_profile->ped_spawn.empty() && matched_profile->build == "1.0.2.1";
+            if (locate_ped || locate_context || locate_hint || locate_text || locate_labels || locate_messages ||
                 locate_outfits || locate_vehicles || locate_timecycle || locate_watchdog ||
                 locate_objective) {
                 const auto search_start = std::chrono::steady_clock::now();
@@ -3240,6 +3301,9 @@ private:
                     watchdog_located.error = code_problem;
                     objective_located.error = code_problem;
                 } else {
+                    if (locate_ped)
+                        ped_located = locate_in_game(matched_profile->ped_spawn, matched_base,
+                                                     match->identity.image_size, code_ranges);
                     if (locate_context) {
                         context_located = locate_in_game(script_context_cfg->locate, matched_base,
                                                          match->identity.image_size, code_ranges);
@@ -3610,7 +3674,7 @@ private:
             // build those two addresses were verified against.
             if (matched_profile->build == "1.0.2.1") {
                 const std::string refused =
-                    offer_ped_spawn(matched_base, match->identity.image_size, ped_spawn_state,
+                    offer_ped_spawn(ped_located, matched_base, match->identity.image_size, ped_spawn_state,
                                     native_registry);
                 if (refused.empty()) {
                     log(VISE_LOG_INFO, std::string(vise::core::ped_spawn_native_name) +
@@ -4267,6 +4331,9 @@ private:
                         (void)core.dispatch_key(vk, down, mods);
                 });
                 const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
+                if (overlay.wrapper_detected())
+                    log(VISE_LOG_WARN, "DX12 wrapper detected: probe entry points differ. "
+                                       "Using verified live slots. Private vtables may limit overlay coverage.");
                 if (SUCCEEDED(overlay_hr)) {
                     overlay_installed = true;
                     log(VISE_LOG_INFO, "DX12 ImGui overlay installed (toggle: Insert)");
@@ -4303,6 +4370,7 @@ private:
                 std::string hook_error;
 
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
+                g_script_bridge.ped_spawn = &ped_spawn_state;
                 g_script_bridge.core = &core;
                 g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
                 g_script_bridge.image_base = matched_base;
@@ -4367,6 +4435,7 @@ private:
                             " (rva=" + format_hex_u32(hook_cfg.rva) +
                             ", patch_len=" + std::to_string(hook_cfg.patch_len) + ")");
                 } else {
+                    g_script_bridge.ped_spawn = nullptr;
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
                     log(VISE_LOG_WARN,
@@ -4435,15 +4504,24 @@ private:
                 },
                 publish_plugin_counts);
             if (using_script_thread_hook) {
+                ped_spawn_state.stopping.store(true, std::memory_order_release);
                 // Texture-set holds can only go back on the game thread: ask its
                 // next tick to do it while VISE still ticks there.
                 if (!vise::core::game_ui_release_on_game_thread(g_game_ui, std::chrono::milliseconds(500)))
                     log(VISE_LOG_WARN, "game ui: no game-thread tick to give texture sets back");
+                // Only a live script thread may drop completed task handles.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (ped_spawn_state.pending.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline)
+                    Sleep(5);
+                if (ped_spawn_state.pending.load(std::memory_order_acquire))
+                    log(VISE_LOG_WARN, "ped spawn: still waiting for task completion at shutdown");
                 g_script_bridge.active.store(false, std::memory_order_release);
                 drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
                 (void)script_hook.uninstall();
                 {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                    g_script_bridge.ped_spawn = nullptr;
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
                 }
@@ -4505,6 +4583,7 @@ private:
             drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
             {
                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                g_script_bridge.ped_spawn = nullptr;
                 g_script_bridge.core = nullptr;
                 g_script_bridge.text_labels = nullptr;
             }

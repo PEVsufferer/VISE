@@ -310,6 +310,7 @@ bool test_parse_native_map_json()
             {
                 "hash": "0x4F8644AF03D0E0D6",
                 "name": "PLAYER::PLAYER_ID",
+                "verified_x64_sig": "->u64",
                 "rva": "0x04504480"
             },
             {
@@ -392,6 +393,8 @@ bool test_parse_native_map_json()
     }
 
     // Syntax errors.
+    CHECK(parse_native_map_json(R"json({"schema":"vise.native_map.v1",
+        "natives":[{"hash":"0x01","verified_x64_sig":42}]})json").error == NativeMapError::invalid_field);
     CHECK(parse_native_map_json("").error == NativeMapError::json_syntax);
     CHECK(parse_native_map_json("   \t\n ").error == NativeMapError::json_syntax);
     CHECK(parse_native_map_json("{").error == NativeMapError::json_syntax);

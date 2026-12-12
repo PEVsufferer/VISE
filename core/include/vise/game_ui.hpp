@@ -390,6 +390,32 @@ typedef struct vise_gameui_api_v1 {
         uint64_t generation,
         const char* data,
         uint32_t size);
+    /* Live words on an open stock screen: watch a label hash (found in the
+     * field the script writes it to while the screen builds), then show
+     * another label hash in that field; showing the watched hash restores it.
+     * UNAVAILABLE while the field is not known or no longer holds ours, or off
+     * the game's script thread. Each watch call counts as one holder; the
+     * watch ends when every holder turned it off. Off always lets go of the
+     * caller's hold; when the last one goes, UNAVAILABLE (off the script
+     * thread) or INTERNAL only say that rows forced for the label
+     * (phone_label_rows) were not put back: the script writes its own values
+     * when it builds the screen again. */
+    vise_status_t (VISE_CALL* phone_label_watch)(void* ctx, uint32_t hash, int32_t on);
+    vise_status_t (VISE_CALL* phone_label_show)(void* ctx, uint32_t hash, uint32_t shown);
+    /* Rows a stock screen shows only in some saves (the Settings screen's
+     * plug-in section and first row): while on, the two bool fields 8 and 7
+     * bytes before the watched label (phone_label_watch) read 1 and are
+     * notified; off puts the script's values back. One label at a time: on
+     * for another one puts the first one's back. Ending the watch puts them
+     * back too. NOT_FOUND for a label not watched, NOT_SUPPORTED when the
+     * bytes are no bools (a repeat request keeps the rows already forced),
+     * INTERNAL when a write or notify failed, UNAVAILABLE off the game's
+     * script thread. */
+    vise_status_t (VISE_CALL* phone_label_rows)(void* ctx, uint32_t hash, int32_t on);
+    /* Replace the buttons while retaining the caller's page handle. */
+    vise_status_t (VISE_CALL* page_update_buttons)(
+        void* ctx, uint64_t handle, const char* heading, const char* body,
+        const char* const* buttons, uint32_t button_count);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

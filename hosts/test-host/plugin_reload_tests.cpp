@@ -20,6 +20,8 @@
 #  include <elf.h>
 #endif
 
+bool loader_keeps_modules_mapped();
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -347,7 +349,8 @@ bool test_swap()
     CHECK(logs.count("reload tick new") == 2u && logs.count("reload ui new") == 2u);
 
     manager.unload_all();
-    CHECK(!resident(old_shadow) && shadows(temp).empty());
+    CHECK(shadows(temp).empty());
+    CHECK(!resident(old_shadow) || loader_keeps_modules_mapped());
     CHECK(dispatch() && logs.count("reload tick new") == 2u && core.ui_count() == 0u);
     return true;
 }

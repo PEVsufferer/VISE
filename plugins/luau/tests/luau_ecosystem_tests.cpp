@@ -3406,6 +3406,40 @@ bool runtime_diagnostics_and_telemetry()
         host.plugin.stop();
     }
 
+    // A script with ~3.8 MB alive that makes ~200 KB of garbage a tick: Luau's
+    // own GC goal (200 %) lets its heap pass the 8 MiB budget before it
+    // collects; the host's lower goal and full collection near the budget keep
+    // every allocation within it.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            local base = string.rep("x", 1000)
+            local keep = table.create(3800)
+            for i = 1, 3800 do
+                keep[i] = base .. i
+            end
+            local n, most = 0, 0
+            vise.on_tick(function()
+                n += 1
+                local junk
+                for j = 1, 200 do
+                    junk = base .. n .. ":" .. j
+                end
+                most = math.max(most, gcinfo())
+                if n == 600 then
+                    assert(#keep == 3800 and #junk > 1000)
+                    vise.log("heap_room_ok")
+                end
+            end)
+        )") == VISE_OK);
+        for (int i = 0; i < 600; ++i)
+            CHECK(host.core.dispatch(1.0 / 60.0) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+        CHECK(host.logs.last_info() == "heap_room_ok");
+        host.plugin.stop();
+    }
+
     return true;
 }
 
@@ -3936,6 +3970,10 @@ bool gameui_ownership()
     bridge.page_update = [](void*, uint64_t, const char*, const char*) -> vise_status_t {
         return VISE_OK;
     };
+    bridge.page_update_buttons = [](void*, uint64_t, const char*, const char*, const char* const* labels,
+                                    uint32_t count) -> vise_status_t {
+        return count == 2u && std::string_view(labels[1]) == "Cancel" ? VISE_OK : VISE_ERR_INVALID_ARG;
+    };
     CHECK(dir.write("owner.luau", R"(
         local g = vise.gameui
         local prompt = assert(g.prompt("Owner"))
@@ -3948,6 +3986,8 @@ bool gameui_ownership()
         assert(not g.group_close(second + 0.5))
         local page = assert(g.page("Owner", "", {"OK"}))
         assert(g.page_poll(page) == 1 and g.page_update(page, "", "New"))
+        assert(g.page_update(page, nil, "Again", {"Next", "Cancel"}))
+        assert(not g.page_update(page, nil, "Again", {}))
         vise.log("owner ready")
     )"));
     Host host;
@@ -4529,7 +4569,7 @@ bool require_and_config_limits()
     // 1. Unit tests: vise.ini limit parsing and safe clamping.
     {
         const auto defaults = vise::luau::parse_luau_limits_from_ini("");
-        CHECK(defaults.max_scripts == vise::luau::default_max_scripts);
+        CHECK(defaults.max_scripts == 32u);
         CHECK(defaults.max_source_bytes == vise::luau::default_max_source_bytes);
         CHECK(defaults.max_storage_bytes == vise::luau::default_max_storage_bytes);
 
@@ -4740,7 +4780,7 @@ bool require_and_config_limits()
             CHECK(!!out);
         }
 
-        // Add 9 more trivial scripts so total = 10 scripts (exceeds default 8, allowed by max_scripts = 10).
+        // Add 9 more trivial scripts so total = 10 scripts (allowed by max_scripts = 10).
         for (int i = 1; i <= 9; ++i) {
             std::ofstream out(scripts_dir / ("extra_" + std::to_string(i) + ".luau"),
                               std::ios::binary | std::ios::trunc);
@@ -7220,8 +7260,7 @@ bool ui_kit_tests()
         ++examples;
     }
     CHECK(examples >= 7u);
-    // the examples, the check script: more than the default 8 scripts a folder
-    CHECK(dir.write("vise.ini", "[vise]\nmax_scripts = 16\n"));
+    // Load the examples and check script together under the default folder limit.
 
     // One step a tick: a tick has an execution budget, and drawing a menu is
     // most of one.
@@ -7542,6 +7581,34 @@ bool ui_kit_tests()
         run(function()
             assert(not UI.busy(), "the other mod has the controls")
             assert(announced == 0, "a menu opened while giving up focus took it back")
+        end)
+        run(function()
+            -- Measure each candidate before drawing the visible rows in one tick.
+            Draw.begin_frame()
+            for row = 1, 24 do
+                local width = Draw.measure(string.rep("Settings ", 32), 20)
+                Draw.text("Settings " .. row, width / 100, row * 24, { size = 20 })
+            end
+            local drawn = Draw.count()
+            Draw.text("DONE", 0, 620, { size = 20 })
+            assert(drawn >= 230 and Draw.count() == drawn + 4, "dense draw stopped early")
+            Draw.end_frame()
+        end)
+    )"
+    R"(
+        local wordy = nil
+        run(function()
+            -- A description far longer than the screen can show.
+            wordy = UI.page({ title = "Settings", tabs = { { name = "One", rows = {
+                UI.action("Long", nil, { desc = string.rep("words and more words ", 100) }),
+            } } } })
+            wordy:open()
+        end)
+        idle()
+        idle()
+        run(function()
+            assert(UI.is_open(wordy), "a long description must not stop the page")
+            UI.close_all()
         end)
         local page, thumb = nil, 0
         run(function()
@@ -9335,7 +9402,7 @@ bool phone_canvas_tests()
     }
 
     // Part 4: the shipped arcade example (open, launch the canvas, Back twice),
-    // canvas fills above the 20,000-step budget, and the overlay-off hint.
+    // large canvas fills, and the overlay-off hint.
     {
         const auto scripts_dir = std::filesystem::path(luau_examples_dir).parent_path();
         std::string phone_app_src;

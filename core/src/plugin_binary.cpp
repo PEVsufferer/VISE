@@ -174,6 +174,12 @@ PluginBinary inspect(BinaryFile& file)
     Elf64_Ehdr elf{};
     if (!file.read(0, elf) || std::memcmp(elf.e_ident, ELFMAG, SELFMAG) != 0 ||
         elf.e_ident[EI_CLASS] != ELFCLASS64 || elf.e_ident[EI_DATA] != ELFDATA2LSB ||
+        elf.e_machine == EM_NONE ||
+#if defined(__x86_64__)
+        elf.e_machine != EM_X86_64 ||
+#elif defined(__aarch64__)
+        elf.e_machine != EM_AARCH64 ||
+#endif
         elf.e_type != ET_DYN || elf.e_phentsize != sizeof(Elf64_Phdr) ||
         elf.e_phoff > file.size() || elf.e_phnum > (file.size() - elf.e_phoff) / sizeof(Elf64_Phdr)) {
         return PluginBinary::invalid;

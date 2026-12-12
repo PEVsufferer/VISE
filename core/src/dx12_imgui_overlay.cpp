@@ -135,6 +135,8 @@ SwapChainResizeBuffersFn g_orig_resize_buffers = nullptr;
 QueueExecuteCommandListsFn g_orig_execute_lists = nullptr;
 uint32_t g_overlay_active_detours = 0u;
 DWORD g_overlay_detour_tid = 0u;
+uint64_t g_overlay_generation = 0u;
+bool g_overlay_resizing = false;
 
 SRWLOCK g_wndproc_lock = SRWLOCK_INIT;
 Dx12ImGuiOverlay* g_wndproc_overlay = nullptr;
@@ -956,82 +958,7 @@ HRESULT Dx12ImGuiOverlay::install(bool prefer_warp) noexcept
         return hr;
     }
 
-    void** const swap_vtable = *reinterpret_cast<void***>(temp_dx12.swap_chain.Get());
-    void** const queue_vtable = *reinterpret_cast<void***>(temp_dx12.command_queue.Get());
-    if (swap_vtable == nullptr || queue_vtable == nullptr) {
-        last_hr_.store(E_POINTER, std::memory_order_relaxed);
-        return E_POINTER;
-    }
-
-    if (swap_vtable[present_vtable_slot] != disc.swapchain_present ||
-        swap_vtable[resize_buffers_vtable_slot] != disc.swapchain_resize_buffers ||
-        queue_vtable[execute_lists_vtable_slot] != disc.command_queue_execute_lists) {
-        last_hr_.store(E_UNEXPECTED, std::memory_order_relaxed);
-        return E_UNEXPECTED;
-    }
-
-    SrwExclusiveLock lock(g_overlay_hook_lock);
-    if (installed_.load(std::memory_order_acquire) || g_active_overlay != nullptr) {
-        last_hr_.store(E_UNEXPECTED, std::memory_order_relaxed);
-        return E_UNEXPECTED;
-    }
-
-    pinned_swapchain_module_ = pin_module_for_address(swap_vtable);
-    pinned_queue_module_ = pin_module_for_address(queue_vtable);
-
-    void* orig_present = nullptr;
-    if (!present_hook_.install(temp_dx12.swap_chain.Get(),
-                               present_vtable_slot,
-                               reinterpret_cast<void*>(&detour_present),
-                               &orig_present)) {
-        release_pinned_modules();
-        last_hr_.store(E_FAIL, std::memory_order_relaxed);
-        return E_FAIL;
-    }
-    g_orig_present = reinterpret_cast<PresentFn>(orig_present);
-
-    void* orig_resize = nullptr;
-    if (!resize_buffers_hook_.install(temp_dx12.swap_chain.Get(),
-                                      resize_buffers_vtable_slot,
-                                      reinterpret_cast<void*>(&detour_resize_buffers),
-                                      &orig_resize)) {
-        present_hook_.uninstall();
-        release_pinned_modules();
-        last_hr_.store(E_FAIL, std::memory_order_relaxed);
-        return E_FAIL;
-    }
-    g_orig_resize_buffers = reinterpret_cast<ResizeBuffersFn>(orig_resize);
-
-    void* orig_exec = nullptr;
-    if (!execute_lists_hook_.install(temp_dx12.command_queue.Get(),
-                                     execute_lists_vtable_slot,
-                                     reinterpret_cast<void*>(&detour_execute_command_lists),
-                                     &orig_exec)) {
-        resize_buffers_hook_.uninstall();
-        present_hook_.uninstall();
-        release_pinned_modules();
-        last_hr_.store(E_FAIL, std::memory_order_relaxed);
-        return E_FAIL;
-    }
-    g_orig_execute_lists = reinterpret_cast<ExecuteCommandListsFn>(orig_exec);
-
-    target_swap_chain_ = nullptr;
-    target_command_queue_ = nullptr;
-    observed_queue_.store(nullptr, std::memory_order_release);
-    frames_rendered_.store(0u, std::memory_order_relaxed);
-    present_calls_.store(0u, std::memory_order_relaxed);
-    execute_lists_calls_.store(0u, std::memory_order_relaxed);
-    width_.store(0u, std::memory_order_relaxed);
-    height_.store(0u, std::memory_order_relaxed);
-    display_width_.store(0.0f, std::memory_order_relaxed);
-    display_height_.store(0.0f, std::memory_order_relaxed);
-    reported_buffer_count_.store(0u, std::memory_order_relaxed);
-    resize_count_.store(0u, std::memory_order_relaxed);
-    last_hr_.store(S_OK, std::memory_order_relaxed);
-
-    g_active_overlay = this;
-    installed_.store(true, std::memory_order_release);
-    return S_OK;
+    return install_slots(temp_dx12.swap_chain.Get(), temp_dx12.command_queue.Get(), nullptr, &disc);
 #endif
 }
 
@@ -1062,9 +989,31 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
         queue_to_hook = temp_dx12.command_queue.Get();
     }
 
+    return install_slots(swap_chain, queue_to_hook, command_queue, nullptr);
+#endif
+}
+
+HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
+                                        ID3D12CommandQueue* queue_to_hook,
+                                        ID3D12CommandQueue* command_queue,
+                                        const Dx12VtableDiscovery* probe) noexcept
+{
+    ComPtr<IDXGISwapChain3> retained_chain = swap_chain;
+    ComPtr<ID3D12CommandQueue> retained_queue = queue_to_hook;
+    ComPtr<ID3D12CommandQueue> observed = command_queue;
     void** const swap_vtable = *reinterpret_cast<void***>(swap_chain);
     void** const queue_vtable = *reinterpret_cast<void***>(queue_to_hook);
     if (swap_vtable == nullptr || queue_vtable == nullptr) {
+        last_hr_.store(E_POINTER, std::memory_order_relaxed);
+        return E_POINTER;
+    }
+
+    const Dx12VtableDiscovery live{S_OK, swap_vtable[present_vtable_slot],
+                                    swap_vtable[resize_buffers_vtable_slot],
+                                    queue_vtable[execute_lists_vtable_slot], false};
+    const auto match = compare_dx12_probes(probe ? *probe : live, live);
+    wrapped_.store(match == Dx12ProbeMatch::wrapped, std::memory_order_relaxed);
+    if (match == Dx12ProbeMatch::invalid) {
         last_hr_.store(E_POINTER, std::memory_order_relaxed);
         return E_POINTER;
     }
@@ -1082,7 +1031,7 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
     if (!present_hook_.install(swap_chain,
                                present_vtable_slot,
                                reinterpret_cast<void*>(&detour_present),
-                               &orig_present)) {
+                               &orig_present, live.swapchain_present)) {
         release_pinned_modules();
         last_hr_.store(E_FAIL, std::memory_order_relaxed);
         return E_FAIL;
@@ -1093,7 +1042,7 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
     if (!resize_buffers_hook_.install(swap_chain,
                                       resize_buffers_vtable_slot,
                                       reinterpret_cast<void*>(&detour_resize_buffers),
-                                      &orig_resize)) {
+                                      &orig_resize, live.swapchain_resize_buffers)) {
         present_hook_.uninstall();
         release_pinned_modules();
         last_hr_.store(E_FAIL, std::memory_order_relaxed);
@@ -1105,7 +1054,7 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
     if (!execute_lists_hook_.install(queue_to_hook,
                                      execute_lists_vtable_slot,
                                      reinterpret_cast<void*>(&detour_execute_command_lists),
-                                     &orig_exec)) {
+                                     &orig_exec, live.command_queue_execute_lists)) {
         resize_buffers_hook_.uninstall();
         present_hook_.uninstall();
         release_pinned_modules();
@@ -1114,9 +1063,11 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
     }
     g_orig_execute_lists = reinterpret_cast<ExecuteCommandListsFn>(orig_exec);
 
-    target_swap_chain_ = swap_chain;
+    target_swap_chain_ = probe ? nullptr : swap_chain;
     target_command_queue_ = command_queue;
-    observed_queue_.store(command_queue, std::memory_order_release);
+    hook_chain_ = std::move(retained_chain);
+    hook_queue_ = std::move(retained_queue);
+    observed_queue_ = std::move(observed);
     frames_rendered_.store(0u, std::memory_order_relaxed);
     present_calls_.store(0u, std::memory_order_relaxed);
     execute_lists_calls_.store(0u, std::memory_order_relaxed);
@@ -1128,10 +1079,11 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
     resize_count_.store(0u, std::memory_order_relaxed);
     last_hr_.store(S_OK, std::memory_order_relaxed);
 
+    ++g_overlay_generation;
+    g_overlay_resizing = false;
     g_active_overlay = this;
     installed_.store(true, std::memory_order_release);
     return S_OK;
-#endif
 }
 
 void Dx12ImGuiOverlay::uninstall() noexcept
@@ -1166,7 +1118,9 @@ void Dx12ImGuiOverlay::uninstall() noexcept
 
     target_swap_chain_ = nullptr;
     target_command_queue_ = nullptr;
-    observed_queue_.store(nullptr, std::memory_order_release);
+    observed_queue_.Reset();
+    hook_chain_.Reset();
+    hook_queue_.Reset();
 
     release_pinned_modules();
 }
@@ -1474,26 +1428,6 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
         if (FAILED(hr))
             return false;
 
-        ComPtr<ID3D12CommandQueue> copy_queue;
-        ComPtr<ID3D12CommandAllocator> copy_allocator;
-        ComPtr<ID3D12GraphicsCommandList> copy_list;
-        ComPtr<ID3D12Fence> copy_fence;
-
-        D3D12_COMMAND_QUEUE_DESC queue_desc{};
-        queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&copy_queue));
-        if (FAILED(hr) || !copy_queue)
-            return false;
-        hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                             IID_PPV_ARGS(&copy_allocator));
-        if (FAILED(hr) || !copy_allocator)
-            return false;
-        hr = device_->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                        copy_allocator.Get(), nullptr,
-                                        IID_PPV_ARGS(&copy_list));
-        if (FAILED(hr) || !copy_list)
-            return false;
-
         D3D12_TEXTURE_COPY_LOCATION dst{};
         dst.pResource = resource.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -1502,57 +1436,12 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
         src.pResource = upload.Get();
         src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         src.PlacedFootprint = footprint;
-        copy_list->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
-
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition.pResource = resource.Get();
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        copy_list->ResourceBarrier(1u, &barrier);
-
-        hr = copy_list->Close();
-        if (FAILED(hr))
-            return false;
-
-        // Synchronization objects must exist before the work is submitted; a
-        // failure here would otherwise release the upload buffer and texture
-        // while the GPU still reads them.
-        hr = device_->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_fence));
-        if (FAILED(hr) || !copy_fence)
-            return false;
-        HANDLE copy_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (copy_event == nullptr)
-            return false;
-
-        ID3D12CommandList* lists[] = {copy_list.Get()};
-        copy_queue->ExecuteCommandLists(1u, lists);
-
-        // After submission, Signal fails only for a removed/failed device, where
-        // releasing the resources is safe.
-        hr = copy_queue->Signal(copy_fence.Get(), 1u);
-        if (SUCCEEDED(hr) && copy_fence->GetCompletedValue() < 1u) {
-            hr = copy_fence->SetEventOnCompletion(1u, copy_event);
-            if (SUCCEEDED(hr) && WaitForSingleObject(copy_event, INFINITE) != WAIT_OBJECT_0)
-                hr = E_FAIL;
-        }
-        CloseHandle(copy_event);
-        if (FAILED(hr)) {
-            // The copy was submitted. A removed device completes the fence with
-            // UINT64_MAX; any other incomplete fence must not have its resources
-            // released while the GPU still reads them.
-            if (copy_fence->GetCompletedValue() < 1u) {
-                resource.Detach();
-                upload.Detach();
-                copy_list.Detach();
-                copy_allocator.Detach();
-                copy_queue.Detach();
-                copy_fence.Detach();
-            }
-            return false;
-        }
-
         D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
         D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
         ImGui_ImplDX12_InitInfo info{};
@@ -1570,11 +1459,18 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
 
         CachedTexture cached{};
         cached.resource = resource;
+        cached.upload = upload;
+        cached.upload_fence = next_fence_value_.load(std::memory_order_acquire) + 1u;
         cached.cpu = cpu;
         cached.gpu = gpu;
         cached.width = static_cast<int>(width);
         cached.height = static_cast<int>(height);
         found = images_.emplace(key, std::move(cached)).first;
+
+        // Record the upload before ImGui draws the image on this very list.
+        // No second queue or CPU wait is needed inside Present.
+        command_list_->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        command_list_->ResourceBarrier(1u, &barrier);
     }
 
     ImDrawList* draw_list = ImGui::GetForegroundDrawList();
@@ -1987,6 +1883,7 @@ void Dx12ImGuiOverlay::destroy_canvas(uint32_t canvas_id)
         if (it->id != canvas_id)
             continue;
         if (it->gpu_ready) {
+            retired_canvases_.reserve(retired_canvases_.size() + 1u);
             RetiredCanvas retired{};
             retired.texture = std::move(it->texture);
             retired.upload_buffers = std::move(it->upload_buffers);
@@ -2207,7 +2104,8 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
             return;
     }
 
-    (void)wait_for_gpu();
+    if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
+        return;
     ImGui::SetCurrentContext(imgui_ctx_);
     ImGui_ImplDX12_InvalidateDeviceObjects();
 
@@ -2381,7 +2279,7 @@ HRESULT Dx12ImGuiOverlay::wait_for_fence_value(UINT64 target_value) noexcept
 
 HRESULT Dx12ImGuiOverlay::wait_for_gpu() noexcept
 {
-    if (!command_queue_ || !fence_ || !fence_event_)
+    if (!command_queue_ || !fence_ || !fence_event_ || !next_fence_value_.load(std::memory_order_acquire))
         return S_OK;
 
     const UINT64 target = next_fence_value_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -2889,20 +2787,20 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     if (!slot.render_target || !slot.command_allocator)
         return E_UNEXPECTED;
 
-    if (slot.fence_value != 0u) {
-        const HRESULT wait_hr = wait_for_fence_value(slot.fence_value);
-        if (FAILED(wait_hr))
-            return wait_hr;
-    }
-
     const uint32_t imgui_slot =
         (imgui_frames_in_flight_ > 0u)
             ? static_cast<uint32_t>(imgui_render_index_ % imgui_frames_in_flight_)
             : 0u;
-    if (imgui_frame_fences_[imgui_slot] != 0u) {
-        const HRESULT wait_hr = wait_for_fence_value(imgui_frame_fences_[imgui_slot]);
-        if (FAILED(wait_hr))
-            return wait_hr;
+    // Never make Present wait for work queued behind a game's loading fence.
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == (std::numeric_limits<UINT64>::max)())
+        return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed < slot.fence_value || completed < imgui_frame_fences_[imgui_slot])
+        return S_FALSE;
+
+    for (auto& item : images_) {
+        if (item.second.upload && completed >= item.second.upload_fence)
+            item.second.upload.Reset();
     }
 
     HRESULT hr = slot.command_allocator->Reset();
@@ -3121,8 +3019,7 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
 
 void Dx12ImGuiOverlay::on_execute_command_lists(ID3D12CommandQueue* queue) noexcept
 {
-    execute_lists_calls_.fetch_add(1u, std::memory_order_relaxed);
-    if (queue == nullptr || renderer_ready_.load(std::memory_order_acquire))
+    if (queue == nullptr)
         return;
 
     if (target_command_queue_ != nullptr && target_command_queue_ != queue)
@@ -3132,7 +3029,7 @@ void Dx12ImGuiOverlay::on_execute_command_lists(ID3D12CommandQueue* queue) noexc
     if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return;
 
-    observed_queue_.store(queue, std::memory_order_release);
+    observed_queue_ = queue;
 }
 
 void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
@@ -3144,7 +3041,7 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         return;
 
     if (!renderer_ready_.load(std::memory_order_acquire)) {
-        ID3D12CommandQueue* queue = observed_queue_.load(std::memory_order_acquire);
+        ID3D12CommandQueue* queue = observed_queue_.Get();
         if (queue == nullptr)
             return;
 
@@ -3162,6 +3059,8 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     }
 
     if (buffers_need_recreate_) {
+        if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
+            return;
         const HRESULT recreate_hr = recreate_render_targets();
         last_hr_.store(recreate_hr, std::memory_order_relaxed);
         if (FAILED(recreate_hr))
@@ -3180,15 +3079,10 @@ void Dx12ImGuiOverlay::on_before_resize() noexcept
     if (!renderer_ready_.load(std::memory_order_acquire))
         return;
 
-    (void)wait_for_gpu();
-
-    for (auto& slot : buffers_) {
+    // DXGI requires all back-buffer references released before ResizeBuffers.
+    // The game synchronizes its queue for resize. Keep allocator fences intact.
+    for (auto& slot : buffers_)
         slot.render_target.Reset();
-        if (slot.command_allocator)
-            (void)slot.command_allocator->Reset();
-        slot.fence_value = 0u;
-    }
-    imgui_frame_fences_.fill(0u);
     buffers_need_recreate_ = true;
 }
 
@@ -3309,8 +3203,8 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
         bool capture_mouse = false;
         bool capture_keyboard = false;
 
-        {
-            CriticalSectionGuard imgui_guard(imgui_lock_);
+        // The render thread can synchronously message this window.
+        if (TryEnterCriticalSection(&imgui_lock_)) {
             if (imgui_ctx_ != nullptr && imgui_win32_init_) {
                 ImGui::SetCurrentContext(imgui_ctx_);
                 imgui_handled = ImGui_ImplWin32_WndProcHandler(hwnd, message, wparam, lparam);
@@ -3318,6 +3212,7 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 capture_mouse = io.WantCaptureMouse;
                 capture_keyboard = io.WantCaptureKeyboard;
             }
+            LeaveCriticalSection(&imgui_lock_);
         }
 
         if (imgui_handled != 0)
@@ -3369,7 +3264,10 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_execute_lists;
-        if (!g_in_overlay_internal && g_active_overlay != nullptr) {
+        if (!g_in_overlay_internal && g_active_overlay)
+            g_active_overlay->execute_lists_calls_.fetch_add(1u, std::memory_order_relaxed);
+        if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+            !g_active_overlay->renderer_ready_.load(std::memory_order_acquire)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
@@ -3378,6 +3276,7 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
     }
 
     if (tracked) {
+        ScopedInternalGuard internal_guard(g_in_overlay_internal);
         active->on_execute_command_lists(queue);
 
         SrwExclusiveLock lock(g_overlay_hook_lock);
@@ -3404,7 +3303,8 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present(IDXGISwapChain* swap_chain,
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_present;
-        if (!g_in_overlay_internal && g_active_overlay != nullptr) {
+        if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+            !(flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT))) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
@@ -3439,54 +3339,41 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
 {
     ResizeBuffersFn original = nullptr;
     Dx12ImGuiOverlay* active = nullptr;
-    bool tracked = false;
-
+    uint64_t generation = 0u;
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_resize_buffers;
-        if (!g_in_overlay_internal && g_active_overlay != nullptr &&
-            g_active_overlay->matches_swap_chain(swap_chain)) {
+        if (original && !g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours &&
+            !g_overlay_resizing && g_active_overlay->matches_swap_chain(swap_chain)) {
             active = g_active_overlay;
+            generation = g_overlay_generation;
+            g_overlay_resizing = true;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
-            tracked = true;
         }
     }
-
-    if (original == nullptr) {
-        if (tracked) {
-            SrwExclusiveLock lock(g_overlay_hook_lock);
-            if (g_overlay_active_detours > 0u)
-                --g_overlay_active_detours;
-            if (g_overlay_active_detours == 0u) {
-                g_overlay_detour_tid = 0u;
-                WakeAllConditionVariable(&g_overlay_detour_cv);
-            }
-        }
+    if (!original)
         return E_UNEXPECTED;
+    if (active) {
+        active->on_before_resize();
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        --g_overlay_active_detours;
+        g_overlay_detour_tid = 0u;
+        WakeAllConditionVariable(&g_overlay_detour_cv);
     }
 
-    if (!tracked) {
-        return original(swap_chain, buffer_count, width, height,
-                        new_format, swap_chain_flags);
-    }
-
-    active->on_before_resize();
+    // Do not retain a detour lease across DXGI: ResizeBuffers may pump messages
+    // or wait for another thread that is uninstalling the overlay.
     const HRESULT hr = original(swap_chain, buffer_count, width, height,
                                 new_format, swap_chain_flags);
-    if (SUCCEEDED(hr))
-        active->on_after_resize_succeeded();
-
-    {
+    if (generation) {
         SrwExclusiveLock lock(g_overlay_hook_lock);
-        if (g_overlay_active_detours > 0u)
-            --g_overlay_active_detours;
-        if (g_overlay_active_detours == 0u) {
-            g_overlay_detour_tid = 0u;
-            WakeAllConditionVariable(&g_overlay_detour_cv);
+        if (generation == g_overlay_generation && g_active_overlay) {
+            g_overlay_resizing = false;
+            if (SUCCEEDED(hr))
+                g_active_overlay->on_after_resize_succeeded();
         }
     }
-
     return hr;
 }
 

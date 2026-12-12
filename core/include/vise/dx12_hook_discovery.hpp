@@ -29,6 +29,11 @@ struct Dx12VtableDiscovery {
     bool used_warp = false;
 };
 
+enum class Dx12ProbeMatch { invalid, shared, wrapped };
+
+Dx12ProbeMatch compare_dx12_probes(const Dx12VtableDiscovery& first,
+                                   const Dx12VtableDiscovery& second) noexcept;
+
 // Probes runtime COM vtable pointers for IDXGISwapChain::Present (slot 8),
 // IDXGISwapChain::ResizeBuffers (slot 13), and
 // ID3D12CommandQueue::ExecuteCommandLists (slot 10) using a temporary hidden

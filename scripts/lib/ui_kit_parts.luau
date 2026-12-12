@@ -184,6 +184,9 @@ function Parts.detail(title: string?, body: string?, x: number, y: number, w: nu
     for para in string.gmatch(body .. "\n", "(.-)\n") do
         local bold = false
         for word in string.gmatch(para, "%S+") do
+            if Draw.full() then
+                break
+            end
             local token = string.match(word, "^{([%w_]+)}$")
             local text = word
             local starts = string.sub(text, 1, 2) == "**"
@@ -448,6 +451,9 @@ function Parts.body(text: string, x: number, cap_top: number, w: number, trackin
         local bold = false
         local words = 0
         for word in string.gmatch(para, "%S+") do
+            if Draw.full() then
+                break
+            end
             words += 1
             local token = string.match(word, "^{([%w_]+)}$")
             local t = word
