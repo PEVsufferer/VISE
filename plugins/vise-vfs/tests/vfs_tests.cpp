@@ -1,3 +1,4 @@
+#include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
 #include "vfs_config.hpp"
 #include "vfs_device_wrapper.hpp"
@@ -1825,6 +1826,80 @@ void test_libcxx_atomic_and_edge_hardening() {
     }
 }
 
+// A slot call still in flight after unbind() holds BindingState::index, a raw pointer into
+// the plugin runtime, so shutdown must leak the runtime instead of freeing it under the call.
+void test_shutdown_runtime_leaks_on_drain_timeout() {
+    struct FakeRuntime {
+        explicit FakeRuntime(std::atomic<int>& d) : destroyed(d) {}
+        ~FakeRuntime() { destroyed.fetch_add(1, std::memory_order_relaxed); }
+        vise_vfs::VfsIndex index;
+        std::atomic<int>& destroyed;
+    };
+    std::atomic<int> destroyed{0};
+
+    std::array<void*, vise_vfs::kFiDeviceVtableSlotCount> local_vt{};
+    local_vt.fill(reinterpret_cast<void*>(&mock_stub_slot));
+    local_vt[vise_vfs::fi_slot::kGetFileSize] = reinterpret_cast<void*>(&stress_get_file_size);
+    vise_vfs::FiDeviceObject mock_local{local_vt.data()};
+
+    auto rt = std::make_unique<FakeRuntime>(destroyed);
+    check(rt->index.insert_override("common:/data/handling.meta", "F:/mods/common/data/handling.meta"),
+          "shutdown: insert override");
+    vise_vfs::LooseFileDevice loose;
+    check(loose.bind(&mock_local, &rt->index), "shutdown: wrapper bound to runtime index");
+
+    using GetSizeFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*);
+    auto* dev = loose.as_device();
+    auto get_size = reinterpret_cast<GetSizeFn>(dev->vtable[vise_vfs::fi_slot::kGetFileSize]);
+
+    g_stress.reset_gate(true);
+    std::thread t_slot([&]() { (void)get_size(dev, "common:/data/handling.meta"); });
+    bool entered = false;
+    {
+        std::unique_lock<std::mutex> lock(g_stress.gate_mutex);
+        entered = g_stress.gate_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                            []() { return g_stress.gate_entered; });
+    }
+    if (!entered) {
+        g_stress.release_gate();
+        t_slot.join();
+        g_stress.reset_gate(false);
+        check(false, "shutdown: timed out waiting for slot call to enter mock backend");
+        return;
+    }
+
+    FakeRuntime* const leaked = rt.get();
+    bool unbind_drained = true;
+    const bool freed = vise_vfs::shutdown_runtime(std::move(rt), [&](FakeRuntime&) {
+        unbind_drained = loose.unbind(std::chrono::milliseconds(1));
+        return unbind_drained;
+    });
+    check(!unbind_drained, "shutdown: unbind(1ms) reports !drained while a slot call is in flight");
+    check(!freed, "shutdown: shutdown_runtime reports runtime not freed on drain timeout");
+    check(destroyed.load() == 0, "shutdown: runtime leaked, not destroyed, on drain timeout");
+
+    g_stress.release_gate();
+    t_slot.join();
+    g_stress.reset_gate(false);
+    check(loose.unbind(std::chrono::milliseconds(2000)), "shutdown: wrapper drains once call exits");
+    delete leaked;  // reclaim what the plugin intentionally leaks
+
+    check(vise_vfs::shutdown_runtime(std::make_unique<FakeRuntime>(destroyed),
+                                     [](FakeRuntime&) { return true; }) &&
+              destroyed.load() == 2,
+          "shutdown: runtime freed once every hook drained");
+
+    FakeRuntime* thrown = nullptr;
+    check(!vise_vfs::shutdown_runtime(std::make_unique<FakeRuntime>(destroyed),
+                                      [&](FakeRuntime& r) -> bool {
+                                          thrown = &r;
+                                          throw 1;
+                                      }) &&
+              destroyed.load() == 2,
+          "shutdown: runtime leaked when hook teardown throws");
+    delete thrown;
+}
+
 } // namespace
 
 int main() {
@@ -1833,6 +1908,7 @@ int main() {
     test_directory_scan_and_hot_rescan();
     test_loose_device_vtable_routing();
     test_loose_device_concurrent_bind_unbind();
+    test_shutdown_runtime_leaks_on_drain_timeout();
     test_stream_index_scan_and_lookup();
     test_stream_router_scenarios();
     test_layer1_excludes_stream_and_layer2_rsc8_safety();

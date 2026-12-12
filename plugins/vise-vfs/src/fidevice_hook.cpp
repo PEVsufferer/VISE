@@ -200,7 +200,7 @@ void write_abs_jmp16(uint8_t* dst, uintptr_t target) noexcept {
 } // namespace
 
 FiDeviceHook::~FiDeviceHook() noexcept {
-    uninstall();
+    (void)uninstall();
 }
 
 HookInstallResult FiDeviceHook::install(VfsIndex* index,
@@ -306,10 +306,10 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
 #endif
 }
 
-void FiDeviceHook::uninstall() noexcept {
+bool FiDeviceHook::uninstall() noexcept {
 #if VISE_VFS_WIN64
     if (!g_hook.installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
+        return true;
     }
     if (g_hook.patch_addr != nullptr) {
         DWORD old_protect = 0u;
@@ -330,13 +330,17 @@ void FiDeviceHook::uninstall() noexcept {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    g_hook.loose_device.unbind();
+    const bool wrapper_drained = g_hook.loose_device.unbind();
     g_hook.patch_addr = nullptr;
-    if (g_hook.in_flight.load(std::memory_order_acquire) == 0u) {
+    const bool detour_drained = g_hook.in_flight.load(std::memory_order_acquire) == 0u;
+    if (detour_drained) {
         g_hook.original_body = nullptr;
         g_hook.index = nullptr;
     }
     g_hook.game_base = 0u;
+    return detour_drained && wrapper_drained;
+#else
+    return true;
 #endif
 }
 

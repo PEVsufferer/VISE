@@ -616,6 +616,14 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
 
     InFlightGuard guard(g_stream_hook.in_flight);
 
+    // Snapshot once: uninstall() clears these globals even when its drain times out on
+    // this call, and the runtime they point into is then kept alive for us.
+    StreamIndex* const index = g_stream_hook.index;
+    const StreamLogFn log_fn = g_stream_hook.log_fn;
+    void* const log_user = g_stream_hook.log_user;
+    const GetCollectionFn fn_get_collection = g_stream_hook.fn_get_collection;
+    const uintptr_t game_base = g_stream_hook.game_base;
+
     uint32_t effective_handle = handle;
     bool intercepted = false;
     std::size_t matched_entry_idx = 0u;
@@ -625,21 +633,21 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     std::string matched_path;
 
     if (g_stream_hook.installed.load(std::memory_order_acquire) &&
-        g_stream_hook.index != nullptr &&
-        g_stream_hook.index->enabled() &&
-        g_stream_hook.index->has_bound_entries()) {
-        g_stream_hook.index->record_register_call();
+        index != nullptr &&
+        index->enabled() &&
+        index->has_bound_entries()) {
+        index->record_register_call();
 
         // Only intercept packfile handles (collectionId = handle >> 16 != 0).
         if ((handle >> 16u) != 0u) {
             try {
                 StreamAssetMeta meta{};
                 if (seh_query_collection_asset(
-                        g_stream_hook.fn_get_collection,
-                        g_stream_hook.game_base + kRvaFiCollectionRegistryPtr,
+                        fn_get_collection,
+                        game_base + kRvaFiCollectionRegistryPtr,
                         handle,
                         &meta)) {
-                    if (g_stream_hook.index->lookup_override(
+                    if (index->lookup_override(
                             meta.file_type_id,
                             meta.hash32,
                             meta.hash64,
@@ -651,7 +659,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                         effective_handle = static_cast<uint32_t>(matched_raw_idx);
                         matched_type_id = meta.file_type_id;
                         intercepted = true;
-                        g_stream_hook.index->mark_entry_state_if_generation(
+                        index->mark_entry_state_if_generation(
                             matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
                     }
                 }
@@ -664,14 +672,14 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
 
     uint32_t* result = g_stream_hook.original_register(out_str_index, effective_handle);
 
-    if (intercepted && g_stream_hook.index != nullptr) {
+    if (intercepted && index != nullptr) {
         try {
             const uint32_t* idx_ptr = (out_str_index != nullptr) ? out_str_index : result;
             const uint32_t assigned_str_idx =
                 (idx_ptr != nullptr) ? *idx_ptr : kInvalidStrIndex;
-            g_stream_hook.index->mark_entry_state_if_generation(
+            index->mark_entry_state_if_generation(
                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
-            g_stream_hook.index->record_mount_intercept();
+            index->record_mount_intercept();
 
             char detail[160];
             std::snprintf(detail, sizeof(detail),
@@ -680,7 +688,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                           static_cast<unsigned>(matched_raw_idx),
                           static_cast<unsigned>(matched_type_id),
                           static_cast<unsigned>(assigned_str_idx));
-            emit_stream_log(g_stream_hook.log_fn, g_stream_hook.log_user,
+            emit_stream_log(log_fn, log_user,
                             StreamEventKind::InterceptedAtMount,
                             matched_path.c_str(), detail);
         } catch (...) {
@@ -695,7 +703,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
 } // namespace
 
 StreamHook::~StreamHook() noexcept {
-    uninstall();
+    (void)uninstall();
 }
 
 StreamHookInstallResult StreamHook::install(StreamIndex* index,
@@ -964,10 +972,10 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
 #endif
 }
 
-void StreamHook::uninstall() noexcept {
+bool StreamHook::uninstall() noexcept {
 #if VISE_VFS_STREAM_WIN64
     if (!g_stream_hook.installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
+        return true;
     }
 
     if (g_stream_hook.patch_addr != nullptr) {
@@ -1011,6 +1019,9 @@ void StreamHook::uninstall() noexcept {
     g_stream_hook.log_fn = nullptr;
     g_stream_hook.log_user = nullptr;
     g_stream_hook.game_base = 0u;
+    return drained;
+#else
+    return true;
 #endif
 }
 

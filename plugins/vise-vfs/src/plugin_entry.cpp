@@ -1,4 +1,5 @@
 #include "fidevice_hook.hpp"
+#include "runtime_shutdown.hpp"
 #include "stream_hook.hpp"
 #include "stream_index.hpp"
 #include "vfs_config.hpp"
@@ -743,6 +744,13 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     }
 }
 
+// Runs both uninstalls unconditionally; true only if neither left a call in flight.
+bool uninstall_hooks(VfsRuntime& rt) noexcept {
+    const bool stream_drained = rt.stream_hook.uninstall();
+    const bool device_drained = rt.hook.uninstall();
+    return stream_drained && device_drained;
+}
+
 } // namespace
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
@@ -801,9 +809,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         const auto tick_status = api.register_tick(&on_tick, rt.get(), &rt->tick_handle);
         if (tick_status != VISE_OK) {
-            detach_vise_menu(*rt);
-            rt->stream_hook.uninstall();
-            rt->hook.uninstall();
+            (void)vise_vfs::shutdown_runtime(std::move(rt), [](VfsRuntime& r) {
+                detach_vise_menu(r);
+                return uninstall_hooks(r);
+            });
             return tick_status;
         }
 
@@ -819,26 +828,25 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         if (!g_rt) {
             return;
         }
-        auto rt = std::move(g_rt);
+        const vise_host_api_v1* active_host = host != nullptr ? host : g_rt->host;
 
-        detach_vise_menu(*rt);
-
-        const vise_host_api_v1* active_host = host != nullptr ? host : rt->host;
-        if (active_host != nullptr && vise_handle_valid(rt->tick_handle)) {
-            vise::Host(active_host).unregister_tick(rt->tick_handle);
-            rt->tick_handle = {};
+        const bool freed = vise_vfs::shutdown_runtime(std::move(g_rt), [active_host](VfsRuntime& rt) {
+            detach_vise_menu(rt);
+            if (active_host != nullptr && vise_handle_valid(rt.tick_handle)) {
+                vise::Host(active_host).unregister_tick(rt.tick_handle);
+                rt.tick_handle = {};
+            }
+            if (rt.hook.installed() || rt.stream_hook.installed()) {
+                log_status_snapshot(rt);
+            }
+            return uninstall_hooks(rt);
+        });
+        if (freed) {
+            log_msg(active_host, VISE_LOG_INFO, "[vise-vfs] unloaded cleanly");
+        } else {
+            log_msg(active_host, VISE_LOG_WARN,
+                    "[vise-vfs] hook call still in flight after drain timeout; runtime kept alive");
         }
-
-        if (rt->hook.installed() || rt->stream_hook.installed()) {
-            log_status_snapshot(*rt);
-        }
-        if (rt->stream_hook.installed()) {
-            rt->stream_hook.uninstall();
-        }
-        if (rt->hook.installed()) {
-            rt->hook.uninstall();
-        }
-        log_msg(active_host, VISE_LOG_INFO, "[vise-vfs] unloaded cleanly");
     } catch (...) {
     }
 }

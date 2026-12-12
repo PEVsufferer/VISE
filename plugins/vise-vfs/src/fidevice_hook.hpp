@@ -39,7 +39,9 @@ public:
                                             void* log_user,
                                             std::string* out_detail = nullptr) noexcept;
 
-    void uninstall() noexcept;
+    // Returns false if a detour or wrapper call was still in flight after the bounded
+    // drain; the caller must then keep alive whatever it passed to install().
+    [[nodiscard]] bool uninstall() noexcept;
 
     [[nodiscard]] bool installed() const noexcept;
     [[nodiscard]] uintptr_t game_image_base() const noexcept;

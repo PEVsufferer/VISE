@@ -50,7 +50,9 @@ public:
                                                   StreamLogFn log_fn = nullptr,
                                                   void* log_user = nullptr) noexcept;
 
-    void uninstall() noexcept;
+    // Returns false if a detour call was still in flight after the bounded drain;
+    // the caller must then keep alive whatever it passed to install().
+    [[nodiscard]] bool uninstall() noexcept;
 
     [[nodiscard]] bool installed() const noexcept;
     [[nodiscard]] uintptr_t game_image_base() const noexcept;
