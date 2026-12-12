@@ -3392,6 +3392,68 @@ bool timers_and_hashes()
     return true;
 }
 
+bool gameui_partial_bridge()
+{
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &bridge;
+    bridge.status = [](void*, const char** text) -> vise_status_t {
+        *text = "active";
+        return VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.queue(R"(
+        local g = vise.gameui
+        assert(g.available() and g.status() == "active")
+        local missing = {
+            g.notice,
+            g.hud,
+            g.hud_poll,
+            g.cancel,
+            g.prompt,
+            g.prompt_pressed,
+            g.prompt_hide,
+            g.group,
+            g.group_poll,
+            g.group_close,
+            g.page,
+            g.page_close,
+            g.page_update,
+            g.page_poll,
+            g.phone.reminder_add,
+            g.phone.message_send,
+            g.phone.feed_post,
+            g.phone.wallpaper_set,
+            g.phone.picture_set,
+            g.pause.row_add,
+            g.pause.row_remove,
+            g.settings.section_add,
+            g.settings.section_remove,
+            g.settings.row_remove,
+            g.radio.station_add,
+            g.radio.station_remove,
+            g.radio.tile_set,
+            g.picture_load,
+            g.picture_release,
+            g.picture_bind,
+        }
+        assert(#missing == 30)
+        for index, fn in ipairs(missing) do
+            local ok, why = fn()
+            assert(ok == false and why == "not_supported", tostring(index))
+        end
+        vise.log("partial bridge ok")
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.last_info() == "partial bridge ok");
+    host.plugin.stop();
+    return true;
+}
+
 bool gameui_cleanup()
 {
     const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
@@ -8355,7 +8417,7 @@ int main(int argc, char** argv)
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
     if (scenario == "gameui_cleanup")
-        return gameui_cleanup() ? 0 : 1;
+        return gameui_partial_bridge() && gameui_cleanup() ? 0 : 1;
     if (scenario == "settings_callbacks")
         return settings_callbacks() ? 0 : 1;
     if (scenario == "module_reload")

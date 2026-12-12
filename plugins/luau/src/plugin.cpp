@@ -4521,6 +4521,8 @@ int Script::gameui_notice(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->notice_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     int32_t kind = 0;
     if (!read_gameui_kind(vm, 1, kind)) {
         lua_pushboolean(vm, 0);
@@ -4557,6 +4559,8 @@ int Script::gameui_hud(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->hud_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto type = static_cast<int32_t>(luaL_checkinteger(vm, 1));
     const char* title = optional_gameui_text(vm, 2);
     const char* body = optional_gameui_text(vm, 3);
@@ -4588,6 +4592,8 @@ int Script::gameui_hud_poll(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->hud_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     int32_t answer = 0;
     const vise_status_t status = bridge->hud_poll(bridge->ctx, id, &answer);
@@ -4602,6 +4608,8 @@ int Script::gameui_cancel(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->notice_cancel)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     return push_gameui_ok(vm, bridge->notice_cancel(bridge->ctx, id));
 }
@@ -4611,6 +4619,8 @@ int Script::gameui_prompt(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->prompt_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* desc = luaL_checkstring(vm, 1);
     uint32_t id = 0u;
     const vise_status_t status = bridge->prompt_show(bridge->ctx, desc, &id);
@@ -4622,6 +4632,8 @@ int Script::gameui_prompt_pressed(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->prompt_pressed)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     int32_t pressed = 0;
     const vise_status_t status = bridge->prompt_pressed(bridge->ctx, id, &pressed);
@@ -4636,6 +4648,8 @@ int Script::gameui_prompt_hide(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->prompt_hide)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     return push_gameui_ok(vm, bridge->prompt_hide(bridge->ctx, id));
 }
@@ -4645,6 +4659,8 @@ int Script::gameui_group(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->group_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* heading = optional_gameui_text(vm, 1);
     std::vector<std::string> storage;
     std::vector<const char*> choices;
@@ -4665,6 +4681,8 @@ int Script::gameui_group_poll(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->group_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     int32_t choice = 0;
     const vise_status_t status = bridge->group_poll(bridge->ctx, id, &choice);
@@ -4679,6 +4697,8 @@ int Script::gameui_group_close(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->group_close)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     return push_gameui_ok(vm, bridge->group_close(bridge->ctx, id));
 }
@@ -4688,6 +4708,8 @@ int Script::gameui_page(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_show)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* heading = luaL_checkstring(vm, 1);
     const char* body = luaL_checkstring(vm, 2);
     std::vector<std::string> storage;
@@ -4720,6 +4742,8 @@ int Script::gameui_page_close(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_close)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t handle = 0u;
     if (!read_gameui_u64(vm, 1, handle) || handle == 0u) {
         lua_pushboolean(vm, 0);
@@ -4734,6 +4758,8 @@ int Script::gameui_page_update(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_update)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t handle = 0u;
     if (!read_gameui_u64(vm, 1, handle) || handle == 0u) {
         lua_pushboolean(vm, 0);
@@ -4750,6 +4776,8 @@ int Script::gameui_page_poll(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->page_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t handle = 0u;
     if (!read_gameui_u64(vm, 1, handle) || handle == 0u) {
         lua_pushboolean(vm, 0);
@@ -4965,6 +4993,8 @@ int Script::gameui_phone_reminder_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_reminder_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* title = luaL_checkstring(vm, 1);
     const char* body = optional_gameui_text(vm, 2);
     uint32_t id = 0u;
@@ -4977,6 +5007,8 @@ int Script::gameui_phone_message_send(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_message_send)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* thread = luaL_checkstring(vm, 1);
     const char* body = luaL_checkstring(vm, 2);
     uint32_t id = 0u;
@@ -4989,6 +5021,8 @@ int Script::gameui_phone_feed_post(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_feed_post)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* title = luaL_checkstring(vm, 1);
     const char* body = optional_gameui_text(vm, 2);
     uint64_t picture = 0u;
@@ -5008,6 +5042,8 @@ int Script::gameui_phone_wallpaper_set(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_wallpaper_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 1, picture) || picture == 0u) {
         lua_pushboolean(vm, 0);
@@ -5022,6 +5058,8 @@ int Script::gameui_phone_picture_set(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->phone_picture_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 1, picture) || picture == 0u) {
         lua_pushboolean(vm, 0);
@@ -5094,6 +5132,8 @@ int Script::gameui_pause_row_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->pause_row_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* label = luaL_checkstring(vm, 1);
     uint32_t id = 0u;
     const vise_status_t status = bridge->pause_row_add(bridge->ctx, label, &id);
@@ -5105,6 +5145,8 @@ int Script::gameui_pause_row_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->pause_row_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     return push_gameui_ok(vm, bridge->pause_row_remove(bridge->ctx, id));
 }
@@ -5114,6 +5156,8 @@ int Script::gameui_settings_section_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->settings_section_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* name = luaL_checkstring(vm, 1);
     uint32_t id = 0u;
     const vise_status_t status = bridge->settings_section_add(bridge->ctx, name, &id);
@@ -5125,6 +5169,8 @@ int Script::gameui_settings_section_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->settings_section_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
     if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
@@ -5207,6 +5253,8 @@ int Script::gameui_settings_row_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->settings_row_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_row_remove(bridge->ctx, id);
     if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
@@ -5223,6 +5271,8 @@ int Script::gameui_radio_station_add(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->radio_station_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* label = luaL_checkstring(vm, 1);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 2, picture)) {
@@ -5241,6 +5291,8 @@ int Script::gameui_radio_station_remove(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->radio_station_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     return push_gameui_ok(vm, bridge->radio_station_remove(bridge->ctx, id));
 }
@@ -5250,6 +5302,8 @@ int Script::gameui_radio_tile_set(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->radio_tile_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto station = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 2, picture) || picture == 0u) {
@@ -5265,6 +5319,8 @@ int Script::gameui_picture_load(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->picture_load)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* path = luaL_checkstring(vm, 1);
     const char* name = lua_isnoneornil(vm, 2) ? nullptr : luaL_checkstring(vm, 2);
     uint64_t key = 0u;
@@ -5289,6 +5345,8 @@ int Script::gameui_picture_release(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->picture_release)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t key = 0u;
     if (!read_gameui_u64(vm, 1, key) || key == 0u) {
         lua_pushboolean(vm, 0);
@@ -5303,6 +5361,8 @@ int Script::gameui_picture_bind(lua_State* vm)
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
+    if (!bridge->picture_bind)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint64_t asset_key = 0u;
     uint64_t picture_key = 0u;
     if (!read_gameui_u64(vm, 1, asset_key) || !read_gameui_u64(vm, 2, picture_key) ||
