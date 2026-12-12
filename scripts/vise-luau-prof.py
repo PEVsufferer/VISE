@@ -74,6 +74,56 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534554584D31",
         "signature": "u32->b",
     },
+    "VISE::_GET_TEXT_LABEL": {
+        "name": "VISE::_GET_TEXT_LABEL",
+        "hash": "0x5649534554584C47",
+        "signature": "u32,buf,i32->i32",
+    },
+    "VISE::_LOAD_OUTFIT_COLLECTION": {
+        "name": "VISE::_LOAD_OUTFIT_COLLECTION",
+        "hash": "0x564953454F434C31",
+        "signature": "i32->b",
+    },
+    "VISE::_CREATE_VEHICLE": {
+        "name": "VISE::_CREATE_VEHICLE",
+        "hash": "0x5649534543525631",
+        "signature": "u64,v3,f32->i32",
+    },
+    "VISE::_SET_TIMECYCLE_VAR_OVERRIDE": {
+        "name": "VISE::_SET_TIMECYCLE_VAR_OVERRIDE",
+        "hash": "0x5649534554435631",
+        "signature": "u32,f32->b",
+    },
+    "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE": {
+        "name": "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE",
+        "hash": "0x5649534554435630",
+        "signature": "u32->b",
+    },
+    "VISE::_GET_TIMECYCLE_VAR": {
+        "name": "VISE::_GET_TIMECYCLE_VAR",
+        "hash": "0x5649534554435647",
+        "signature": "u32->f32",
+    },
+    "VISE::_CREATE_PED": {
+        "name": "VISE::_CREATE_PED",
+        "hash": "0x5649534550454431",
+        "signature": "u64,v3,f32->i32",
+    },
+    "VISE::_SHOW_OBJECTIVE": {
+        "name": "VISE::_SHOW_OBJECTIVE",
+        "hash": "0x564953454F424A31",
+        "signature": "buf,i32->u32",
+    },
+    "VISE::_CLEAR_OBJECTIVE": {
+        "name": "VISE::_CLEAR_OBJECTIVE",
+        "hash": "0x564953454F424A30",
+        "signature": "u32->b",
+    },
+    "VISE::_START_GPS_ROUTE": {
+        "name": "VISE::_START_GPS_ROUTE",
+        "hash": "0x5649534547505331",
+        "signature": "i32,u32,u32,v3,h->i32",
+    },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {
     entry["hash"].upper(): entry for entry in VISE_BUILTIN_NATIVES.values()
