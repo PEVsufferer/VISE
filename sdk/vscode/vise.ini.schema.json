@@ -49,8 +49,8 @@
         },
         "enable_overlay": {
           "type": "boolean",
-          "default": false,
-          "description": "Opt-in D3D11/DX12 overlay hook (defaults to false for safety)."
+          "default": true,
+          "description": "Enable the core D3D11/DX12 overlay hook."
         },
         "stop_game_watchdog": {
           "type": "boolean",
@@ -82,7 +82,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 64,
-          "default": 8,
+          "default": 32,
           "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..64)."
         },
         "max_source_bytes": {
@@ -110,7 +110,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 64,
-          "default": 8,
+          "default": 32,
           "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..64)."
         },
         "max_source_bytes": {

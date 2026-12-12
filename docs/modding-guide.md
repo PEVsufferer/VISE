@@ -194,11 +194,11 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 | Tick handlers per script | `8` (`vise.on_tick` allowed during init only) |
 | Unload handlers per script | `8` (`vise.on_unload` allowed at any time) |
 | Interpreter memory quota | `8 MiB` per script VM (counts Luau's object pages, not only live data) |
-| Execution budget | `20,000` VM safepoints per init or handler resume |
+| Execution budget | `120,000` VM safepoints per tick handler resume |
 | `WAIT(ms)` / `vise.wait(ms)` range | `0` to `60,000` ms (finite number) |
 | Log budget | `16` buffered messages during init, `16` per tick, `256` bytes max per line |
 | `vise.storage` per-script JSON file | `64 KiB` max under `<scripts_dir>/.data/<script_stem>.json` |
-| Watched directory | Up to `8` direct regular `.luau` files, `64` total directory entries, `250 ms` debounce |
+| Watched directory | Up to `32` direct regular `.luau` files, `128` total directory entries at the default script limit, `250 ms` debounce |
 
 ---
 
@@ -559,7 +559,7 @@ Run `vise_dx12_fixture.exe --headless` with no arguments for a headless DXGI WAR
 
 ## 5. Configuring `vise.ini`
 
-Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` (Windows) or `libvise_core.so` (Linux). If absent, VISE uses safe defaults. Maximum file size is `256 KiB`.
+Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` (Windows) or `libvise_core.so` (Linux). If absent, VISE uses the built-in defaults. Maximum file size is `256 KiB`.
 
 | Key | Default | Valid Values | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -568,10 +568,11 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 | `log_level` | `info` | `trace`, `debug`, `info`, `warn`, `error` | Minimum severity logged for plugin messages in `vise.log` (core lifecycle messages are always logged). |
 | `enable_luau_watch` | `true` | `true`, `false`, `1`, `0` | Automatically attaches `vise-luau.asi` / `libvise-luau.so` directory watching to `<root_dir>/<scripts_dir>`. |
 | `enable_plugin_watch` | `false` | `true`, `false`, `1`, `0` | Shadow-copy and watch eligible native plugins in `<root_dir>/<plugins_dir>`. |
-| `enable_overlay` | `false` | `true`, `false`, `1`, `0` | Opt-in switch for VISE's in-process DX12 Dear ImGui overlay hook (disabled by default for maximum stability; `vise-menu.asi` uses its own click-through D3D11 overlay and works with `enable_overlay = false`). |
+| `enable_overlay` | `true` | `true`, `false`, `1`, `0` | Enables the core overlay hook. The F4 trainer uses its own D3D11 overlay. |
 | `stop_game_watchdog` | `false` | `true`, `false`, `1`, `0` | For debugging plugins only: stops the game's own watchdog thread, which otherwise ends the game after 30 s without progress (see [The game's own 30 s watchdog](#the-games-own-30-s-watchdog)). There is no way back until the game restarts: a real hang then lasts until you close the game. |
 | `profiles_dir` | `profiles` | Safe relative subdirectory | Directory under `<root_dir>` containing `*.json` build profiles and `natives*.json` catalogs. |
 | `plugins_dir` | `plugins` | Safe relative subdirectory | Directory under `<root_dir>` containing `.asi` / `.so` plugins, loaded in deterministic filename order. |
+| `max_scripts` (in `[luau]`) | `32` | Integer in `[1, 64]` | Maximum active Luau scripts in the watched directory. |
 | `scripts_dir` | `scripts` | Safe relative subdirectory | Directory under `<root_dir>` watched for `.luau` scripts when `enable_luau_watch = true`. |
 
 > [!IMPORTANT]
@@ -584,10 +585,13 @@ poll_interval_ms = 25
 log_level = info
 enable_luau_watch = true
 enable_plugin_watch = false
-enable_overlay = false
+enable_overlay = true
 profiles_dir = profiles
 plugins_dir = plugins
 scripts_dir = scripts
+
+[luau]
+max_scripts = 32
 ```
 
 ### Reloading native plugins

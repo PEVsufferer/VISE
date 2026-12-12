@@ -2,13 +2,6 @@
 
 This guide explains how to build, install, diagnose, and run VISE's native Linux `LD_PRELOAD` runtime adapter (`libvise_core.so`) with Linux/SteamOS x86_64 Xbox Series compatibility runners such as native Linux `xmem` or Linux Vesper.
 
-> **Running a Windows runner under Wine or Proton (e.g., Larp-City, Windows `xmem`, `run.sh` / `wine.sh`)?**
-> Do **not** use `LD_PRELOAD=./libvise_core.so` with Wine/Proton. Instead, extract the **Windows VISE bundle** into the runner's `bin/` folder (next to `larp.exe` / `xmem.exe`) and launch with:
-> ```bash
-> WINEDLLOVERRIDES="xinput1_4=n,b" ./run.sh
-> ```
-> Under Wine/Proton, `vise-menu.asi` automatically switches to its DX12 overlay backend and opens in-game with **`F4`** (or **`Insert`**).
-
 VISE is MIT-licensed and never patches or redistributes runner binaries or title assets. `libvise_core.so` attaches cleanly at process startup via the dynamic linker, discovers the mapped PE64 title image through `/proc/self/maps`, enumerates embedded `.pdata` native handlers, isolates plugin faults with POSIX signal telemetry, and hosts native ABI 1.1 plugins (`plugins/*.so`) alongside hot-reloadable Luau mods (`scripts/*.luau`).
 
 ---
@@ -27,7 +20,7 @@ VISE is MIT-licensed and never patches or redistributes runner binaries or title
 | Title TLS thread probe | `__readgsqword(0x58)` -> `slot0 + 0x1454` | `arch_prctl(ARCH_GET_GS)` -> `[gs_base + 0x58][0] + 0x1454` |
 | Plugin loading | `LoadLibraryExW` (`plugins/*.asi`) | `dlopen(..., RTLD_NOW \| RTLD_LOCAL)` (`plugins/*.so`) |
 | Luau scripting plugin | `plugins/vise-luau.asi` (`scripts/*.luau`) | `plugins/libvise-luau.so` (`scripts/*.luau`) |
-| Installer & diagnostics CLI | `scripts/vise-manage.ps1` | `scripts/vise-manage.sh` (`install`, `doctor`, `plugins`, `scripts`, `new-mod`) |
+| Installer & diagnostics CLI | `tools/vise-manage.ps1` | `tools/vise-manage.sh` (`install`, `doctor`, `plugins`, `scripts`, `new-mod`) |
 
 ### Boot Lifecycle on Linux
 
@@ -59,26 +52,54 @@ LD_PRELOAD=./libvise_core.so ./xmem ...
 
 ---
 
-## 2. Directory Layout
+## 2. Native Linux tarball layout
 
-Place `libvise_core.so` alongside your VISE runtime assets (or point `VISE_ROOT_DIR` at the folder):
+The archive `VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz` extracts to one directory.
 
 ```text
-<vise-root>/
-├── libvise_core.so             # Native Linux LD_PRELOAD core runtime
-├── vise.ini                    # Optional runtime config (tick_hz, log_level, poll_interval_ms, enable_luau_watch, scripts_dir)
-├── vise.log                    # Created at runtime by libvise_core.so
-├── profiles/
-│   ├── 1.0.2.1.json            # Title PE64 identity + 0x03DE2550 script_tick hook descriptor
-│   └── natives.1.0.2.1.json    # Optional named native catalog (natives*.json)
-├── plugins/
-│   ├── libvise-luau.so         # First-party Luau hot-reload scripting plugin (optional)
-│   └── my_plugin.so            # Native Linux VISE ABI 1.1 plugins exporting vise_plugin_init
-└── scripts/
-    └── my_mod.luau             # Hot-reloadable Luau scripts watched automatically by libvise-luau.so
+VISE-Linux-Runner-Bundle-0.5.0-linux-x64/
+|-- libvise_core.so
+|-- vise.ini
+|-- vise-bundle.json
+|-- README.md
+|-- LICENSE
+|-- SHA256SUMS.txt
+|-- profiles/
+|   |-- 1.0.2.1.json
+|   `-- natives.1.0.2.1.json
+|-- plugins/
+|   |-- libvise-luau.so
+|   `-- .disabled/
+|       `-- hello.so
+|-- scripts/
+|   |-- lib/
+|   |   `-- *.luau and *.png modules and assets
+|   `-- examples/
+|       |-- *.luau
+|       |-- game_ui_quadrants.png
+|       |-- game_ui_demo/
+|       |   |-- icon.png
+|       |   |-- wallpaper.png
+|       |   |-- wallpaper_blurred.png
+|       |   `-- click.wav
+|       `-- ui_kit_examples/
+|           `-- *.png
+|-- sdk/
+|   |-- luau/
+|   |   `-- vise.d.luau
+|   `-- vscode/
+|       `-- bundled VS Code files, including vise.ini.schema.json
+|-- tools/
+|   |-- ragetools-pr-patches.json
+|   |-- validate-luau-scripts.py
+|   |-- vise-manage.py
+|   |-- vise-manage.sh
+|   `-- vise-manage.ps1
+`-- licenses/
+    `-- Luau.txt
 ```
 
----
+The packager includes `plugins/libvise-luau.so` by default, `plugins/.disabled/hello.so` if built and enabled for packaging, and `licenses/Luau.txt` if found in the Luau build dependency. The `ui_kit_examples/` directory is included when it contains PNGs. The runtime creates `vise.log` after launch.
 
 ## 3. Building on Linux
 
@@ -118,75 +139,67 @@ Artifacts produced:
 To package a self-contained drop-in tarball from your Linux Release build directory, run `scripts/package-linux-bundle.sh`:
 
 ```bash
-./scripts/package-linux-bundle.sh --build-dir build-linux --out-dir build-linux/dist
+bash scripts/package-linux-bundle.sh --build-dir build-linux --out-dir build-linux/dist --version 0.5.0
 ```
 
-This creates `build-linux/dist/VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz` containing `libvise_core.so`, `plugins/libvise-luau.so`, `plugins/hello.so` (if `hello-asi` was built with `-DVISE_BUILD_PLUGINS=ON`), `profiles/1.0.2.1.json`, `profiles/natives.1.0.2.1.json`, `scripts/lib/vise_helpers.luau`, `scripts/examples/*.luau`, a default `vise.ini`, this guide as `README.md`, `LICENSE`, and `SHA256SUMS.txt`.
+The command writes `build-linux/dist/VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz`. Omit `--version` to take the version from `CMakeLists.txt`. Use `--no-luau` to omit the Luau plugin and `--no-hello` to omit the optional sample plugin. The packager verifies the ELF64 x86-64 headers, archive inventory, and SHA-256 checksums.
 
-Optional flags:
-- `--version <ver>` — override the version embedded in the archive filename (defaults to `CMakeLists.txt`; a leading `v` is stripped).
-- `--no-luau` — omit `plugins/libvise-luau.so`.
-- `--no-hello` — omit optional `plugins/hello.so` even if built.
+## 4. Install and launch
 
-The packager verifies ELF64 x86-64 shared-object headers via `readelf`/`file`, checks the extracted archive inventory, and validates `SHA256SUMS.txt` and the final archive SHA-256 before finishing. To verify an extracted bundle on a target machine:
+### Native Linux or SteamOS runner
+
+1. Download the Linux runner tarball or build it as shown above. Extract and verify it from the directory containing the archive.
+
+   ```bash
+   archive="$PWD/VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz"
+   tar -xzf "$archive"
+   bundle="$PWD/VISE-Linux-Runner-Bundle-0.5.0-linux-x64"
+   (cd "$bundle" && sha256sum -c SHA256SUMS.txt)
+   ```
+
+2. Copy the contents to the directory containing your native runner. Replace `/path/to/native-runner` with that directory. The trailing `/.` copies the contents of the archive root, including disabled plugins. Review existing settings and back up any files you intend to replace. For an existing installation, the manager command below preserves `vise.ini` and tracks installed runtime files.
+
+   ```bash
+   runner_dir="/path/to/native-runner"
+   cp -a -- "$bundle/." "$runner_dir/"
+   ```
+
+   The resulting layout places `libvise_core.so`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` directly beside the runner binary.
+
+3. Start the native runner from its directory with an absolute preload path. Append the arguments you normally pass to your runner.
+
+   ```bash
+   cd "$runner_dir"
+   LD_PRELOAD="$PWD/libvise_core.so" ./xmem
+   ```
+
+   For a native runner started directly by Steam, use `LD_PRELOAD="/absolute/path/to/native-runner/libvise_core.so" %command%` in its launch options. When a wrapper starts the native binary, set the variable on the wrapper's `exec` invocation of the binary. The library uses its own directory as the VISE root. Set `VISE_ROOT_DIR` to an absolute directory containing the runtime assets if you store them separately.
+
+### Managed native Linux installation
+
+Run the CLI from the extracted bundle. It requires Python 3.
 
 ```bash
-tar -xzf VISE-Linux-Runner-Bundle-0.1.0-linux-x64.tar.gz
-cd VISE-Linux-Runner-Bundle-0.1.0-linux-x64
-sha256sum -c SHA256SUMS.txt
+bash "$bundle/tools/vise-manage.sh" install \
+  --target "$runner_dir" --bundle "$archive" --platform linux
+bash "$bundle/tools/vise-manage.sh" doctor --target "$runner_dir" --platform linux
+bash "$bundle/tools/vise-manage.sh" plugins list --target "$runner_dir"
+bash "$bundle/tools/vise-manage.sh" scripts list --target "$runner_dir"
 ```
 
----
+Pass `--dry-run` to `install` to preview file changes. After launch, inspect `vise.log` in the runner directory. Use the same `LD_PRELOAD` command for a managed install.
 
-## 4. Installing, Diagnosing & Launching (`scripts/vise-manage.sh` & `LD_PRELOAD`)
+### Windows runner under Wine or Proton
 
-### One-Command Installer & Diagnostics Doctor (`scripts/vise-manage.sh`)
+1. Use `VISE-Runner-Bundle-0.5.0-windows-x64.zip` and copy the contents of its top-level directory next to the Windows runner executable. Some runners keep their executable under `bin/`. Keep `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` together. Windows plugins use `.asi` and Luau scripts go in `scripts/`.
+2. Run the existing Wine launch command with the override scoped to that invocation. For example, from the Windows runner directory:
 
-VISE ships a zero-dependency POSIX shell + Python 3 CLI (`scripts/vise-manage.sh`, forwarding to `scripts/vise-manage.py`) for installing bundles, verifying Linux/SteamOS runner layouts, and managing `.so` plugins and `.luau` scripts:
+   ```bash
+   WINEDLLOVERRIDES="xinput1_4=n,b" wine ./larp.exe
+   ```
 
-```bash
-# Install a packaged Linux runner bundle into your xmem / Linux Vesper directory
-./scripts/vise-manage.sh install \
-  --target /opt/vise-runner \
-  --bundle build-linux/dist/VISE-Linux-Runner-Bundle-0.1.0-linux-x64.tar.gz \
-  --platform linux
-
-# Run full installation & vise.log health checks
-./scripts/vise-manage.sh doctor --target /opt/vise-runner --platform linux
-
-# List, enable, or disable native plugins (.so) and Luau scripts (.luau)
-./scripts/vise-manage.sh plugins list --target /opt/vise-runner
-./scripts/vise-manage.sh scripts list --target /opt/vise-runner
-./scripts/vise-manage.sh scripts disable vise_trainer --target /opt/vise-runner
-./scripts/vise-manage.sh scripts enable protagonist_switcher --target /opt/vise-runner
-
-# Scaffold a new Luau, C++20, or C11 mod
-./scripts/vise-manage.sh new-mod MyMod --template luau --out ./MyMod
-```
-
-Add `--dry-run` on `install` to preview file changes, or `--json` on any command for machine-readable output.
-
-### Launching With `LD_PRELOAD`
-
-Run the compatibility runner with `LD_PRELOAD` pointing to `libvise_core.so`:
-
-```bash
-LD_PRELOAD=./libvise_core.so ./xmem --game /path/to/game_scarlett_master.exe
-```
-
-If `libvise_core.so` is located outside the current directory or you keep `profiles/` and `plugins/` in a separate directory, pass an absolute path and `VISE_ROOT_DIR`:
-
-```bash
-VISE_ROOT_DIR=/opt/vise \
-LD_PRELOAD=/opt/vise/libvise_core.so \
-./xmem --game /path/to/game_scarlett_master.exe
-```
-
-On **SteamOS / Steam Deck**, set the runner's Launch Options in Steam Properties to pass `VISE_ROOT_DIR` and `LD_PRELOAD` directly to the runner command:
-
-```text
-VISE_ROOT_DIR=/home/deck/vise LD_PRELOAD=/home/deck/vise/libvise_core.so %command%
-```
+   For a Windows runner launched through Proton in Steam, set the launch options to `WINEDLLOVERRIDES="xinput1_4=n,b" %command%`. The override tries the VISE proxy before Wine's built-in XInput. Keep the runner's usual Wine prefix and launch arguments. If you already set DLL overrides, add `xinput1_4=n,b` to the list and keep the other entries.
+3. Check `vise.log` after launch. The bundled trainer uses its DX12 overlay backend under Wine/Proton and opens with **F4** or **Insert** when loaded. Overlay availability depends on the runner and graphics stack.
 
 ### Environment Variables
 
@@ -200,16 +213,8 @@ VISE_ROOT_DIR=/home/deck/vise LD_PRELOAD=/home/deck/vise/libvise_core.so %comman
 
 ## 5. Running Hot-Reloadable Luau Scripts (`scripts/*.luau`)
 
-You can write and hot-reload `.luau` mods natively on Linux/SteamOS without compiling C++ plugins. The repository includes **18 verified example scripts** in `scripts/examples/` (plus reusable helpers in `scripts/lib/vise_helpers.luau`) built against VISE C ABI 1.1 and the binary-verified GTA VI `1.0.2.1` native catalog:
-
-- **Developer & Protagonist tools:** `native_inspector.luau` (live entity/coordinate bookmarker, 64-bit model & protagonist telemetry, `"inspector:snapshot"` / `"inspector:dump"` events) and `protagonist_switcher.luau` (safe synchronous Path A `Jason <-> Lucia` swap via 5-arg `PLAYER::_CHANGE_PLAYER_TO_PED` with zero TLS crash risk).
-- **Gameplay & world sandboxes:** `vise_trainer.luau`, `freecam.luau`, `world_director.luau`, `leonida_tour.luau`, `storm_director.luau`, `gravity_sandbox.luau`, `stunt_vehicle_plus.luau`, `vehicle_sandbox.luau`, `super_powers.luau`, `chaos_guns.luau`, `ped_companions.luau`, and `session_logger_hud.luau`.
-- **Minimal & HUD references:** `custom_hud_example.luau`, `heartbeat.luau`, `state_machine.luau`, and `hello.lua`.
-
-See [`scripts/examples/README.md`](../scripts/examples/README.md) for the full hotkey matrix and offline testing guide.
-
-1. Copy `build-linux/plugins/luau/libvise-luau.so` into `<vise-root>/plugins/libvise-luau.so`.
-2. Create `<vise-root>/scripts/` and copy one or more `.luau` files into it (for example `scripts/examples/native_inspector.luau`, `scripts/examples/protagonist_switcher.luau`, or `scripts/examples/vise_trainer.luau`).
+1. Check that the native bundle includes `<vise-root>/plugins/libvise-luau.so`. If you built it separately, copy `build-linux/plugins/luau/libvise-luau.so` from your build tree into `<vise-root>/plugins/`.
+2. Place direct `.luau` files in `<vise-root>/scripts/`. The bundle ships inactive examples under `scripts/examples/`. To try the heartbeat example, run `cp "$runner_dir/scripts/examples/heartbeat.luau" "$runner_dir/scripts/"`. The shipped helper modules live in `scripts/lib/`.
 3. Ensure `enable_luau_watch` is enabled in `<vise-root>/vise.ini` (it defaults to `true`, and `scripts_dir` defaults to `scripts`):
 
 ```ini
@@ -230,7 +235,7 @@ When `libvise_core.so` matches the title image and loads `plugins/*.so`, it auto
 - **Live edits:** Save changes to any direct regular `.luau` file in `<vise-root>/scripts/` while `xmem` is running. `libvise-luau.so` polls the directory on the host tick and commits changes once two consecutive snapshots (250 ms apart) match.
 - **Fault tolerance:** Syntax errors, init errors, and execution/memory budget violations reject the edit and keep the previous working VM running.
 - **Linux input API:** `vise.input.is_key_down(vk)` safely returns `false` on Linux without linking X11 or Win32 libraries. Use `vise.on_tick`, `WAIT(ms)`, `vise.log`, `vise.joaat`, `vise.native.call`, and `vise.native.interface_call` identically to Windows.
-- **Directory constraints:** `<vise-root>/scripts` must be a regular directory (not a symlink) containing direct regular `.luau` files (up to 8 scripts, 256 KiB each).
+- **Directory constraints:** `<vise-root>/scripts` must be a regular directory (not a symlink) containing direct regular `.luau` files (32 scripts by default, 256 KiB each).
 
 ---
 
@@ -264,10 +269,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 }
 ```
 
-Compile as a standard position-independent shared object:
+From a source checkout with the SDK headers, compile a position-independent shared object into the runner's plugin directory.
 
 ```bash
-g++ -std=c++20 -O2 -shared -fPIC -I sdk/include my_plugin.cpp -o plugins/my_plugin.so
+g++ -std=c++20 -O2 -shared -fPIC -I sdk/include my_plugin.cpp -o "$runner_dir/plugins/my_plugin.so"
 ```
 
 ---
@@ -281,6 +286,6 @@ g++ -std=c++20 -O2 -shared -fPIC -I sdk/include my_plugin.cpp -o plugins/my_plug
 - **Native calls return `unavailable` (`VISE_ERR_UNAVAILABLE`):**
   Native calls must execute on the title's script thread (inside your tick callback when the `0x03DE2550` detour is active). If your runner emulates Xbox TLS without setting `%gs` via `arch_prctl(ARCH_SET_GS)`, test with `VISE_LINUX_SKIP_TLS_CHECK=1`.
 - **Plugin crashes or quarantines in `vise.log`:**
-  Look for `plugin init faulted:` / `plugin tick faulted:` lines containing the `dladdr`-resolved `module+0xRVA` and faulting `ip=0x...` address (mapped from `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`). You can symbolize the RVA with `addr2line -e plugins/<name>.so 0x<RVA>` or run `./scripts/vise-manage.sh doctor --target <root> --platform linux` to inspect recent log errors.
+  Look for `plugin init faulted:` / `plugin tick faulted:` lines containing the `dladdr`-resolved `module+0xRVA` and faulting `ip=0x...` address (mapped from `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`). You can symbolize the RVA with `addr2line -e "$runner_dir/plugins/my_plugin.so" 0x12A0` (substitute the logged module and RVA) or run `bash "$bundle/tools/vise-manage.sh" doctor --target "$runner_dir" --platform linux` to inspect recent log errors.
 - **Child processes spawned by wrapper scripts:**
   If you invoke `xmem` through a shell script, apply `LD_PRELOAD` directly on the `exec ./xmem` command rather than exporting it globally so intermediate utilities (`bash`, `python`, etc.) do not load `libvise_core.so`.

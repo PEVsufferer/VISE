@@ -18,6 +18,7 @@ an unregistered object and no draw.
 | `phone.app_poll` | implemented | Consumes pending launches for a registered home tile. |
 | `phone.app_add(..., stock_id)` | implemented | Clone tile: opens a stock app, named with the mod's label. |
 | `phone.app_lock` | implemented | The game's "not available" line in the pill. |
+| `phone.label_watch` / `label_show` / `label_rows` | implemented | Other words in a stock screen's data-bound texts, rows a save lacks on the Settings screen. |
 | `phone.reminder_add` | NOT_SUPPORTED | reminder item `0x3233D6B0` in the home object's list `+0x30` |
 | `phone.message_send` | NOT_SUPPORTED | WhatUp `0xCBA665B2` conversation `0xE6AAEE78` and its message list |
 | `phone.feed_post` | NOT_SUPPORTED | social app `0x09D28E26` / post `0x94B462FC` list |
@@ -136,6 +137,30 @@ the phone's own fill window**.
   gets what the phone script writes for a stock app it locks: `+0x44` `0x29A913F4` (the lock line,
   "not available"), `+0x48` `0xFF4552BE`, `+0x98` 0. Taken at the next focus. Launches are still
   reported; refusing them is the caller's.
+- **Live words on a stock screen.** A screen reads its words once, when it builds. `phone.label_watch(hash)`
+  records the field the script writes that label hash to (at the notified field or 2/4 bytes after it);
+  `phone.label_show(hash, other)` writes another label hash there and notifies, so the UI looks the text up
+  again; `label_show(hash, hash)` restores. It writes only while the field still holds the watched hash or the
+  one shown last (else `UNAVAILABLE` and the field is forgotten); the fields are forgotten when the home
+  unregisters or another home registers. Only data-bound texts can change this way, not a layout's own texts.
+  Writes run only on the game's script thread (`UNAVAILABLE` from a render callback). The core counts a watch's
+  holders: each script holds a label once, `label_watch(hash, false)` and the script's unload let go of it, and
+  the watch ends with its last holder (so a reloaded script that took it before the old one unloads keeps it).
+  `label_watch(hash, false)` always lets go of the script's hold; `false, "unavailable"` (off the script thread)
+  or `false, "internal"` then only say that rows forced for that label were not put back, which the phone script
+  does itself when it builds the screen again. While no app of yours has the focus, the home's pill fields are
+  found like any other field.
+- **Rows a save lacks.** The Settings screen shows its plug-in section and its two plug-in rows only once the
+  player has those plug-ins (gamemodes `func_8bd45` sets the bools `+0x48` `_showPluginSection`, `+0x49`
+  `_plugin1Visible`, `+0x4A` `_plugin2Visible` of its data object; the first row's label is at `+0x50`; layout
+  `phone/app_settings/screens/app_settings_main` in `data/ui/ui_content`). `phone.label_rows(hash, on)` with the
+  watched label of the first row sets the two bytes 8 and 7 bytes before the label to 1 (section and first row;
+  the byte 6 before it would show the second row) and notifies (at once if the field is known, else when the
+  screen builds), keeps the script's own values (0 or 1) when it writes them again, and puts them back on `false`
+  or when the watch ends. It forces only while the label still sits there and both bytes read 0 or 1 (else
+  `not_supported`; a repeat request keeps the rows already forced; a failed write or notify is `internal`). One label
+  at a time: turning rows on for another label puts the first one's back. Use it only while a screen of yours is
+  up.
 - **Crash risk.** This is the first core path that writes the title's script heap. It is not run in
   game. Every write is gated by the home class/name, the wrapper and item class type hashes, list
   bounds and null checks, and the whole fill runs under the fault guard; one fault turns the phone
