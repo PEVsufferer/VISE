@@ -66,6 +66,7 @@ VISE_BUILTIN_NATIVE_NAMES: frozenset[str] = frozenset(
         "VISE::_SET_INTERACTION_PROMPT_TEXT",
         "VISE::_SET_TEXT_LABEL",
         "VISE::_CLEAR_TEXT_LABEL",
+        "VISE::_GET_TEXT_LABEL",
         "VISE::_ADD_TEXT_MESSAGE",
         "VISE::_LOAD_OUTFIT_COLLECTION",
         "VISE::_CREATE_VEHICLE",

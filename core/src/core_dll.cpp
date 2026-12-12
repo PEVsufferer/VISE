@@ -969,6 +969,10 @@ std::string offer_text_labels(const vise::core::TextLabelsHook& hook,
         state.game = {};
         return "it could not be registered";
     }
+    if (!registry.contains(vise::core::text_label_get_native_hash))
+        (void)registry.register_native(vise::core::text_label_get_native_hash,
+                                       &vise::core::text_label_get_native, &state,
+                                       vise::core::text_label_get_native_name);
     return {};
 }
 
