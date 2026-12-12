@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
+import importlib.util
 import io
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -15,12 +17,13 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 from typing import Iterable, List, Tuple
-from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CLI_PATH = SCRIPT_DIR / "vise-manage.py"
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
 
 
 def build_minimal_pe64(exports: Iterable[str]) -> bytes:
@@ -274,6 +277,12 @@ class ViseManageTests(unittest.TestCase):
             prefix + "scripts/heartbeat.luau": b"vise.log('hb')\n",
             prefix + "vise.ini": b"[vise]\ntick_hz = 60\nenable_luau_watch = true\n",
         }
+        files[prefix + "scripts/lib/ui_kit_atlas.png"] = b"atlas"
+        files[prefix + "scripts/examples/ui_kit_examples/banner.png"] = b"banner"
+        files[prefix + "scripts/personal.png"] = b"not a bundled UI asset"
+        files[prefix + "SHA256SUMS.txt"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name[len(prefix):]}\n" for name, data in files.items()
+        ).encode()
         with tarfile.open(tar_path, "w:gz") as tf:
             for name, payload in files.items():
                 ti = tarfile.TarInfo(name=name)
@@ -398,6 +407,13 @@ class ViseManageTests(unittest.TestCase):
             self.assertTrue((target / "profiles" / "1.0.2.1.json").is_file())
             self.assertTrue((target / "scripts" / "heartbeat.luau").is_file())
             self.assertIn("enable_overlay = false", (target / "vise.ini").read_text(encoding="utf-8"))
+
+            self.assertIn("Verified 9 bundle SHA-256 checksums", res.stdout)
+            self.assertEqual((target / "scripts/lib/ui_kit_atlas.png").read_bytes(), b"atlas")
+            self.assertEqual((target / "scripts/examples/ui_kit_examples/banner.png").read_bytes(), b"banner")
+            self.assertFalse((target / "scripts/personal.png").exists())
+            if os.name != "nt":
+                self.assertTrue(os.access(target / "libvise_core.so", os.X_OK))
 
             # Also verify directory bundle install
             dir_bundle = root / "dir_bundle"
@@ -1010,6 +1026,82 @@ class ViseManageTests(unittest.TestCase):
             res_plain = run_cli("doctor", "--target", str(missing_dir))
             self.assertEqual(res_plain.returncode, 2)
             self.assertIn("Error:", res_plain.stderr)
+
+    def test_doctor_rejects_empty_partial_or_ambiguous_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            path = target / ".vise-manage-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            files = manifest["files"]
+            core = next(row for row in files if row["path"] == "vise_core.dll")
+            for change in (
+                {"files": []},
+                {"files": [core, None]},
+                {"files": [*files, dict(core, path="VISE_CORE.DLL")]},
+                {"files": [dict(core, sha256="short")]},
+                {"files": [row for row in files if row != core]},
+                {"platform": "linux"},
+                {"schema": "unknown"},
+            ):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**manifest, **change}), encoding="utf-8")
+                    result = run_cli("doctor", "--target", str(target), "--json")
+                    report = json.loads(result.stdout)
+                    integrity = [c["status"] for c in report["checks"] if c["id"] == "manifest.integrity"]
+                    self.assertEqual(integrity, ["warn"])
+                    self.assertTrue(report["manifest"]["error"])
+
+    def test_cli_recognizes_one_click_install_and_preserves_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            cli = target / ".vise-manage-manifest.json"
+            record = json.loads(cli.read_text(encoding="utf-8"))
+            hashes = {row["path"]: row["sha256"] for row in record["files"]}
+            tool = target / "tools/vise-manage.py"
+            tool.parent.mkdir()
+            tool.write_bytes(b"# bundled tool")
+            hashes["tools/vise-manage.py"] = hashlib.sha256(tool.read_bytes()).hexdigest()
+            one_click = target / ".vise-install-manifest.json"
+            one_click.write_text(json.dumps({
+                "schema": "vise.installer_manifest.v1", "installed_files": list(hashes),
+                "file_hashes": hashes,
+            }), encoding="utf-8")
+            cli.unlink()
+            script = target / "scripts/trainer.luau"
+            script.write_bytes(b"-- personal edit")
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertEqual(report["manifest"]["checked"], len(hashes))
+            self.assertEqual(report["manifest"]["modified"], ["scripts/trainer.luau"])
+            self._install_version(root, target, "2")
+            self.assertEqual(script.read_bytes(), b"-- personal edit")
+            self.assertEqual((target / "scripts/lib/util.luau").read_bytes(), b"-- util 2\n")
+            self.assertFalse(list(target.rglob("*.pre-vise.bak")))
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertEqual(report["manifest"]["modified"], ["scripts/trainer.luau"])
+
+    def test_partial_manifest_still_protects_known_script_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            path = target / ".vise-manage-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["files"].append(None)
+            script = target / "scripts/trainer.luau"
+            script.write_bytes(b"-- local edit")
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertIn("scripts/trainer.luau", report["manifest"]["modified"])
+            self.assertTrue(report["manifest"]["error"])
+            row = next(r for r in manifest["files"] if r and r["path"] == "scripts/trainer.luau")
+            row["path"] = "scripts/Trainer.luau"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            self._install_version(root, target, "2")
+            self.assertEqual(script.read_bytes(), b"-- local edit")
 
     def test_doctor_manifest_sha256_and_scripts_directory_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2045,7 +2137,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2133,7 +2225,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_doctor_plugin_conflicts_broken_symlinks_and_zero_byte_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2229,9 +2321,64 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(len(layout["basename_conflicts"]), 2 if case_sensitive_fs else 1)
             self.assertEqual(len(layout["enabled_disabled_conflicts"]), 1)
 
-    def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
+    def test_doctor_traces_nested_require_failures_and_ignores_literal_examples(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            target = root / "runner"
+            self.assertEqual(run_cli("install", "--target", str(target), "--bundle", str(bundle)).returncode, 0)
+            scripts = target / "scripts"
+            lib = scripts / "lib"
+            (lib / "nested").mkdir(parents=True, exist_ok=True)
+            (scripts / "consumer.luau").write_text(
+                """local title = 'require("fake")'
+local example = [=[require("example")]=]
+local description = `require("description")`
+obj:require("method")
+local api = require( --[[ shared API ]] "api")
+""", encoding="utf-8")
+            (lib / "api.luau").write_text("return require 'nested/item'", encoding="utf-8")
+            leaf = lib / "nested/item.luau"
+            leaf.write_text("-- hello\nreturn require('absent')", encoding="utf-8")
+
+            def diagnose():
+                result = run_cli("doctor", "--target", str(target), "--json")
+                report = json.loads(result.stdout)
+                entry = next(s for s in report["scripts"] if s["name"] == "consumer.luau")
+                return result.returncode, entry["broken_requires"], report["checks"]
+
+            rc, errors, checks = diagnose()
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0]["target"], "absent")
+            self.assertEqual(errors[0]["line"], 2)
+            self.assertEqual(errors[0]["chain"], ["api", "nested/item"])
+            check = next(c for c in checks if c["id"] == "script.consumer.luau.require")
+            self.assertIn("lib/nested/item.luau", check["message"])
+            leaf.write_text("return require('api')", encoding="utf-8")
+            rc, errors, _ = diagnose()
+            self.assertEqual(rc, 1)
+            self.assertIn("circular", errors[0]["reason"])
+            leaf.write_text("return {}", encoding="utf-8")
+            rc, errors, _ = diagnose()
+            self.assertEqual((rc, errors), (0, []))
+
+            # api and nested/item consume two of the sixteen nesting slots.
+            leaf.write_text("return require('m1')", encoding="utf-8")
+            for idx in range(1, 16):
+                (lib / f"m{idx}.luau").write_text(
+                    f"return require('m{idx + 1}')" if idx < 15 else "return {}", encoding="utf-8")
+            rc, errors, _ = diagnose()
+            self.assertEqual(rc, 1)
+            self.assertEqual(errors[0]["target"], "m15")
+            self.assertIn("16", errors[0]["reason"])
+            (lib / "m14.luau").write_text("return {}", encoding="utf-8")
+            self.assertEqual(diagnose()[:2], (0, []))
+
+    def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2653,7 +2800,7 @@ class ViseManageTests(unittest.TestCase):
 
     def test_install_force_config_backs_up_a_changed_vise_ini(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             win_zip = root / "win.zip"
             self._create_windows_bundle_zip(win_zip)
             target = root / "runner"
@@ -2844,6 +2991,46 @@ class ViseManageTests(unittest.TestCase):
                     f"-- trainer {version}\n".encode(),
                 )
 
+    def test_install_preserves_local_plugin_and_core_builds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            plugins = target / "plugins"
+            plugins.mkdir(parents=True)
+            plugin = plugins / "vise-menu.asi"
+            plugin.write_bytes(b"manual plugin")
+            self._install_version(root, target, "1", "--dry-run")
+            self.assertEqual(list(plugins.iterdir()), [plugin])
+            self._install_version(root, target, "1")
+            backup = plugins / "vise-menu.asi.pre-vise.bak"
+            self.assertEqual(backup.read_bytes(), b"manual plugin")
+            self._install_version(root, target, "2")
+            self.assertFalse((plugins / "vise-menu.asi.pre-vise.bak-2").exists())
+            plugin.write_bytes(b"local rebuild")
+            (target / "vise_core.dll").write_bytes(b"rebuilt core")
+            self._install_version(root, target, "3")
+            self.assertEqual(backup.read_bytes(), b"manual plugin")
+            self.assertEqual((plugins / "vise-menu.asi.pre-vise.bak-2").read_bytes(), b"local rebuild")
+            self.assertEqual((target / "vise_core.dll.pre-vise.bak").read_bytes(), b"rebuilt core")
+            self.assertIn(b"v3", plugin.read_bytes())
+
+    def test_install_backs_up_disabled_linux_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "bundle.tar.gz"
+            self._create_linux_bundle_tar(archive)
+            target = root / "runner"
+            disabled = target / "plugins/.disabled"
+            disabled.mkdir(parents=True)
+            plugin = disabled / "libvise-luau.so"
+            plugin.write_bytes(b"custom build")
+            result = run_cli("install", "--bundle", str(archive), "--target", str(target),
+                             "--platform", "linux", "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((target / "plugins/libvise-luau.so").exists())
+            self.assertEqual((disabled / "libvise-luau.so.pre-vise.bak").read_bytes(), b"custom build")
+            self.assertTrue(plugin.read_bytes().startswith(b"\x7fELF"))
+
     def test_install_backs_up_a_differing_script_it_has_no_record_of(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2876,39 +3063,6 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual((target / "xinput1_4.dll.pre-vise.bak").read_bytes(), b"FIRST-FOREIGN")
             self.assertEqual((target / "xinput1_4.dll.pre-vise.bak-2").read_bytes(), b"SECOND-FOREIGN")
 
-    def test_install_that_fails_midway_still_records_what_it_wrote(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "runner"
-            self._install_version(root, target, "1")
-            real_write = mod._atomic_write
-
-            def fail_on_trainer(dest, data):
-                if dest.name == "trainer.luau":
-                    raise PermissionError(13, "Access is denied", str(dest))
-                real_write(dest, data)
-
-            bundle = root / "bundle-2.zip"
-            with zipfile.ZipFile(bundle, "w") as zf:
-                zf.writestr("vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
-                zf.writestr("scripts/lib/util.luau", "-- util 2\n")
-                zf.writestr("scripts/trainer.luau", "-- trainer 2\n")
-            argv = ["install", "--target", str(target), "--bundle", str(bundle), "--platform", "windows"]
-            err = io.StringIO()
-            with patch.object(mod, "_atomic_write", fail_on_trainer), contextlib.redirect_stderr(err):
-                self.assertNotEqual(mod.main(argv), 0)
-            self.assertIn("retry", err.getvalue())
-            self.assertEqual((target / "scripts" / "lib" / "util.luau").read_bytes(), b"-- util 2\n")
-
-            self._install_version(root, target, "3")
-            self.assertEqual((target / "scripts" / "lib" / "util.luau").read_bytes(), b"-- util 3\n")
-
     @unittest.skipUnless(os.name == "nt", "only Windows locks a file another process holds open")
     def test_install_changes_nothing_when_a_target_is_locked(self) -> None:
         import ctypes
@@ -2934,12 +3088,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual({p: p.read_bytes() for p in target.rglob("*") if p.is_file()}, before)
 
     def test_install_without_a_bundle_lists_the_folders_searched(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
+        mod = self._load_manager()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / "profiles").mkdir()
@@ -2950,15 +3099,236 @@ class ViseManageTests(unittest.TestCase):
             self.assertIn(str((repo / "build").resolve()), str(caught.exception))
             self.assertIn("--bundle", str(caught.exception))
 
-    def test_atomic_write_keeps_the_old_file_when_replacing_fails(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("vise_manage_mod", str(CLI_PATH))
+    def _load_manager(self):
+        spec = importlib.util.spec_from_file_location("vise_manage_test", str(CLI_PATH))
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
-        sys.modules["vise_manage_mod"] = mod
-        spec.loader.exec_module(mod)
+        with patch.dict(sys.modules, {spec.name: mod}):
+            spec.loader.exec_module(mod)
+        return mod
 
+    @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Windows runner packager needs PowerShell")
+    def test_packaged_windows_examples_keep_their_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (
+                "core/Release/vise_core.dll", "adapters/xinput1_4/Release/xinput1_4.dll",
+                "plugins/hello-asi/Release/hello.asi", "plugins/luau/Release/vise-luau.asi",
+                "plugins/vise-menu/Release/vise-menu.asi", "plugins/vise-mnk/Release/vise-mnk.asi",
+                "plugins/vise-vfs/Release/vise-vfs.asi",
+            ):
+                binary = root / name
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+
+            package = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT_DIR / "package-runner-bundle.ps1"),
+                 "-BuildDir", str(root), "-OutDir", str(root / "dist"), "-Config", "Release"],
+                capture_output=True, text=True, errors="replace", timeout=120,
+            )
+            self.assertEqual(package.returncode, 0, package.stdout + package.stderr)
+            archive, = (root / "dist").glob("*.zip")
+            target = root / "runner"
+            install = run_cli("install", "--bundle", str(archive), "--target", str(target), "--json")
+            self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+            with zipfile.ZipFile(archive) as bundle:
+                extracted = root / "extracted"
+                bundle.extractall(extracted)
+                payloads = [e for e in bundle.infolist() if not e.is_dir()]
+                self.assertEqual(json.loads(install.stdout)["verified_checksums"], len(payloads) - 1)
+            cli, = extracted.rglob("vise-manage.py")
+            release = cli.parent.parent
+            self.assertTrue((release / "tools/ragetools-pr-patches.json").is_file())
+            for args in (
+                ["validate", "scripts/lib/math_helpers.luau", "--strict", "--check"],
+                ["install", "--target", str(root / "second"), "--dry-run", "--json"],
+            ):
+                proc = subprocess.run([sys.executable, str(cli), *args], cwd=release,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["verified_checksums"], len(payloads) - 1)
+            lookup = subprocess.run(
+                [sys.executable, str(cli), "lookup", "PLAYER_PED_ID", "--kind", "native", "--json"],
+                cwd=release, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(lookup.returncode, 0, lookup.stdout + lookup.stderr)
+            self.assertIn("tools/ragetools-pr-patches.json", lookup.stdout)
+            (release / "tools/validate-luau-scripts.py").write_bytes(b"changed")
+            damaged = subprocess.run(
+                [sys.executable, str(cli), "install", "--target", str(root / "second"), "--json"],
+                cwd=root, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(damaged.returncode, 2)
+            self.assertIn("SHA-256 mismatch", damaged.stdout)
+            self.assertFalse((root / "second").exists())
+            for asset in ("lib/ui_kit_atlas.png", "examples/ui_kit_examples/banner.png",
+                          "examples/game_ui_quadrants.png", "examples/game_ui_demo/icon.png",
+                          "examples/game_ui_demo/wallpaper.png", "examples/game_ui_demo/wallpaper_blurred.png",
+                          "examples/game_ui_demo/click.wav"):
+                with self.subTest(asset=asset):
+                    self.assertEqual((target / "scripts" / asset).read_bytes(), (SCRIPT_DIR / asset).read_bytes())
+
+    def test_install_checks_raw_bundle_before_planning_or_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            bundle = root / "bundle.zip"
+            files = {"vise_core.dll": build_minimal_pe64(["vise_core_bootstrap"]),
+                     "vise.ini": b"enable_overlay = true\n", "scripts/my mod.luau": b"-- test"}
+            lines = [f"{hashlib.sha256(data).hexdigest().upper()}  {name}\r\n"
+                     for name, data in files.items()]
+            good = "".join(lines)
+            for checksums in ("", good + lines[0], good + "../oops", good.replace("vise.ini", "gone"),
+                              good.replace("vise.ini", "../vise.ini"), good[:-len(lines[-1])],
+                              "0" * 64 + good[64:], good):
+                with self.subTest(checksums=checksums):
+                    with zipfile.ZipFile(bundle, "w") as archive:
+                        for name, data in files.items():
+                            archive.writestr("release/" + name, data)
+                        archive.writestr("release/SHA256SUMS.txt", checksums)
+                    for flags in (["--dry-run"], []):
+                        result = run_cli("install", "--bundle", str(bundle), "--target", str(target),
+                                         "--json", *flags)
+                        report = json.loads(result.stdout)
+                        if checksums == good:
+                            self.assertEqual(result.returncode, 0, report)
+                            self.assertEqual(report["verified_checksums"], 3)
+                        else:
+                            self.assertEqual(result.returncode, 2, report)
+                            self.assertIn("SHA256SUMS.txt", report["error"])
+                        if flags or checksums != good:
+                            self.assertFalse(target.exists())
+            self.assertIn("enable_overlay = false", (target / "vise.ini").read_text())
+
+    def test_install_rejects_directory_conflicts_during_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            target.mkdir()
+            (target / "profiles").write_bytes(b"personal")
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            for flags in (["--dry-run"], []):
+                result = run_cli("install", "--bundle", str(bundle), "--target", str(target),
+                                 "--json", *flags)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("profiles", json.loads(result.stdout)["error"])
+                self.assertEqual(list(target.iterdir()), [target / "profiles"])
+                self.assertEqual((target / "profiles").read_bytes(), b"personal")
+
+    def test_install_aborts_before_writes_when_binary_backup_is_incomplete(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            (target / "plugins").mkdir(parents=True)
+            source = target / "plugins/vise-menu.asi"
+            source.write_bytes(b"custom build")
+            self._install_version(root, target, "1", "--dry-run")
+            args = mod.build_parser().parse_args(["install", "--target", str(target),
+                                                  "--bundle", str(root / "bundle-1.zip")])
+            with patch.object(mod.shutil, "copyfileobj", lambda src, dst: dst.write(src.read(2))):
+                with self.assertRaisesRegex(mod.CliError, "changed while backing up"):
+                    mod.cmd_install(args)
+            self.assertEqual(source.read_bytes(), b"custom build")
+            self.assertFalse((target / "vise_core.dll").exists())
+            self.assertFalse((target / mod.MANIFEST_FILE_NAME).exists())
+
+    def test_install_rolls_back_updates_and_creations_on_manifest_failure(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            self._install_version(root, target, "2", "--dry-run")
+            (target / "scripts/trainer.luau").unlink()
+
+            def inventory():
+                return {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+            before = inventory()
+            replace = os.replace
+            def locked(src, dst):
+                if dst.name == mod.MANIFEST_FILE_NAME:
+                    self.assertNotEqual(before, inventory())
+                    raise PermissionError("locked manifest")
+                replace(src, dst)
+
+            args = mod.build_parser().parse_args(["install", "--target", str(target),
+                                                  "--bundle", str(root / "bundle-2.zip")])
+            with patch.object(mod.os, "replace", locked):
+                with self.assertRaisesRegex(mod.CliError, "locked manifest"):
+                    mod.cmd_install(args)
+            self.assertEqual(inventory(), before)
+
+    def test_ctrl_c_between_replace_and_journal_restores_originals(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = root / "existing", root / "new"
+            old.write_bytes(b"old")
+            replace = os.replace
+            original_handler = signal.getsignal(signal.SIGINT)
+
+            def interrupt_after_replace(src, dst):
+                replace(src, dst)
+                if dst == new:
+                    # Invoke the installed handler directly, without signaling the test runner.
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+            with patch.object(mod.os, "replace", interrupt_after_replace):
+                with self.assertRaisesRegex(mod.CliError, "cancelled by user"):
+                    mod._apply_install(root, [(old, b"upgrade", False), (new, b"new", False)])
+            self.assertIs(signal.getsignal(signal.SIGINT), original_handler)
+            self.assertEqual(list(root.iterdir()), [old])
+            self.assertEqual(old.read_bytes(), b"old")
+
+    def test_install_incomplete_rollback_retains_original(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "existing"
+            dest.write_bytes(b"original")
+            replace = os.replace
+            def locked(src, dst):
+                if dst != dest or src.name.startswith(".vise-old-"):
+                    raise PermissionError("locked")
+                replace(src, dst)
+
+            with patch.object(mod.os, "replace", locked):
+                with self.assertRaisesRegex(mod.CliError, "Rollback incomplete") as failure:
+                    mod._apply_install(root, [(dest, b"upgrade", False), (root / "last", b"", False)])
+            recovery, = root.glob(".vise-old-*")
+            self.assertIn(str(recovery), str(failure.exception))
+            self.assertEqual(recovery.read_bytes(), b"original")
+
+    def test_install_and_doctor_respect_disabled_proxy_and_mods(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runner"
+            self._install_version(root, target, "1")
+            proxy = target / "xinput1_4.dll"
+            off = proxy.rename(target / "xinput1_4.dll.off")
+            os.utime(off, (1000000000, 1000000000))
+            for rel in ("plugins/vise-menu.asi", "scripts/trainer.luau"):
+                path = target / rel
+                disabled = path.parent / ".disabled"
+                disabled.mkdir()
+                path.rename(disabled / path.name)
+            self._install_version(root, target, "2")
+            self.assertFalse(proxy.exists())
+            self.assertEqual(off.stat().st_mtime, 1000000000)
+            report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
+            self.assertEqual(report["manifest"]["missing"], [])
+            self.assertEqual(report["manifest"]["modified"], [])
+            off.write_bytes(b"changed")
+            self._install_version(root, target, "3")
+            self.assertFalse(proxy.exists())
+            self.assertEqual((target / "xinput1_4.dll.off.pre-vise.bak").read_bytes(), b"changed")
+            self.assertEqual(off.read_bytes(), build_minimal_pe64(["XInputGetState"]))
+
+    def test_atomic_write_keeps_the_old_file_when_replacing_fails(self) -> None:
+        mod = self._load_manager()
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "vise_core.dll"
             dest.write_bytes(b"OLD")

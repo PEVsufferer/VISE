@@ -120,6 +120,7 @@ enum class NativeSlotType : uint8_t {
     handle,
     vec3,
     buffer,
+    script_struct,
     string,
 };
 
@@ -188,6 +189,12 @@ inline bool parse_slot_type(std::string_view token, NativeSlotType& out, std::si
     }
     if (token == "buf" || token == "buffer") {
         out = NativeSlotType::buffer;
+        out_slots = 1u;
+        out_lua_values = 1u;
+        return true;
+    }
+    if (token == "sbuf") {
+        out = NativeSlotType::script_struct;
         out_slots = 1u;
         out_lua_values = 1u;
         return true;
@@ -265,7 +272,7 @@ inline bool parse_signature(std::string_view sig,
         return false;
     }
     for (std::size_t i = 0; i < out.ret_type_count; ++i) {
-        if (out.rets[i] == NativeSlotType::buffer) {
+        if (out.rets[i] == NativeSlotType::buffer || out.rets[i] == NativeSlotType::script_struct) {
             err_msg = "buf is only allowed as a native argument";
             return false;
         }

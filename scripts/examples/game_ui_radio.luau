@@ -46,7 +46,7 @@ vise.on_tick(function(_dt)
         return
     end
 
-    local picture, picture_err = vise.gameui.picture_load("game_ui_quadrants.png",
+    local picture, picture_err = vise.gameui.picture_load("examples/game_ui_quadrants.png",
         "vise_radio_tile")
     if type(picture) == "string" then
         picture_key = picture

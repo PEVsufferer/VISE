@@ -8,6 +8,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace vise::luau {
 
@@ -24,7 +25,8 @@ public:
     const std::filesystem::path& directory() const noexcept { return directory_; }
     std::size_t max_scripts() const noexcept { return max_scripts_; }
     std::size_t max_source_bytes() const noexcept { return max_source_bytes_; }
-    const Sources* poll(double seconds);
+    // Module consumers also need stable polls when no entry script changed.
+    const Sources* poll(double seconds, bool include_unchanged = false);
     // The `.luau` files of the snapshot poll() last returned that are over max_source_bytes.
     // They are not in its Sources; a change to this set alone also makes a new snapshot.
     const Names& oversized() const noexcept;
@@ -50,6 +52,7 @@ private:
     std::size_t max_scripts_ = default_max_scripts;
     std::size_t max_source_bytes_ = default_max_source_bytes;
     std::optional<Snapshot> observed_;
+    std::vector<char> read_buffer_;
     double until_poll_ = 0;
     bool pending_ = false;
     Unavailable unavailable_ = Unavailable::no;

@@ -374,6 +374,9 @@ says where each one is.
   icons, the lock, the selected row, the page backgrounds) are the game's own
   textures, which the kit asks the game to load with
   `vise.gameui.texture_set` and gives back 10 s after it stops drawing them.
+  A temporarily unavailable release retries once a second. If the host replaces
+  its GameUI bridge, the kit clears its cached pictures, fonts and texture sets
+  and chooses a drawing backend again on the next frame.
   Until then, and wherever VISE can't reach them, the kit draws with its own
   atlas and stand-ins, and logs once why. Nothing from the game is ever
   written to disk or shipped.

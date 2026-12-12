@@ -44,8 +44,26 @@ local states: any = setmetatable({}, { __mode = "k" })
 
 local function state_for(g: NativeTable): any
     local state = states[g]
-    if state == nil then
-        state = { groups = {}, pages = {}, next_id = 0, settings_rows = {}, settings_sections = {} }
+    local generation = if type(g.generation) == "function" then g.generation() else 0
+    if state == nil or state.generation ~= generation then
+        -- A fresh host can reuse native IDs. Never close or poll its objects
+        -- through handles from the previous host, even after a quick rebind.
+        local next_id = 0
+        if state ~= nil then
+            next_id = state.next_id
+            for _, choice in pairs(state.choices) do
+                if choice.timer then
+                    vise.timer.cancel(choice.timer)
+                end
+            end
+            for _, entry in ipairs(state.groups) do
+                entry.closed = true
+            end
+        end
+        state = {
+            groups = {}, pages = {}, choices = {}, next_id = next_id, generation = generation, apps = {}, contacts = {},
+            pause_rows = {}, stations = {}, settings_rows = {}, settings_sections = {},
+        }
         states[g] = state
     end
     return state
@@ -186,96 +204,111 @@ local function build(g: NativeTable): any
     -- Tells the facade this provider is the native map (no hint kind); a plain
     -- future provider table is not marked and keeps the whole notice contract.
     local provider: any = { __native_adapter = true }
+    local function phone_app_events_ready(status: any): boolean
+        return type(g.phone.app_poll) == "function" and type(status) == "string" and
+            string.find(status, "phone_app_events=ready", 1, true) ~= nil
+    end
 
     local function close_group(entry: any): (boolean, string?)
         if entry.closed then
             return false, "the group is gone"
         end
-        entry.closed = true
+        entry.closing = true
         local ok, err = call(g.group_close, entry.id)
-        if ok == false then
+        entry.closed = ok == true or err == "not_found"
+        if ok ~= true then
             return false, err or "the native bridge refused the close"
         end
         return true, nil
-    end
-
-    function provider.notice(kind: string, title: string?, body: string?, opts: any): (any, any)
-        if kind == "hint" then
-            return false, "native notices have no hint; the facade hint box stays Luau"
-        end
-        if not NOTICE_KINDS[kind] then
-            return false, string.format("unknown notice kind %q", tostring(kind))
-        end
-        if opts ~= nil and type(opts) ~= "table" then
-            return false, "opts is not a table"
-        end
-        -- opts.category is ignored: the native record picks its own category.
-        local key, why = picture_key(g, if opts ~= nil then opts.picture else nil)
-        if why ~= nil then
-            return false, why
-        end
-        local answers, awhy = answer_texts(if opts ~= nil then opts.answers else nil)
-        if awhy ~= nil then
-            return false, awhy
-        end
-        local seconds = if opts ~= nil then opts.seconds else nil
-        local sec_ok, sec_err = valid_seconds(seconds)
-        if not sec_ok then
-            return false, sec_err
-        end
-        local id, err = call(g.notice, kind, title or "", body or "", key, seconds, answers)
-        if id == false or id == nil then
-            return false, err or "the native bridge refused the notice"
-        end
-        if type(id) ~= "number" then
-            return false, "the native bridge returned no notice id"
-        end
-        return id, nil
-    end
-
-    function provider.hud_show(kind: string, title: string?, body: string?, opts: any): (any, any)
-        local native_type = HUD_TYPES[kind]
-        if native_type == nil then
-            if kind == "hint" then
-                return false, "native HUDs have no hint; the facade hint box stays Luau"
-            end
-            return false, string.format("unknown HUD kind %q", tostring(kind))
-        end
-        if opts ~= nil and type(opts) ~= "table" then
-            return false, "opts is not a table"
-        end
-        local key, why = picture_key(g, if opts ~= nil then opts.picture else nil)
-        if why ~= nil then
-            return false, why
-        end
-        local answers, awhy = answer_texts(if opts ~= nil then opts.answers else nil)
-        if awhy ~= nil then
-            return false, awhy
-        end
-        local seconds = if opts ~= nil then opts.seconds else nil
-        local sec_ok, sec_err = valid_seconds(seconds)
-        if not sec_ok then
-            return false, sec_err
-        end
-        local id, err = call(g.hud, native_type, title or "", body or "", key, seconds, answers)
-        if id == false or id == nil then
-            return false, err or "the native bridge refused the HUD"
-        end
-        if type(id) ~= "number" then
-            return false, "the native bridge returned no HUD id"
-        end
-        return id, nil
     end
 
     function provider.hud_clear(id: number): (boolean, string?)
         if type(id) ~= "number" then
             return false, "id is not a number"
         end
+        local entry = state.choices[id]
+        if entry then
+            entry.closing = true
+            entry.on_answer = nil
+            if entry.timer then
+                vise.timer.cancel(entry.timer)
+                entry.timer = nil
+            end
+        end
         local ok, err = call(g.cancel, id)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.choices[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the cancel"
         end
         return true, nil
+    end
+
+    local function post(hud: boolean, kind: string, title: string?, body: string?, opts: any): (any, any)
+        if not NOTICE_KINDS[kind] then
+            return false, "unknown native notice kind " .. tostring(kind)
+        end
+        if opts ~= nil and type(opts) ~= "table" then
+            return false, "opts is not a table"
+        end
+        opts = opts or {}
+        local answers, awhy = answer_texts(opts.answers)
+        if awhy ~= nil then
+            return false, awhy
+        end
+        if answers and (kind ~= "choice" or #answers == 0) then
+            return false, "only choice notices accept 1 to 4 answers"
+        end
+        if opts.on_answer ~= nil and (not answers or type(opts.on_answer) ~= "function"
+            or type(g.hud_poll) ~= "function") then
+            return false, "on_answer requires a callback, choice answers and native HUD polling"
+        end
+        local seconds = opts.seconds
+        local sec_ok, sec_err = valid_seconds(seconds)
+        if not sec_ok then
+            return false, sec_err
+        end
+        local key, why = picture_key(g, opts.picture)
+        if why ~= nil then
+            return false, why
+        end
+        -- The title expires the message, but its answer prompts are separate.
+        -- Reserve the timeout before posting so a full timer pool leaks nothing.
+        local entry: any = nil
+        if answers then
+            entry = { on_answer = opts.on_answer, count = #answers }
+            local duration = if seconds and seconds > 0 then seconds else 8
+            local ok, timer = pcall(vise.timer.after, duration * 1000, function()
+                entry.timer = nil
+                entry.closing = true
+            end)
+            if not ok then
+                return false, tostring(timer)
+            end
+            entry.timer = timer
+        end
+        local fn = if hud then g.hud else g.notice
+        local token = if hud then HUD_TYPES[kind] else kind
+        local id, err = call(fn, token, title or "", body or "", key, seconds, answers)
+        if type(id) ~= "number" then
+            if entry then
+                vise.timer.cancel(entry.timer)
+            end
+            return false, err or "the native bridge returned no notice id"
+        end
+        if entry then
+            state.choices[id] = entry
+        end
+        return id, nil
+    end
+
+    function provider.notice(kind: string, title: string?, body: string?, opts: any): (any, any)
+        return post(false, kind, title, body, opts)
+    end
+
+    function provider.hud_show(kind: string, title: string?, body: string?, opts: any): (any, any)
+        return post(true, kind, title, body, opts)
     end
 
     function provider.hud_status(_id: number): (string?, string?)
@@ -326,13 +359,14 @@ local function build(g: NativeTable): any
         local entry: any = { id = id, options = rows, closed = false }
         local handle: any = {}
         function handle.remove(_self: any): (boolean, string?)
+            state_for(g)
             return close_group(entry)
         end
         function handle.set_text(_self: any, _text: string): (boolean, string?)
             return false, "native interaction group text cannot change; remove the group and make a new one"
         end
         function handle.exists(_self: any): boolean
-            return not entry.closed
+            return state_for(g) == state and not entry.closed
         end
         entry.handle = handle
         table.insert(state.groups, entry)
@@ -340,67 +374,145 @@ local function build(g: NativeTable): any
     end
 
     function provider.update()
-        local groups = state.groups
-        local i = 1
-        while i <= #groups do
-            local entry = groups[i]
-            if entry.closed then
-                table.remove(groups, i)
-            else
-                local pressed = call(g.group_poll, entry.id)
-                if type(pressed) == "number" and pressed >= 1 and pressed <= #entry.options then
-                    entry.closed = true
-                    table.remove(groups, i)
-                    local row = entry.options[pressed]
-                    local on_select = if type(row) == "table" then row.on_select else nil
-                    if type(on_select) == "function" then
-                        pcall(on_select, pressed)
+        if state_for(g) ~= state then
+            return
+        end
+        -- Callbacks may close everything or open the next page/group. Take both
+        -- snapshots before dispatch so one press cannot traverse multiple menus.
+        local groups = if #state.groups > 0 then table.clone(state.groups) else nil
+        local pages = if next(state.pages) ~= nil then table.clone(state.pages) else nil
+        if next(state.choices) ~= nil then
+            for id, entry in pairs(table.clone(state.choices)) do
+                if state.choices[id] ~= entry then
+                    continue
+                end
+                if entry.closing then
+                    provider.hud_clear(id)
+                elseif entry.on_answer then
+                    local slot, why = call(g.hud_poll, id)
+                    if type(slot) == "number" and slot >= 1 and slot <= entry.count then
+                        local callback = entry.on_answer
+                        provider.hud_clear(id)
+                        pcall(callback, slot, id)
+                    elseif why == "not_found" then
+                        vise.timer.cancel(entry.timer)
+                        state.choices[id] = nil
                     end
-                else
-                    i += 1
                 end
             end
         end
-        for id, entry in pairs(state.pages) do
-            local slot, why = call(g.page_poll, entry.handle)
-            if type(slot) == "number" and slot >= 1 then
-                state.pages[id] = nil
-                call(g.page_close, entry.handle)
-                if type(entry.on_button) == "function" then
-                    pcall(entry.on_button, slot)
+        if groups then
+            for _, entry in ipairs(groups) do
+                if entry.closing and not entry.closed then
+                    close_group(entry)
+                elseif not entry.closed then
+                    local pressed, why = call(g.group_poll, entry.id)
+                    if type(pressed) == "number" and pressed >= 1 and pressed <= #entry.options then
+                        entry.closed = true -- native poll consumes the group
+                        local row = entry.options[pressed]
+                        local on_select = if type(row) == "table" then row.on_select else nil
+                        if type(on_select) == "function" then
+                            pcall(on_select, pressed)
+                        end
+                    elseif why == "not_found" then
+                        entry.closed = true
+                    end
                 end
-            elseif slot == false and type(why) == "string" and
-                string.find(why, "not_found", 1, true) then
-                -- Only a genuinely missing handle closes; other poll errors
-                -- keep the entry so a later poll can recover and the callback
-                -- stays attached.
-                state.pages[id] = nil
-                call(g.page_close, entry.handle)
+            end
+            for i = #state.groups, 1, -1 do
+                if state.groups[i].closed then
+                    table.remove(state.groups, i)
+                end
+            end
+        end
+        if pages then
+            for id, entry in pairs(pages) do
+                if state.pages[id] ~= entry then
+                    continue
+                end
+                if entry.closing then
+                    provider.page_close(id)
+                    continue
+                end
+                local slot, why = call(g.page_poll, entry.handle)
+                if type(slot) == "number" and slot >= 1 then
+                    local callback = entry.on_button
+                    provider.page_close(id)
+                    if type(callback) == "function" then
+                        pcall(callback, slot)
+                    end
+                elseif why == "not_found" then
+                    -- The title can still own an alert after losing its poll record.
+                    provider.page_close(id)
+                end
+            end
+        end
+        if next(state.apps) ~= nil then
+            for id, entry in pairs(table.clone(state.apps)) do
+                if state.apps[id] == entry and entry.on_open ~= nil then
+                    local opened, err = call(g.phone.app_poll, id)
+                    if opened == id then
+                        pcall(entry.on_open, id)
+                    elseif err == "not_found" then
+                        state.apps[id] = nil
+                    end
+                end
+            end
+        end
+        if next(state.contacts) ~= nil then
+            for id, entry in pairs(table.clone(state.contacts)) do
+                if state.contacts[id] == entry then
+                    local called, err = call(g.phone_contact_poll, id)
+                    if called == id and entry.on_call ~= nil then
+                        pcall(entry.on_call, id)
+                    elseif err == "not_found" then
+                        state.contacts[id] = nil
+                    end
+                end
             end
         end
     end
 
     function provider.close_all()
-        local groups = state.groups
-        for i = #groups, 1, -1 do
-            local entry = groups[i]
+        if state_for(g) ~= state then
+            return
+        end
+        for id in pairs(state.choices) do
+            provider.hud_clear(id)
+        end
+        for i = #state.groups, 1, -1 do
+            local entry = state.groups[i]
             if not entry.closed then
-                entry.closed = true
-                pcall(g.group_close, entry.id)
+                close_group(entry)
+            end
+            if entry.closed then
+                table.remove(state.groups, i)
             end
         end
-        state.groups = {}
-        for id, entry in pairs(state.pages) do
-            state.pages[id] = nil
-            pcall(g.page_close, entry.handle)
+        for id in pairs(state.pages) do
+            provider.page_close(id)
+        end
+        for id, entry in pairs(state.apps) do
+            entry.on_open = nil
+            provider.phone_remove("app", id)
+        end
+        for id, entry in pairs(state.contacts) do
+            entry.on_call = nil
+            provider.phone_remove("contact", id)
+        end
+        -- Keep transient failures for a later close. A removed section also
+        -- retires its rows, even if a separate row removal failed.
+        for id in pairs(state.pause_rows) do
+            provider.pause_remove(id)
+        end
+        for id in pairs(state.stations) do
+            provider.radio_remove_station(id)
         end
         for id in pairs(state.settings_rows) do
-            state.settings_rows[id] = nil
-            pcall(g.settings.row_remove, id)
+            provider.settings_remove(id)
         end
         for id in pairs(state.settings_sections) do
-            state.settings_sections[id] = nil
-            pcall(g.settings.section_remove, id)
+            provider.settings_remove(id)
         end
     end
 
@@ -456,9 +568,13 @@ local function build(g: NativeTable): any
         if entry == nil then
             return false, "the page is gone"
         end
-        state.pages[id] = nil
+        entry.closing = true
+        entry.on_button = nil
         local ok, err = call(g.page_close, entry.handle)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.pages[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the page close"
         end
         return true, nil
@@ -476,23 +592,67 @@ local function build(g: NativeTable): any
             return nil, "label is not a string"
         end
         if opts.on_select ~= nil then
-            return nil, "native phone apps do not report presses"
+            return nil, "use on_open for a phone app"
         end
-        local key, why = picture_key(g, opts.icon)
-        if why ~= nil then
-            if string.find(why, "not installed", 1, true) then
-                -- No picture path in this build: add the app with the stock icon.
-                key = nil
-            else
-                -- A requested icon that failed to load is an error, not a cue
-                -- to silently use the template icon.
-                return nil, why
+        if opts.on_open ~= nil then
+            if type(opts.on_open) ~= "function" then
+                return nil, "on_open is not a function"
+            end
+            if not phone_app_events_ready(call(g.status)) then
+                return nil, "not_supported"
             end
         end
+        local source = opts.icon
+        if opts.icon_path ~= nil then
+            if source ~= nil or opts.icon_key ~= nil or type(opts.icon_path) ~= "string" or
+                opts.icon_path == "" or is_key(opts.icon_path) then
+                return nil, "icon_path requires one image path"
+            end
+            source = opts.icon_path
+        elseif opts.icon_key ~= nil then
+            local key_type = type(opts.icon_key)
+            if source ~= nil or (key_type ~= "string" and key_type ~= "number") or
+                (key_type == "string" and not is_key(opts.icon_key)) then
+                return nil, "icon_key requires one 64-bit picture key"
+            end
+            source = opts.icon_key
+        end
+        local key, why = picture_key(g, source)
+        if why ~= nil then
+            return nil, why
+        end
+        if is_zero_key(key) then
+            return nil, "app needs an icon_path or icon_key"
+        end
         local id, err = call(g.phone.app_add, tostring(name), opts.label, key)
-        if id == false or id == nil then
+        if type(id) ~= "number" then
             return false, err or "the native bridge refused the app"
         end
+        state.apps[id] = { on_open = opts.on_open }
+        return id, nil
+    end
+
+    local contacts_present = type(g.phone_contact_add) == "function"
+        and type(g.phone_contact_remove) == "function" and type(g.phone_contact_poll) == "function"
+
+    function provider.phone_contact(opts: any): (any, any)
+        if not contacts_present then
+            return nil, "native phone contacts are unavailable"
+        end
+        if type(opts) ~= "table" or type(opts.name) ~= "string" then
+            return nil, "contact needs a name"
+        end
+        if opts.subtitle ~= nil and type(opts.subtitle) ~= "string" then
+            return nil, "subtitle is not a string"
+        end
+        if opts.on_call ~= nil and type(opts.on_call) ~= "function" then
+            return nil, "on_call is not a function"
+        end
+        local id, err = call(g.phone_contact_add, opts.name, opts.subtitle, opts.picture, opts.id)
+        if type(id) ~= "number" or id == 0 then
+            return nil, err or "the native bridge refused the contact"
+        end
+        state.contacts[id] = { on_call = opts.on_call }
         return id, nil
     end
 
@@ -601,8 +761,24 @@ local function build(g: NativeTable): any
         end
         if kind == "app" then
             local ok, err = call(g.phone.app_remove, id)
+            if ok == true or err == "not_found" then
+                state.apps[id] = nil
+            end
             if ok == false then
                 return false, err or "the native bridge refused the app removal"
+            end
+            return true, nil
+        end
+        if kind == "contact" then
+            if not contacts_present then
+                return false, "native phone contacts are unavailable"
+            end
+            local ok, err = call(g.phone_contact_remove, id)
+            if ok == true or err == "not_found" then
+                state.contacts[id] = nil
+            end
+            if ok ~= true then
+                return false, err or "the native bridge refused the contact removal"
             end
             return true, nil
         end
@@ -627,6 +803,7 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the pause row"
         end
+        state.pause_rows[id] = true
         return id, nil
     end
 
@@ -635,7 +812,10 @@ local function build(g: NativeTable): any
             return false, "id is not a number"
         end
         local ok, err = call(g.pause.row_remove, id)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.pause_rows[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the row removal"
         end
         return true, nil
@@ -681,7 +861,7 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the Settings row"
         end
-        state.settings_rows[id] = true
+        state.settings_rows[id] = opts.section
         return id, nil
     end
 
@@ -693,12 +873,17 @@ local function build(g: NativeTable): any
         local ok: any, err: any
         if state.settings_sections[id] then
             ok, err = call(g.settings.section_remove, id)
-            if ok ~= false then
+            if ok == true or err == "not_found" then
                 state.settings_sections[id] = nil
+                for row, section in pairs(state.settings_rows) do
+                    if section == id then
+                        state.settings_rows[row] = nil
+                    end
+                end
             end
         elseif state.settings_rows[id] then
             ok, err = call(g.settings.row_remove, id)
-            if ok ~= false then
+            if ok == true or err == "not_found" then
                 state.settings_rows[id] = nil
             end
         else
@@ -727,6 +912,7 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the station"
         end
+        state.stations[id] = true
         return id, nil
     end
 
@@ -735,7 +921,10 @@ local function build(g: NativeTable): any
             return false, "id is not a number"
         end
         local ok, err = call(g.radio.station_remove, id)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.stations[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the station removal"
         end
         return true, nil
@@ -768,12 +957,14 @@ local function build(g: NativeTable): any
     function provider.capabilities(): any
         local status = call(g.status)
         if type(status) ~= "string" then
-            return nil
+            return { phone_app_events = false, phone_contacts = false }
         end
         local function has(token: string): boolean
             return string.find(status, token, 1, true) ~= nil
         end
         local c: any = {}
+        c.phone_app_events = if phone_app_events_ready(status) then "native" else false
+        c.phone_contacts = if contacts_present and has("phone_contacts=ready") then "native" else false
         if has("hud=ready") then
             c.notice = "native"
             c.notice_kinds = "native"
