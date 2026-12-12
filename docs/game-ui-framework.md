@@ -525,9 +525,10 @@ What stays Luau even with the bridge:
 
 Native limits the adapter reports instead of faking: a group choice cannot be
 `enabled = false`, a group cannot change its text after opening, a group has no
-cancel signal (so `on_cancel` does not fire), pause/Settings rows do not report
-presses or changes and Settings rows are label-only, phone apps cannot be
-opened and only apps can be removed, and a HUD message has no status read.
+cancel signal (so `on_cancel` does not fire), pause rows do not report
+presses, and a HUD message has no status read. Settings supports boolean switches
+with an `on_change(enabled: boolean)` callback. Phone apps cannot be opened
+programmatically. Apps and contacts can be removed.
 Group positions (`at`/`entity`) are ignored because the native prompt is at the
 player. `opts.category` is documented as ignored: the native record picks its
 own category. Fields with no native counterpart are ignored too: pause row

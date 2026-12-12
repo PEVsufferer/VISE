@@ -3302,6 +3302,72 @@ bool timers_and_hashes()
     return true;
 }
 
+bool settings_callbacks()
+{
+    struct Settings {
+        uint32_t next = 0;
+        std::vector<uint32_t> polls;
+    } settings;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &settings;
+    bridge.settings_row_add_ex = [](void* ctx, uint32_t, const char*, int32_t, int32_t,
+                                    uint32_t* out) -> vise_status_t {
+        *out = ++static_cast<Settings*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.settings_row_remove = [](void*, uint32_t) -> vise_status_t { return VISE_OK; };
+    bridge.settings_section_remove = bridge.settings_row_remove;
+    bridge.settings_row_poll = [](void* ctx, uint32_t id, int32_t* value,
+                                  int32_t* changed) -> vise_status_t {
+        static_cast<Settings*>(ctx)->polls.push_back(id);
+        *value = id == 1u ? 0 : 1;
+        *changed = 1;
+        return VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.queue(R"(
+        local s = vise.gameui.settings
+        assert(not s.row_add(10, "bad", 0.5, 0))
+        assert(not s.row_add(10, "bad", 0, 0.5))
+        assert(not s.row_add(10, "bad", 0, {}))
+        local first, second
+        first = assert(s.row_add(10, "first", "bool", false, function(value)
+            assert(value == false)
+            assert(s.row_remove(first))
+            assert(s.row_remove(second))
+            assert(s.row_add(10, "replacement", 0, 1, function(on)
+                assert(on == true)
+                vise.log("replacement")
+                assert(s.section_remove(10))
+            end))
+            error("removed callback")
+        end))
+        second = assert(s.row_add(10, "second", 0, 1, function() error("stale") end))
+        assert(s.row_add(10, "third", 0, 0, function(value)
+            assert(value == true)
+            vise.log("third")
+        end))
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls == std::vector<uint32_t>({1u, 3u}));
+    CHECK(host.logs.last_info() == "third");
+    CHECK(host.logs.errors.size() == 2u && host.logs.errors[1].find("removed callback") != std::string::npos);
+    settings.polls.clear();
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls == std::vector<uint32_t>({3u, 4u}));
+    CHECK(host.logs.last_info() == "replacement");
+    settings.polls.clear();
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(settings.polls.empty() && host.logs.errors.size() == 2u);
+    host.plugin.stop();
+    return true;
+}
+
 bool module_reload()
 {
     TempDir dir("module-reload");
@@ -7890,6 +7956,8 @@ int main(int argc, char** argv)
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
+    if (scenario == "settings_callbacks")
+        return settings_callbacks() ? 0 : 1;
     if (scenario == "module_reload")
         return module_reload() ? 0 : 1;
     if (scenario == "require_and_config")
@@ -7919,7 +7987,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

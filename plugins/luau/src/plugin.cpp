@@ -1132,6 +1132,7 @@ private:
     uint64_t next_timer_id_ = 0;
     bool iterating_timers_ = false;
     struct GameUiSettingCallback {
+        uint32_t section = 0u;
         uint32_t id = 0u;
         int callback = LUA_NOREF;
     };
@@ -3215,23 +3216,39 @@ void Script::pump_gameui_settings()
     const auto* bridge = gameui_bridge(vm);
     if (!bridge || !bridge->settings_row_poll)
         return;
-    for (auto& entry : gameui_setting_rows_) {
+    // A handler can remove itself, close a section or append rows. Removals
+    // invalidate refs in place until the pass ends. Never retain a vector
+    // reference across a callback, even when it reports an error.
+    const auto count = gameui_setting_rows_.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto entry = gameui_setting_rows_[i];
+        if (entry.callback == LUA_NOREF)
+            continue;
         int32_t value = 0;
         int32_t changed = 0;
-        if (bridge->settings_row_poll(bridge->ctx, entry.id, &value, &changed) != VISE_OK)
-            continue;
-        if (!changed || entry.callback == LUA_NOREF)
+        const auto status = bridge->settings_row_poll(bridge->ctx, entry.id, &value, &changed);
+        if (status == VISE_ERR_NOT_FOUND) {
+            lua_unref(vm, entry.callback);
+            gameui_setting_rows_[i].callback = LUA_NOREF;
+        }
+        if (status != VISE_OK || !changed)
             continue;
         const int saved_top = lua_gettop(vm);
+        reset_execution();
         lua_getref(vm, entry.callback);
-        lua_pushinteger(vm, value);
-        if (lua_pcall(vm, 1, 0, 0) != LUA_OK) {
+        lua_pushboolean(vm, value != 0);
+        const bool previous = std::exchange(in_tick_event_, true);
+        const int result = lua_pcall(vm, 1, 0, 0);
+        in_tick_event_ = previous;
+        if (result != LUA_OK) {
             report(vm, "settings row callback failed");
-            lua_unref(vm, entry.callback);
-            entry.callback = LUA_NOREF;
+            auto& ref = gameui_setting_rows_[i].callback;
+            if (ref != LUA_NOREF)
+                lua_unref(vm, std::exchange(ref, LUA_NOREF));
         }
         lua_settop(vm, saved_top);
     }
+    std::erase_if(gameui_setting_rows_, [](const auto& entry) { return entry.callback == LUA_NOREF; });
 }
 
 void Script::release_owned_canvases() noexcept
@@ -4962,13 +4979,11 @@ int Script::gameui_settings_section_remove(lua_State* vm)
         return push_gameui_unavailable(vm);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
-    if (status == VISE_OK) {
-        auto& rows = script(vm).gameui_setting_rows_;
-        for (auto& entry : rows) {
-            if (entry.callback != LUA_NOREF)
-                lua_unref(vm, entry.callback);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        for (auto& entry : script(vm).gameui_setting_rows_) {
+            if (entry.section == id && entry.callback != LUA_NOREF)
+                lua_unref(vm, std::exchange(entry.callback, LUA_NOREF));
         }
-        rows.clear();
     }
     return push_gameui_ok(vm, status);
 }
@@ -4981,21 +4996,16 @@ int Script::gameui_settings_row_add(lua_State* vm)
     const auto section = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const char* label = luaL_checkstring(vm, 2);
 
-    int32_t kind = 0;
-    if (!lua_isnoneornil(vm, 3)) {
-        if (lua_isnumber(vm, 3)) {
-            kind = static_cast<int32_t>(lua_tointeger(vm, 3));
-        } else if (const char* text = lua_tostring(vm, 3); text && std::strcmp(text, "bool") == 0) {
-            kind = 0;
-        } else {
-            lua_pushboolean(vm, 0);
-            lua_pushliteral(vm, "kind must be 0 or \"bool\" (the lent row is a switch)");
-            return 2;
-        }
-    }
-    if (kind != 0) {
+    if (!bridge->settings_row_add_ex || (!lua_isnoneornil(vm, 5) && !bridge->settings_row_poll))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    constexpr int32_t kind = 0;
+    if (!lua_isnoneornil(vm, 3) &&
+        !(lua_type(vm, 3) == LUA_TNUMBER && lua_tonumber(vm, 3) == 0) &&
+        !(lua_type(vm, 3) == LUA_TSTRING && lua_objlen(vm, 3) == 4u &&
+          std::strcmp(lua_tostring(vm, 3), "bool") == 0)) {
         lua_pushboolean(vm, 0);
-        lua_pushliteral(vm, "not_supported: only bool switch rows are lent");
+        lua_pushliteral(vm, "kind must be 0 or \"bool\" (the lent row is a switch)");
         return 2;
     }
 
@@ -5003,9 +5013,10 @@ int Script::gameui_settings_row_add(lua_State* vm)
     if (!lua_isnoneornil(vm, 4)) {
         if (lua_isboolean(vm, 4))
             value = lua_toboolean(vm, 4) ? 1 : 0;
-        else if (lua_isnumber(vm, 4))
-            value = static_cast<int32_t>(lua_tointeger(vm, 4));
-        if (value != 0 && value != 1) {
+        else if (lua_type(vm, 4) == LUA_TNUMBER &&
+                 (lua_tonumber(vm, 4) == 0 || lua_tonumber(vm, 4) == 1))
+            value = lua_tonumber(vm, 4) == 1 ? 1 : 0;
+        else {
             lua_pushboolean(vm, 0);
             lua_pushliteral(vm, "value must be false/0 or true/1");
             return 2;
@@ -5018,6 +5029,12 @@ int Script::gameui_settings_row_add(lua_State* vm)
             lua_pushboolean(vm, 0);
             lua_pushliteral(vm, "on_change must be a function");
             return 2;
+        }
+        auto& rows = script(vm).gameui_setting_rows_;
+        try {
+            rows.reserve(rows.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
         }
         lua_pushvalue(vm, 5);
         callback_ref = lua_ref(vm, -1);
@@ -5033,7 +5050,7 @@ int Script::gameui_settings_row_add(lua_State* vm)
         return push_gameui_status(vm, status);
     }
     if (callback_ref != LUA_NOREF)
-        script(vm).gameui_setting_rows_.push_back({id, callback_ref});
+        script(vm).gameui_setting_rows_.push_back({section, id, callback_ref});
     return push_gameui_id(vm, status, id);
 }
 
@@ -5044,15 +5061,10 @@ int Script::gameui_settings_row_remove(lua_State* vm)
         return push_gameui_unavailable(vm);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_row_remove(bridge->ctx, id);
-    if (status == VISE_OK) {
-        auto& rows = script(vm).gameui_setting_rows_;
-        for (auto it = rows.begin(); it != rows.end(); ++it) {
-            if (it->id != id)
-                continue;
-            if (it->callback != LUA_NOREF)
-                lua_unref(vm, it->callback);
-            rows.erase(it);
-            break;
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        for (auto& entry : script(vm).gameui_setting_rows_) {
+            if (entry.id == id && entry.callback != LUA_NOREF)
+                lua_unref(vm, std::exchange(entry.callback, LUA_NOREF));
         }
     }
     return push_gameui_ok(vm, status);
