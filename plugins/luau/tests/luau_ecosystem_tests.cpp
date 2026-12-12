@@ -3945,6 +3945,66 @@ bool gameui_partial_bridge()
     return true;
 }
 
+bool gameui_radio_owners()
+{
+    struct State {
+        unsigned removes = 0;
+        unsigned tiles = 0;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.radio_station_add = [](void*, const char*, uint64_t, uint32_t* id) -> vise_status_t {
+        *id = 42u; // The core reuses IDs for matching display names.
+        return VISE_OK;
+    };
+    bridge.radio_tile_set = [](void* ctx, uint32_t, uint64_t) -> vise_status_t {
+        ++static_cast<State*>(ctx)->tiles;
+        return VISE_OK;
+    };
+    bridge.radio_station_remove = [](void* ctx, uint32_t) -> vise_status_t {
+        return ++static_cast<State*>(ctx)->removes == 1u ? VISE_ERR_UNAVAILABLE : VISE_OK;
+    };
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.queue(R"(
+        local r = vise.gameui.radio
+        assert(r.station_add("Radio") == 42 and r.station_add("Radio") == 42)
+        vise.on_unload(function() assert(r.station_remove(42)) end)
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.logs.reload_failures == 0);
+    CHECK(host.queue(R"(
+        assert(vise.gameui.radio.station_add("Radio") == 42)
+        error("abort candidate")
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK && host.logs.reload_failures == 1);
+    CHECK(state.removes == 0u);
+    CHECK(host.queue(R"(
+        local r = vise.gameui.radio
+        assert(not r.station_remove(42) and not r.tile_set(42, 7))
+        assert(r.station_add("Radio") == 42)
+        vise.on_tick(function()
+            assert(r.tile_set(42, 7))
+            assert(not r.station_remove(42))
+            assert(r.station_remove(42))
+            assert(not r.tile_set(42, 7))
+            assert(r.station_add("Radio") == 42)
+            vise.log("radio replaced")
+        end)
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "radio replaced"));
+    CHECK(host.logs.tick_failures == 0 && host.logs.unload_failures == 0);
+    CHECK(state.removes == 2u && state.tiles == 1u);
+    CHECK(host.set_gameui_bridge(nullptr) == VISE_OK && state.removes == 3u);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    host.plugin.stop();
+    CHECK(state.removes == 3u);
+    return true;
+}
+
 bool gameui_cleanup()
 {
     const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
@@ -9003,7 +9063,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_pages")
         return gameui_pages() ? 0 : 1;
     if (scenario == "gameui_cleanup")
-        return gameui_partial_bridge() && gameui_cleanup() ? 0 : 1;
+        return gameui_partial_bridge() && gameui_cleanup() && gameui_radio_owners() ? 0 : 1;
     if (scenario == "settings_callbacks")
         return settings_callbacks() ? 0 : 1;
     if (scenario == "module_reload")

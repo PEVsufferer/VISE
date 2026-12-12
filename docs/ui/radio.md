@@ -7,6 +7,13 @@
 `radio.station_add(label, pictureKey?)`, `radio.station_remove(id)` and `radio.tile_set(id, pictureKey)`
 are implemented, byte-checked and fake-tested, not yet run in game.
 
+Matching display names share a station ID. Each Luau script that adds the station
+holds it once, even after repeated adds. Only holders can change its tile or
+remove their own hold. A tile change is visible to every holder. The last
+release removes the native station. If explicit removal fails temporarily, retry
+it with the same ID. VISE also releases holds on failed initialization, unload
+and host replacement.
+
 - **The wheel draws from the audio registry, not the parsed `StationList`.** The wheel reads
   `audRadioAudioEntity` at `[image_base + 0x0AB5CDF8]`: a 256-entry pointer table at `+0x40`,
   u32 station count at `+0x840` (stock `141`) and u32 unlocked count at `+0x964` (stock `22`).

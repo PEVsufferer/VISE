@@ -976,6 +976,7 @@ public:
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
     void release_gameui_entries() noexcept;
+    vise_status_t release_radio_station(uint32_t id, bool discard) noexcept;
     void release_texture_sets() noexcept;
     void detach_gameui() noexcept
     {
@@ -3840,6 +3841,10 @@ struct Runtime {
     // back to the game only when the last of them releases it.
     mutable std::mutex texture_set_users_mutex;
     mutable std::map<uint64_t, uint32_t> texture_set_users;
+    // The host deduplicates stations by name. A candidate and the outgoing
+    // script may both hold the same ID. Access is serialized by runtime_mutex.
+    using StationOwner = std::pair<const Script*, uint32_t>;
+    mutable std::vector<StationOwner> station_owners;
     MenuRegistry menus;
     EventBus event_bus;
     vise::luau::ScriptStorage queued_storage;
@@ -5068,6 +5073,13 @@ int Script::gameui_phone_contact_poll(lua_State* vm)
 
 void Script::release_gameui_entries() noexcept
 {
+    if (runtime_ && vm_) {
+        const auto& owners = runtime_->station_owners;
+        for (std::size_t i = owners.size(); i-- > 0;) {
+            if (owners[i].first == this)
+                (void)release_radio_station(owners[i].second, true);
+        }
+    }
     if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
                  owned_groups_.empty() && owned_pages_.empty() &&
                  owned_phone_contacts_.empty() && owned_phone_apps_.empty()))
@@ -5396,10 +5408,43 @@ int Script::gameui_radio_station_add(lua_State* vm)
         lua_pushliteral(vm, "picture must be a 64-bit key");
         return 2;
     }
+    auto& self = script(vm);
+    auto& owners = self.runtime_->station_owners;
+    try {
+        owners.reserve(owners.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
-    const vise_status_t status =
-        bridge->radio_station_add(bridge->ctx, label, picture, &id);
+    const auto status = bridge->radio_station_add(bridge->ctx, label, picture, &id);
+    if (status != VISE_OK || id == 0u)
+        return push_gameui_status(vm, status == VISE_OK ? VISE_ERR_INTERNAL : status);
+    const Runtime::StationOwner owner{&self, id};
+    if (std::find(owners.begin(), owners.end(), owner) == owners.end())
+        owners.push_back(owner);
     return push_gameui_id(vm, status, id);
+}
+
+vise_status_t Script::release_radio_station(uint32_t id, bool discard) noexcept
+{
+    auto& owners = runtime_->station_owners;
+    const auto it = std::find(owners.begin(), owners.end(), Runtime::StationOwner{this, id});
+    if (it == owners.end())
+        return VISE_ERR_NOT_FOUND;
+
+    vise_status_t status = VISE_OK;
+    const bool shared = std::any_of(owners.begin(), owners.end(), [this, id](const auto& owner) {
+        return owner.first != this && owner.second == id;
+    });
+    if (!shared) {
+        const auto* bridge = gameui_bridge(vm_.get());
+        status = bridge && bridge->radio_station_remove
+                     ? bridge->radio_station_remove(bridge->ctx, id)
+                     : VISE_ERR_NOT_SUPPORTED;
+    }
+    if (discard || status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owners.erase(it);
+    return status;
 }
 
 int Script::gameui_radio_station_remove(lua_State* vm)
@@ -5409,8 +5454,10 @@ int Script::gameui_radio_station_remove(lua_State* vm)
         return push_gameui_unavailable(vm);
     if (!bridge->radio_station_remove)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
-    const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->radio_station_remove(bridge->ctx, id));
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    return push_gameui_ok(vm, script(vm).release_radio_station(id, false));
 }
 
 int Script::gameui_radio_tile_set(lua_State* vm)
@@ -5420,7 +5467,13 @@ int Script::gameui_radio_tile_set(lua_State* vm)
         return push_gameui_unavailable(vm);
     if (!bridge->radio_tile_set)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
-    const auto station = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
+    uint32_t station = 0u;
+    if (!read_gameui_id(vm, 1, station))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& self = script(vm);
+    const auto& owners = self.runtime_->station_owners;
+    if (std::find(owners.begin(), owners.end(), Runtime::StationOwner{&self, station}) == owners.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     uint64_t picture = 0u;
     if (!read_gameui_u64(vm, 2, picture) || picture == 0u) {
         lua_pushboolean(vm, 0);
