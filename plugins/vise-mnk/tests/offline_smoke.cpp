@@ -23,7 +23,8 @@ void smoke_log(void* ctx, vise_log_level_t /*level*/, vise_str_view_t message) n
     auto* st = static_cast<SmokeLogState*>(ctx);
     const std::string_view text = message.data ? vise::view(message) : std::string_view{};
     if (text.find("[vise-mnk] xinput1_4 virtual pad bridge not present") != std::string_view::npos ||
-        text.find("[vise-mnk] active:") != std::string_view::npos) {
+        text.find("[vise-mnk] active:") != std::string_view::npos ||
+        text.find("[vise-mnk] standby:") != std::string_view::npos) {
         ++st->saw_init;
     }
     if (text.find("[vise-mnk] unloaded cleanly") != std::string_view::npos) {

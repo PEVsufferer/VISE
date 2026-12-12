@@ -3,6 +3,7 @@
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -34,6 +35,30 @@ enum class CashBucket : int {
     Stash  = 2,
     Count  = 3,
 };
+
+// Keep wallet totals well below BuckMe's overcap behavior. Bank and stash use the inventory ceiling.
+inline constexpr int64_t kSafeWalletBalance = 1'000'000;
+inline constexpr int64_t kMaxCashBalance = 999'999'999;
+
+struct CashAdjustment {
+    int64_t target;
+    int64_t native_delta;
+    bool limited;
+};
+
+[[nodiscard]] constexpr CashAdjustment plan_cash_adjustment(
+    CashBucket bucket, int64_t balance, int64_t amount, bool set_balance) noexcept {
+    const int64_t ceiling = bucket == CashBucket::Wallet ? kSafeWalletBalance : kMaxCashBalance;
+    const int64_t native_balance = std::clamp(balance, int64_t{0}, kMaxCashBalance);
+    if (set_balance) {
+        const int64_t target = std::clamp(amount, int64_t{0}, ceiling);
+        return {target, target - native_balance, target != amount};
+    }
+    const int64_t safe_balance = std::min(native_balance, ceiling);
+    const int64_t delta = std::clamp(amount, -safe_balance, ceiling - safe_balance);
+    const int64_t target = safe_balance + delta;
+    return {target, target - native_balance, delta != amount || safe_balance != balance};
+}
 
 [[nodiscard]] constexpr uint32_t cash_bucket_pathset_hash(CashBucket bucket) noexcept {
     switch (bucket) {
@@ -307,7 +332,7 @@ struct VehiclePaintPreset {
     uint8_t secondary_b;
 };
 
-inline constexpr std::array<VehiclePaintPreset, 8> kVehiclePaintPresets = {{
+inline constexpr std::array<VehiclePaintPreset, 13> kVehiclePaintPresets = {{
     {"Vice Sunset",      "Leonida magenta-pink primary with warm sunset orange accent.", 255, 62, 142, 255, 158, 44},
     {"Midnight Chrome",  "Deep midnight steel primary with crisp silver-chrome accent.", 26, 34, 51, 200, 214, 232},
     {"Matte Stealth",    "Low-sheen charcoal primary with dark graphite secondary.",     22, 24, 29, 36, 40, 48},
@@ -316,6 +341,11 @@ inline constexpr std::array<VehiclePaintPreset, 8> kVehiclePaintPresets = {{
     {"Classic Red",      "Iconic Rosso Corsa red primary with jet black secondary.",     200, 29, 37, 30, 30, 36},
     {"Leonida Emerald",  "Rich tropical emerald primary with champagne gold accent.",    20, 138, 82, 212, 175, 55},
     {"Sunset Gold",      "Metallic gold primary with deep espresso-bronze secondary.",   230, 168, 23, 32, 26, 20},
+    {"Matte Black",      "Black body and charcoal accent, matched to available shop paints.", 12, 12, 13, 30, 30, 31},
+    {"Candy Red",        "Deep cherry red with a brighter red accent.", 154, 9, 29, 224, 29, 58},
+    {"Vice Pink",        "Hot pink body with a pastel pink accent.", 255, 35, 136, 255, 149, 207},
+    {"Gold Chrome",      "Bright gold body with a warm silver accent.", 220, 178, 69, 220, 208, 168},
+    {"White Pearl",      "Warm white body with a cool pearl accent.", 244, 240, 233, 220, 231, 245},
 }};
 
 struct PaintModItem {
@@ -335,9 +365,13 @@ struct PaintModItem {
                                                uint32_t preferred_slot_hash,
                                                uint32_t& out_mod_item_hash) noexcept;
 
-// SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for trait 0x03
+// SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for body
 // paint items and resolving their RGB via VEHICLE::_GET_PURCHASABLE_PAINT_RGB (0xCC9674C536710C5C).
 [[nodiscard]] std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv) noexcept;
+// Script-thread fallback using the vehicle's fitted mod kit and the native paint RGB lookup.
+[[nodiscard]] std::vector<PaintModItem> enumerate_vehicle_paint_items(
+    const natives::Invoker& inv, vise::NativeHandle vehicle) noexcept;
+
 
 // SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for any CModItemInfo
 // carrying `trait_id` (e.g. kTraitWindowTint = 0x86, kTraitPlateStyle = 0x49).

@@ -106,7 +106,6 @@ constexpr uintptr_t kRvaLookCopy4               = 0x013B41F0u;
 constexpr uintptr_t kRvaLookDestroyNop          = 0x00004380u;
 constexpr uint32_t  kPedBodyType0Key            = 0xF6A70676u;
 
-constexpr int64_t kMaxCashBalance = 999999999LL;
 
 std::atomic<uintptr_t> g_cached_base{0};
 std::atomic<int32_t> g_cached_tls_slot{-1};
@@ -1970,37 +1969,72 @@ bool find_closest_paint_mod_item(const std::vector<PaintModItem>& items,
     return search_pass(false);
 }
 
+namespace {
+
+struct ModItemIndex {
+    uintptr_t offsets = 0;
+    uintptr_t heap = 0;
+    uint32_t count = 0;
+};
+
+ModItemIndex read_mod_item_index() noexcept {
+    ModItemIndex index{};
+    const uintptr_t base = game_image_base();
+    uintptr_t catalog = 0;
+    uint32_t capacity = 0;
+    constexpr uint32_t kMaxCatalogEntries = 1u << 20;
+    if (base == 0u ||
+        !safe_read(base + kRvaModItemCatalog, catalog) || catalog < 0x10000u ||
+        !safe_read(base + kRvaItemDatabaseBase, index.heap) || index.heap < 0x10000u ||
+        !safe_read(catalog + 0x10u, capacity) ||
+        !safe_read(catalog + 0x14u, index.count) ||
+        !safe_read(catalog + 0x18u, index.offsets) ||
+        index.count > capacity || index.count > kMaxCatalogEntries ||
+        index.offsets < 0x10000u) {
+        return {};
+    }
+    return index;
+}
+
+uintptr_t read_mod_item(const ModItemIndex& index, uint32_t i, ReadableRegionCache& cache) noexcept {
+    uint32_t offset = 0;
+    if (!safe_read_bytes_cached(index.offsets + static_cast<uintptr_t>(i) * sizeof(offset),
+                                &offset, sizeof(offset), cache) ||
+        offset == 0 || index.heap > std::numeric_limits<uintptr_t>::max() - offset - 0x70u) {
+        return 0;
+    }
+    const uintptr_t item = index.heap + offset;
+    uint8_t valid = 0;
+    return safe_read(item + 0x19u, valid) && valid == 1u ? item : 0;
+}
+
+bool is_body_paint_slot(uint32_t slot) noexcept {
+    return slot == kSlotPaint1 || slot == kSlotPaint2 || slot == kSlotPaint3 || slot == kSlotPaintSecondary;
+}
+
+void append_paint(const natives::Invoker& inv, std::vector<PaintModItem>& out, uint32_t slot, uint32_t hash) {
+    int32_t r = 0;
+    int32_t g = 0;
+    int32_t b = 0;
+    if (hash != 0 && inv.call<bool>(natives::hash::GET_PURCHASABLE_PAINT_RGB, hash, &r, &g, &b)) {
+        out.push_back({hash, slot,
+            static_cast<uint8_t>(std::clamp(r, 0, 255)),
+            static_cast<uint8_t>(std::clamp(g, 0, 255)),
+            static_cast<uint8_t>(std::clamp(b, 0, 255))});
+    }
+}
+
+} // namespace
+
 std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept {
     std::vector<uint32_t> out;
-    const uintptr_t base = game_image_base();
-    if (base == 0u) {
-        return out;
-    }
-
-    uintptr_t cat_ptr = 0u;
-    uintptr_t db_base = 0u;
-    if (!safe_read(base + kRvaModItemCatalog, cat_ptr) || cat_ptr < 0x10000u ||
-        !safe_read(base + kRvaItemDatabaseBase, db_base) || db_base < 0x10000u) {
-        return out;
-    }
-
-    uint32_t count = 0u;
-    uintptr_t offsets_ptr = 0u;
-    if (!safe_read(cat_ptr + 0x14u, count) || count == 0u || count > 32768u ||
-        !safe_read(cat_ptr + 0x18u, offsets_ptr) || offsets_ptr < 0x10000u) {
-        return out;
-    }
+    const auto index = read_mod_item_index();
+    ReadableRegionCache cache{};
 
     try {
-        for (uint32_t i = 0u; i < count; ++i) {
-            uint32_t rel_off = 0u;
-            if (!safe_read(offsets_ptr + static_cast<uintptr_t>(i) * sizeof(uint32_t), rel_off) ||
-                rel_off == 0u) {
-                continue;
-            }
-            const uintptr_t item_ptr = db_base + static_cast<uintptr_t>(rel_off);
-            uint8_t valid_flag = 0u;
-            if (!safe_read(item_ptr + 0x19u, valid_flag) || valid_flag != 1u) {
+        for (uint32_t i = 0; i < index.count; ++i) {
+            const uintptr_t item_ptr = read_mod_item(index, i, cache);
+            if (item_ptr == 0) {
                 continue;
             }
             uint32_t total = 0u;
@@ -2049,24 +2083,48 @@ std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv)
     if (!inv.ready()) {
         return out;
     }
-    const std::vector<uint32_t> hashes = enumerate_trait_mod_items(kTraitPaint);
+    const auto index = read_mod_item_index();
+    ReadableRegionCache cache{};
     try {
-        out.reserve(hashes.size());
-        for (uint32_t mod_hash : hashes) {
-            int32_t r = 0;
-            int32_t g = 0;
-            int32_t b = 0;
-            if (!inv.call<bool>(natives::hash::GET_PURCHASABLE_PAINT_RGB, mod_hash, &r, &g, &b)) {
+        for (uint32_t i = 0; i < index.count; ++i) {
+            const uintptr_t item = read_mod_item(index, i, cache);
+            uintptr_t metadata = 0;
+            uint32_t slot = 0;
+            uint32_t hash = 0;
+            // Select by the actual slot and let the native validate the paint trait and definition.
+            if (item != 0 && safe_read(item + 0x10u, metadata) && metadata >= 0x10000u &&
+                safe_read(metadata + 0x0Cu, slot) && is_body_paint_slot(slot) &&
+                safe_read(item + 0x20u, hash)) {
+                append_paint(inv, out, slot, hash);
+            }
+        }
+    } catch (...) {
+        out.clear();
+    }
+    return out;
+}
+
+std::vector<PaintModItem> enumerate_vehicle_paint_items(const natives::Invoker& inv,
+                                                       vise::NativeHandle vehicle) noexcept {
+    std::vector<PaintModItem> out;
+    try {
+        for (const uint32_t slot : {kSlotPaint1, kSlotPaint2}) {
+            uintptr_t array = 0;
+            inv.call<void>(natives::hash::GET_MOD_ITEMS_IN_VEHICLE_SLOT, vehicle, slot, &array);
+            // The slot native appends packed u32 hashes. The managed array stores count,
+            // capacity and stride at +0x08, +0x0C and +0x10, and inline data at +0x28.
+            uint32_t header[3]{};
+            if (array < 0x10000u || !safe_read_bytes(array + 0x08u, header, sizeof(header)) ||
+                header[0] == 0 || header[0] > header[1] || header[0] > 4096u ||
+                header[2] != sizeof(uint32_t)) {
                 continue;
             }
-            const uint32_t slot = inv.call<uint32_t>(natives::hash::GET_VEHICLE_MOD_ITEM_SLOT, mod_hash);
-            PaintModItem item{};
-            item.mod_item_hash = mod_hash;
-            item.slot_hash = (slot == 0xFFFFFFFFu) ? 0u : slot;
-            item.r = static_cast<uint8_t>(std::clamp(r, 0, 255));
-            item.g = static_cast<uint8_t>(std::clamp(g, 0, 255));
-            item.b = static_cast<uint8_t>(std::clamp(b, 0, 255));
-            out.push_back(item);
+            std::vector<uint32_t> hashes(header[0]);
+            if (safe_read_bytes(array + 0x28u, hashes.data(), hashes.size() * sizeof(uint32_t))) {
+                for (const uint32_t hash : hashes) {
+                    append_paint(inv, out, slot, hash);
+                }
+            }
         }
     } catch (...) {
         out.clear();

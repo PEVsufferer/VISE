@@ -4836,6 +4836,51 @@ void test_verified_paints_cosmetics_and_pre_swap_ux() {
     CHECK(!vise_menu::scarlett::find_closest_paint_mod_item(
         empty_cat, 255, 0, 0, vise_menu::scarlett::kSlotPaint1, matched));
 
+    // A fitted mod kit can supply paints when the direct catalog scan is empty.
+    struct PaintHost {
+        std::array<uint32_t, 12> primary{0, 0, 2, 2, 4, 0, 0, 0, 0, 0, 0x11111111u, 0x22222222u};
+        std::array<uint32_t, 12> secondary{0, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0x33333333u, 0x44444444u};
+
+        static vise_status_t VISE_CALL query(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke(void* user, uint64_t hash, vise_native_ctx_v1* call) {
+            auto& host = *static_cast<PaintHost*>(user);
+            if (hash == vise_menu::natives::hash::GET_MOD_ITEMS_IN_VEHICLE_SLOT && call->arg_count == 4u) {
+                auto* out = reinterpret_cast<uintptr_t*>(call->args[3]);
+                *out = reinterpret_cast<uintptr_t>(call->args[2] == vise_menu::scarlett::kSlotPaint1
+                    ? host.primary.data()
+                    : host.secondary.data());
+                return VISE_OK;
+            }
+            if (hash == vise_menu::natives::hash::GET_PURCHASABLE_PAINT_RGB && call->arg_count == 4u) {
+                *reinterpret_cast<int32_t*>(call->args[1]) = 235;
+                *reinterpret_cast<int32_t*>(call->args[2]) = 45;
+                *reinterpret_cast<int32_t*>(call->args[3]) = 100;
+                call->returns[0] = 1;
+                call->return_count = 1u;
+                return VISE_OK;
+            }
+            return VISE_ERR_NOT_FOUND;
+        }
+    } paint_host;
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &paint_host;
+    host.query_capability = &PaintHost::query;
+    host.invoke_native = &PaintHost::invoke;
+    vise_menu::natives::Invoker inv;
+    inv.bind(&host);
+    const auto fallback = vise_menu::scarlett::enumerate_vehicle_paint_items(inv, {1, 2});
+    CHECK(fallback.size() == 2u);
+    if (fallback.size() == 2u) {
+        CHECK(fallback[0].mod_item_hash == 0x11111111u && fallback[0].slot_hash == vise_menu::scarlett::kSlotPaint1);
+        CHECK(fallback[1].mod_item_hash == 0x22222222u && fallback[1].r == 235);
+    }
+
     // Verify Trainer page builders for Mod Parts, Protagonist (Pre-Swap Spot), and Loadout Presets.
     vise_menu::Trainer trainer{};
     const auto mods_page = trainer.build_page("veh_mods");
@@ -8841,19 +8886,20 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
         CHECK(mock.rendering_script_cams);
         CHECK(count_calls(natives::hash::SET_CAM_NEAR_CLIP) == 1u);
 
-        // Second tick updates coord/rot without leaking a second cam.
+        // An unchanged camera pose needs no update or replacement.
         mock.calls.clear();
         trainer.on_script_tick(0.016);
         CHECK(mock.live_cams.size() == 1u);
         CHECK(count_calls(natives::hash::CREATE_CAMERA_WITH_PARAMS) == 0u);
-        CHECK(count_calls(natives::hash::SET_CAM_COORD) == 1u);
-        CHECK(count_calls(natives::hash::SET_CAM_ROT) == 1u);
+        CHECK(count_calls(natives::hash::SET_CAM_COORD) == 0u);
+        CHECK(count_calls(natives::hash::SET_CAM_ROT) == 0u);
 
         // Adjusting First-Person FOV live updates the active camera.
         mock.calls.clear();
         fp_fov->on_float(92.0f);
         trainer.on_script_tick(0.016);
-        CHECK(count_calls(natives::hash::SET_CAM_FOV) >= 1u);
+        CHECK(count_calls(natives::hash::SET_CAM_FOV) == 1u);
+        CHECK(count_calls(natives::hash::CREATE_CAMERA_WITH_PARAMS) == 0u);
 
         // Ped death pauses First-Person cleanly (destroys script cam & stops rendering script cams).
         mock.ped_dead = true;
@@ -11130,6 +11176,57 @@ void test_vehicle_cannon_spawn_and_abi() {
 
 } // namespace
 
+void test_script_thread_banner() {
+    using namespace vise_menu;
+    struct Log {
+        int waits = 0;
+        static void VISE_CALL receive(void* context, vise_log_level_t level, vise_str_view_t message) {
+            const std::string_view text(message.data, message.len);
+            if (level == VISE_LOG_WARN && text.find("Waiting for game script thread") != std::string_view::npos) {
+                ++static_cast<Log*>(context)->waits;
+            }
+        }
+    } log;
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &log;
+    host.log = &Log::receive;
+    Trainer trainer;
+    trainer.attach_host(&host);
+    MenuUi ui;
+    ui.set_action_observer([&] { trainer.warn_if_waiting_for_script(); });
+    int actions = 0;
+    ui.set_page_builder([&](const std::string& id) {
+        MenuPage page{};
+        page.id = id;
+        MenuRow row{};
+        row.kind = RowKind::Action;
+        row.label = "Apply weather";
+        row.on_activate = [&] { ++actions; };
+        page.rows.push_back(std::move(row));
+        return page;
+    });
+
+    CHECK(trainer.hud_snapshot().script_tick_status == ScriptTickStatus::Waiting);
+    CHECK(ui.script_status_banner(ScriptTickStatus::Waiting) == nullptr);
+    ui.set_open(true);
+    const char* banner = ui.script_status_banner(trainer.hud_snapshot().script_tick_status);
+    CHECK(banner && std::string_view(banner) == "Waiting for game script thread (actions inactive)");
+    CHECK(ui.script_status_banner(ScriptTickStatus::Stalled) != nullptr);
+    CHECK(log.waits == 0);
+    ui.nav_select();
+    ui.nav_select();
+    CHECK(actions == 2 && log.waits == 1);
+    trainer.on_script_tick(0.016);
+    CHECK(trainer.hud_snapshot().script_tick_status == ScriptTickStatus::Live);
+    CHECK(ui.script_status_banner(trainer.hud_snapshot().script_tick_status) == nullptr);
+    ui.nav_select();
+    CHECK(actions == 3 && log.waits == 1);
+    trainer.detach_host();
+}
+
 void test_fast_run_scripted_multiplier() {
     using namespace vise_menu;
     struct CallRec {
@@ -11141,6 +11238,7 @@ void test_fast_run_scripted_multiplier() {
         vise::NativeHandle ped{0x3101ULL, 0x4101ULL};
         vise::NativeHandle veh{0x5101ULL, 0x6101ULL};
         bool in_vehicle = false;
+        bool ability_enabled = false;
         std::vector<CallRec> calls;
         static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
         static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
@@ -11173,6 +11271,9 @@ void test_fast_run_scripted_multiplier() {
                 nc->returns[0] = st->ped.lo;
                 nc->returns[1] = st->ped.hi;
                 nc->return_count = 2u;
+            } else if (hash == natives::hash::IS_SPECIAL_ABILITY_ENABLED) {
+                nc->returns[0] = st->ability_enabled ? 1u : 0u;
+                nc->return_count = 1u;
             } else if (hash == natives::hash::PLAYER_ID) {
                 nc->returns[0] = 0u;
                 nc->return_count = 1u;
@@ -11208,6 +11309,47 @@ void test_fast_run_scripted_multiplier() {
 
     Trainer trainer;
     trainer.attach_host(&host);
+    trainer.set_menu_input_state(true, false);
+    trainer.on_script_tick(0.016);
+    CHECK(count(mock, natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER) == 1u);
+    CHECK(count(mock, natives::hash::CLEAR_PED_MOVE_RATE_OVERRIDE) == 1u);
+    for (const int group : {0, 2}) {
+        for (const char* action : {"INPUT_ATTACK", "INPUT_PHONE", "INPUT_GAME_MENU_UP"}) {
+            CHECK(std::any_of(mock.calls.begin(), mock.calls.end(), [&](const CallRec& c) {
+                return c.hash == natives::hash::DISABLE_CONTROL_ACTION && c.argc == 3u &&
+                       c.args[0] == static_cast<uint64_t>(group) && c.args[1] == natives::joaat32(action) &&
+                       c.args[2] == 1u;
+            }));
+        }
+    }
+    trainer.set_menu_input_state(false, false);
+    mock.calls.clear();
+    trainer.on_script_tick(0.016);
+    CHECK(count(mock, natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER) == 0u);
+    CHECK(count(mock, natives::hash::DISABLE_CONTROL_ACTION) == 0u);
+
+    const MenuPage self = trainer.build_page("self");
+    const auto focus = std::find_if(self.rows.begin(), self.rows.end(), [](const MenuRow& row) {
+        return row.label == "Infinite Focus";
+    });
+    CHECK(focus != self.rows.end() && !focus->bool_val && focus->on_toggle);
+    if (focus != self.rows.end() && focus->on_toggle) {
+        focus->on_toggle(true);
+        mock.calls.clear();
+        trainer.on_script_tick(0.016);
+        CHECK(count(mock, natives::hash::IS_SPECIAL_ABILITY_ENABLED) == 1u);
+        CHECK(count(mock, natives::hash::CHANGE_PED_SPECIAL_ABILITY_METER) == 0u);
+        mock.ability_enabled = true;
+        trainer.on_script_tick(0.25);
+        CHECK(count(mock, natives::hash::CHANGE_PED_SPECIAL_ABILITY_METER) == 1u);
+        trainer.on_script_tick(0.016);
+        CHECK(count(mock, natives::hash::CHANGE_PED_SPECIAL_ABILITY_METER) == 1u);
+        focus->on_toggle(false);
+        trainer.on_script_tick(0.25);
+        CHECK(count(mock, natives::hash::CHANGE_PED_SPECIAL_ABILITY_METER) == 1u);
+    }
+
+    mock.calls.clear();
     TrainerTestAccess::set_fast_run(trainer, 3.0f, false, false);
     TrainerTestAccess::apply_self_tick(trainer, mock.ped);
 
@@ -11470,6 +11612,7 @@ int main() {
     test_wave12_wardrobe_lucia_strip_and_retry();
     test_milestone15_persistence_io_and_longarm_sync();
     test_vehicle_cannon_spawn_and_abi();
+    test_script_thread_banner();
     test_fast_run_scripted_multiplier();
     test_world_poi_and_scenario_catalogs();
     test_toggle_keys_do_not_collide();

@@ -954,6 +954,16 @@ void MenuUi::set_open(bool open) noexcept {
     }
 }
 
+const char* MenuUi::script_status_banner(ScriptTickStatus status) const noexcept {
+    if (open_ && status == ScriptTickStatus::Waiting) {
+        return "Waiting for game script thread (actions inactive)";
+    }
+    if (open_ && status == ScriptTickStatus::Stalled) {
+        return "Game script thread paused (actions pending)";
+    }
+    return nullptr;
+}
+
 void MenuUi::push_toast(std::string message, double duration_sec) {
     {
         std::lock_guard<std::mutex> lock(g_toast_mutex);
@@ -1186,12 +1196,7 @@ void MenuUi::submit_text_input() {
     text_input_prompt_.clear();
     text_input_text_.clear();
     text_input_submit_ = {};
-    if (cb) {
-        try {
-            cb(submitted);
-        } catch (...) {
-        }
-    }
+    invoke_row_callback(cb, submitted);
     emit_feedback(MenuSoundEvent::Select);
     ensure_page_loaded(true);
 }
@@ -1565,7 +1570,7 @@ void MenuUi::step_row_horizontal(int delta) {
         case RowKind::Toggle: {
             const bool next = !row.bool_val;
             if (row.on_toggle) {
-                try { row.on_toggle(next); } catch (...) {}
+                invoke_row_callback(row.on_toggle, next);
             }
             emit_feedback(next ? MenuSoundEvent::ToggleOn : MenuSoundEvent::ToggleOff);
             break;
@@ -1577,7 +1582,7 @@ void MenuUi::step_row_horizontal(int delta) {
             const int64_t stepped = static_cast<int64_t>(row.int_val) + static_cast<int64_t>(delta) * step;
             const int next = static_cast<int>(std::clamp(stepped, lo, hi));
             if (row.on_int) {
-                try { row.on_int(next); } catch (...) {}
+                invoke_row_callback(row.on_int, next);
             }
             emit_feedback(MenuSoundEvent::SliderStep);
             break;
@@ -1597,7 +1602,7 @@ void MenuUi::step_row_horizontal(int delta) {
                 next = 0.0f;
             }
             if (row.on_float) {
-                try { row.on_float(next); } catch (...) {}
+                invoke_row_callback(row.on_float, next);
             }
             emit_feedback(MenuSoundEvent::SliderStep);
             break;
@@ -1607,7 +1612,7 @@ void MenuUi::step_row_horizontal(int delta) {
             if (count > 0) {
                 const int next = ((row.choice_index + delta) % count + count) % count;
                 if (row.on_choice) {
-                    try { row.on_choice(next); } catch (...) {}
+                    invoke_row_callback(row.on_choice, next);
                 }
                 emit_feedback(MenuSoundEvent::SliderStep);
             }
@@ -1615,7 +1620,7 @@ void MenuUi::step_row_horizontal(int delta) {
         }
         case RowKind::Action:
             if (row.on_secondary) {
-                try { row.on_secondary(); } catch (...) {}
+                invoke_row_callback(row.on_secondary);
                 emit_feedback(MenuSoundEvent::Favorite);
             }
             break;
@@ -1662,14 +1667,14 @@ void MenuUi::nav_select() {
             break;
         case RowKind::Action:
             if (row.on_activate) {
-                try { row.on_activate(); } catch (...) {}
+                invoke_row_callback(row.on_activate);
             }
             emit_feedback(MenuSoundEvent::Select);
             ensure_page_loaded(true);
             break;
         case RowKind::Submenu:
             if (row.on_activate) {
-                try { row.on_activate(); } catch (...) {}
+                invoke_row_callback(row.on_activate);
             }
             if (!row.target_menu.empty()) {
                 emit_feedback(MenuSoundEvent::Select);
@@ -1679,7 +1684,7 @@ void MenuUi::nav_select() {
         case RowKind::Toggle: {
             const bool next = !row.bool_val;
             if (row.on_toggle) {
-                try { row.on_toggle(next); } catch (...) {}
+                invoke_row_callback(row.on_toggle, next);
             }
             emit_feedback(next ? MenuSoundEvent::ToggleOn : MenuSoundEvent::ToggleOff);
             ensure_page_loaded(true);
@@ -1687,25 +1692,25 @@ void MenuUi::nav_select() {
         }
         case RowKind::IntSlider:
             if (row.on_activate) {
-                try { row.on_activate(); } catch (...) {}
+                invoke_row_callback(row.on_activate);
             } else if (row.on_int) {
-                try { row.on_int(row.int_val); } catch (...) {}
+                invoke_row_callback(row.on_int, row.int_val);
             }
             emit_feedback(MenuSoundEvent::Select);
             ensure_page_loaded(true);
             break;
         case RowKind::FloatSlider:
             if (row.on_activate) {
-                try { row.on_activate(); } catch (...) {}
+                invoke_row_callback(row.on_activate);
             } else if (row.on_float) {
-                try { row.on_float(row.float_val); } catch (...) {}
+                invoke_row_callback(row.on_float, row.float_val);
             }
             emit_feedback(MenuSoundEvent::Select);
             ensure_page_loaded(true);
             break;
         case RowKind::Choice:
             if (row.on_activate) {
-                try { row.on_activate(); } catch (...) {}
+                invoke_row_callback(row.on_activate);
                 emit_feedback(MenuSoundEvent::Select);
                 ensure_page_loaded(true);
             } else {
@@ -1729,7 +1734,7 @@ void MenuUi::nav_secondary() {
     const int raw_idx = filtered_indices_[static_cast<std::size_t>(selected_index_)];
     const MenuRow row = active_page_.rows[static_cast<std::size_t>(raw_idx)];
     if (row.on_secondary) {
-        try { row.on_secondary(); } catch (...) {}
+        invoke_row_callback(row.on_secondary);
         emit_feedback(MenuSoundEvent::Favorite);
         ensure_page_loaded(true);
     }
@@ -1875,7 +1880,10 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const float title_size = header_h * 0.44f * (text_scale / ui_scale);
 
         const float sub_y = menu_y + header_h;
-        const float filter_y = sub_y + sub_h;
+        const char* script_banner = script_status_banner(hud.script_tick_status);
+        const float banner_y = sub_y + sub_h;
+        const float banner_h = script_banner ? row_h : 0.0f;
+        const float filter_y = banner_y + banner_h;
         const float list_y = filter_y + filter_h;
         const float footer_y = list_y + list_h;
         const float total_main_h = (footer_y + footer_h) - menu_y;
@@ -2004,6 +2012,16 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
         dl->AddText(f_bold, sub_size, ImVec2(menu_x + menu_w - pad_x - cnt_sz.x, cnt_text_y),
                     IM_COL32(240, 244, 248, 250), counter_buf);
+
+        if (script_banner != nullptr) {
+            dl->AddRectFilled(ImVec2(menu_x, banner_y), ImVec2(menu_x + menu_w, filter_y),
+                              IM_COL32(69, 43, 16, 255));
+            const float available_w = std::max(1.0f, menu_w - 2.0f * pad_x);
+            const float text_w = f_bold->CalcTextSizeA(body_size, FLT_MAX, 0.0f, script_banner).x;
+            const float banner_font = body_size * std::min(1.0f, available_w / std::max(1.0f, text_w));
+            dl->AddText(f_bold, banner_font, ImVec2(menu_x + pad_x, banner_y + (banner_h - banner_font) * 0.5f),
+                        IM_COL32(255, 219, 152, 255), script_banner);
+        }
 
         // -----------------------------------------------------------------
         // 2b. Compact Interactive Filter / Text Prompt Bar

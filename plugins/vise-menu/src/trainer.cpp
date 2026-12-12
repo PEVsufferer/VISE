@@ -227,6 +227,7 @@ struct WeaponKeyEntry {
 
 // Verified GTA VI 1.0.2.1 32-bit weapon keys (validated via IS_WEAPON_VALID and
 // granted individually via Scarlett's weapon inventory transaction).
+constexpr uint32_t kCoilShocker = 0xF591E1D5u; // weaponspec_special_stungun_default
 constexpr std::array<WeaponKeyEntry, 106> kWeaponCatalog = {{
     // Pistols (8)
     {0x63701876u, "Duke 1922",                   "weap_cat_pistols",      120u},
@@ -290,7 +291,7 @@ constexpr std::array<WeaponKeyEntry, 106> kWeaponCatalog = {{
     {0x1FEF3CBDu, "Hauners H-AT RPG",            "weap_cat_heavy",         20u},
     {0x9A605B86u, "Hillinger Boomer",            "weap_cat_heavy",         20u},
     {0xCECD88ABu, "Arras Flasher",               "weap_cat_heavy",         25u},
-    {0xF591E1D5u, "Coil Shocker",                "weap_cat_heavy",         25u},
+    {kCoilShocker, "Coil Shocker",                "weap_cat_heavy",         25u},
     // Explosives (4)
     {0x82ACE2D4u, "Flash Grenade",               "weap_cat_explosives",    10u},
     {0xC24E18BFu, "Frag Grenade",                "weap_cat_explosives",    10u},
@@ -961,7 +962,15 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
     prev_veh_invisible_ = false;
     veh_rainbow_timer_ = 0.0;
     veh_rainbow_index_ = 0u;
+    script_tick_count_.store(0, std::memory_order_relaxed);
+    warned_waiting_for_script_.store(false, std::memory_order_relaxed);
+    fast_run_reset_pending_.store(true, std::memory_order_relaxed);
+    focus_refresh_timer_ = 0.0;
     cached_paint_catalog_.clear();
+    vehicle_paint_catalog_.clear();
+    paint_catalog_vehicle_ = {};
+    next_paint_catalog_scan_ = 0.0;
+    next_vehicle_paint_scan_ = 0.0;
     reset_runtime_ext(this);
     load_favorites();
     load_saved_locations();
@@ -1051,6 +1060,13 @@ void Trainer::set_settings_sink(std::function<void(const MenuSettings&)> sink) {
     settings_sink_ = std::move(sink);
 }
 
+void Trainer::warn_if_waiting_for_script() {
+    if (script_tick_count_.load(std::memory_order_acquire) == 0 &&
+        !warned_waiting_for_script_.exchange(true, std::memory_order_relaxed)) {
+        log(VISE_LOG_WARN, "[vise-menu] Waiting for game script thread (actions inactive). No script tick has fired.");
+    }
+}
+
 void Trainer::enqueue(std::function<void()> fn) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
@@ -1137,6 +1153,8 @@ void Trainer::on_script_tick(double dt_seconds) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
     }
+    last_script_tick_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
+    script_tick_count_.fetch_add(1, std::memory_order_release);
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
     uptime_seconds_ += dt;
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
@@ -1150,6 +1168,33 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     if (inv_.ready()) {
+        if (menu_open_.load(std::memory_order_acquire)) {
+            // The PAD native accepts action hashes. Keep look, steering and pause available.
+            static constexpr std::string_view controls[] = {
+                "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN", "INPUT_GAME_MENU_LEFT", "INPUT_GAME_MENU_RIGHT",
+                "INPUT_GAME_MENU_ACCEPT", "INPUT_GAME_MENU_CANCEL", "INPUT_GAME_MENU_OPTION",
+                "INPUT_GAME_MENU_TAB_LEFT", "INPUT_GAME_MENU_TAB_RIGHT",
+                "INPUT_FRONTEND_UP", "INPUT_FRONTEND_DOWN", "INPUT_FRONTEND_LEFT", "INPUT_FRONTEND_RIGHT",
+                "INPUT_FRONTEND_ACCEPT", "INPUT_FRONTEND_CANCEL", "INPUT_FRONTEND_X", "INPUT_FRONTEND_Y",
+                "INPUT_PHONE", "INPUT_CELLPHONE_CANCEL", "INPUT_HUD_SPECIAL", "INPUT_SPECIAL_ABILITY",
+                "INPUT_JUMP", "INPUT_SPRINT", "INPUT_ENTER", "INPUT_VEH_EXIT", "INPUT_ATTACK", "INPUT_AIM",
+                "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY", "INPUT_RELOAD", "INPUT_OPEN_WHEEL_MENU",
+                "INPUT_CONTEXT", "INPUT_CONTEXT_Y", "INPUT_COVER", "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
+                "INPUT_VEH_HORN", "INPUT_VEH_HANDBRAKE",
+            };
+            static constexpr auto hashes = [] {
+                std::array<uint32_t, std::size(controls)> result{};
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    result[i] = natives::joaat32(controls[i]);
+                }
+                return result;
+            }();
+            for (const int32_t group : {0, 2}) {
+                for (const uint32_t control : hashes) {
+                    inv_.call<void>(natives::hash::DISABLE_CONTROL_ACTION, group, control, true);
+                }
+            }
+        }
         poll_quick_hotkeys();
     }
 
@@ -1722,8 +1767,7 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     const bool in_veh = !dead && get_player_vehicle(ped).valid();
     const bool paused = dead || (!cst.first_person_in_vehicles && in_veh);
 
-    const bool native_avail = scarlett::firstperson_native_supported(nullptr);
-    const bool use_native = (cst.first_person_mode == 0) && native_avail;
+    const bool use_native = cst.first_person_mode == 0 && scarlett::firstperson_native_supported(nullptr);
 
     if (use_native) {
         if (fp_cam_handle_ >= 0) {
@@ -1793,11 +1837,12 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     rot.x = std::clamp(rot.x, -1.48f, 1.48f);
     rot.y = 0.0f;
 
-    const vise::Vec3 fwd = cam_rot_rad_to_forward(rot);
+    // Keep the eye ahead of the head even at steep pitch angles.
+    const vise::Vec3 fwd = cam_rot_rad_to_forward({0.0f, 0.0f, rot.z});
     const vise::Vec3 eye_pos{
         head_pos.x + fwd.x * fwd_off,
         head_pos.y + fwd.y * fwd_off,
-        head_pos.z + fwd.z * fwd_off + up_off,
+        head_pos.z + up_off,
     };
 
     if (fp_cam_handle_ < 0) {
@@ -1824,18 +1869,26 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
             inv_.call<void>(natives::hash::SET_CAM_ROT, fp_cam_handle_, rot, static_cast<int32_t>(2), false);
             inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, fov);
         }
-        inv_.call<void>(natives::hash::SET_CAM_NEAR_CLIP, fp_cam_handle_, 0.05f);
+        inv_.call<void>(natives::hash::SET_CAM_NEAR_CLIP, fp_cam_handle_, 0.12f);
         inv_.call<void>(natives::hash::SET_CAM_ACTIVE, fp_cam_handle_, true);
         inv_.call<void>(natives::hash::RENDER_SCRIPT_CAMS,
                         true, false, static_cast<int32_t>(0), true, false, static_cast<int32_t>(0));
         last_fp_fov_ = fov;
+        last_fp_pos_ = eye_pos;
+        last_fp_rot_ = rot;
         fp_using_script_cam_ = true;
         prev_first_person_ = true;
         return;
     }
 
-    inv_.call<void>(natives::hash::SET_CAM_COORD, fp_cam_handle_, eye_pos, false);
-    inv_.call<void>(natives::hash::SET_CAM_ROT, fp_cam_handle_, rot, static_cast<int32_t>(2), false);
+    if (eye_pos.x != last_fp_pos_.x || eye_pos.y != last_fp_pos_.y || eye_pos.z != last_fp_pos_.z) {
+        inv_.call<void>(natives::hash::SET_CAM_COORD, fp_cam_handle_, eye_pos, false);
+        last_fp_pos_ = eye_pos;
+    }
+    if (rot.x != last_fp_rot_.x || rot.z != last_fp_rot_.z) {
+        inv_.call<void>(natives::hash::SET_CAM_ROT, fp_cam_handle_, rot, static_cast<int32_t>(2), false);
+        last_fp_rot_ = rot;
+    }
     if (std::fabs(fov - last_fp_fov_) > 0.01f) {
         inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, fov);
         last_fp_fov_ = fov;
@@ -2554,7 +2607,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         }
     };
     const bool on_foot = !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
-    if (st.fast_run_mult > 1.01f && on_foot) {
+    if (st.fast_run_mult > kNormalRunSpeed && on_foot) {
         const bool same_ped = handles_equal(ext.fast_run_ped, ped);
         if (ext.fast_run_ped.valid() && !same_ped) {
             clear_move_rate(ext.fast_run_ped);
@@ -2587,20 +2640,36 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         }
         ext.fast_run_ped = ped;
         last_fast_run_mult_ = st.fast_run_mult;
-    } else if (last_fast_run_mult_ > 1.01f || ext.fast_run_ped.valid() || ext.fast_run_scripted ||
-               ext.fast_run_has_prev || fast_run_engine_.is_active()) {
+    } else if (fast_run_needs_reset(st.fast_run_mult, fast_run_reset_pending_.load(std::memory_order_acquire),
+                                   last_fast_run_mult_ > kNormalRunSpeed || ext.fast_run_ped.valid() ||
+                                   ext.fast_run_scripted || ext.fast_run_has_prev || fast_run_engine_.is_active())) {
+        if (st.fast_run_mult == kNormalRunSpeed) {
+            fast_run_reset_pending_.store(false, std::memory_order_release);
+        }
         fast_run_engine_.deactivate();
         if (ext.fast_run_ped.valid() && !handles_equal(ext.fast_run_ped, ped)) {
             clear_move_rate(ext.fast_run_ped);
         }
         clear_move_rate(ped);
-        if (ext.fast_run_scripted) {
-            inv_.call<void>(natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER);
-            ext.fast_run_scripted = false;
-        }
+        inv_.call<void>(natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER);
+        ext.fast_run_scripted = false;
         ext.fast_run_has_prev = false;
         ext.fast_run_ped = {};
         last_fast_run_mult_ = 1.0f;
+    }
+
+    if (!st.infinite_focus) {
+        focus_refresh_timer_ = 0.0;
+    } else {
+        focus_refresh_timer_ -= dt;
+        if (focus_refresh_timer_ <= 0.0) {
+            focus_refresh_timer_ = 0.25;
+            constexpr int32_t slot = 0;
+            if (inv_.call<bool>(natives::hash::IS_SPECIAL_ABILITY_ENABLED, ped, slot) &&
+                inv_.call<float>(natives::hash::GET_PLAYER_SPECIAL_ABILITY_METER, ped, slot) < 99.9f) {
+                inv_.call<void>(natives::hash::CHANGE_PED_SPECIAL_ABILITY_METER, ped, slot, 100.0f, true, false);
+            }
+        }
     }
 
     // Infinite stamina (binary-verified 1.0.2.1 PCF_InfiniteStamina = 540 + fraction 1.0f + depletion 0.0f + recharge 10.0f)
@@ -2829,6 +2898,45 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         ext.everyone_ignore_ped = {};
         prev_everyone_ignore_ = false;
     }
+}
+
+bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset) {
+    if (uptime_seconds_ >= next_paint_catalog_scan_ && cached_paint_catalog_.empty()) {
+        cached_paint_catalog_ = scarlett::enumerate_paint_mod_items(inv_);
+        next_paint_catalog_scan_ = uptime_seconds_ + 2.0;
+    }
+    const auto apply_slot = [&](uint32_t slot, uint8_t r, uint8_t g, uint8_t b) {
+        const auto install = [&](const std::vector<scarlett::PaintModItem>& items) {
+            uint32_t hash = 0;
+            const bool found = scarlett::find_closest_paint_mod_item(items, r, g, b, slot, hash);
+            if (!found || std::none_of(items.begin(), items.end(), [=](const auto& item) {
+                    return item.slot_hash == slot && item.mod_item_hash == hash;
+                })) {
+                return false;
+            }
+            vise::NativeCall call{};
+            call.push_handle(vehicle);
+            call.push_u32(hash);
+            call.push_bool(false);
+            return inv_.call_raw(natives::hash::SET_VEHICLE_MOD_ADD, call);
+        };
+        if (install(cached_paint_catalog_)) {
+            return true;
+        }
+        if (!handles_equal(paint_catalog_vehicle_, vehicle)) {
+            paint_catalog_vehicle_ = vehicle;
+            vehicle_paint_catalog_.clear();
+            next_vehicle_paint_scan_ = 0.0;
+        }
+        if (vehicle_paint_catalog_.empty() && uptime_seconds_ >= next_vehicle_paint_scan_) {
+            vehicle_paint_catalog_ = scarlett::enumerate_vehicle_paint_items(inv_, vehicle);
+            next_vehicle_paint_scan_ = uptime_seconds_ + 2.0;
+        }
+        return install(vehicle_paint_catalog_);
+    };
+    const bool primary = apply_slot(scarlett::kSlotPaint1, preset.primary_r, preset.primary_g, preset.primary_b);
+    const bool secondary = apply_slot(scarlett::kSlotPaint2, preset.secondary_r, preset.secondary_g, preset.secondary_b);
+    return primary || secondary;
 }
 
 void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
@@ -3122,26 +3230,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
             const auto& preset = scarlett::kVehiclePaintPresets[
                 veh_rainbow_index_ % scarlett::kVehiclePaintPresets.size()];
             veh_rainbow_index_ = (veh_rainbow_index_ + 1u) % scarlett::kVehiclePaintPresets.size();
-            {
+            if (apply_paint_preset(veh, preset)) {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.last_paint_preset_name = preset.name;
-            }
-            if (cached_paint_catalog_.empty()) {
-                cached_paint_catalog_ = scarlett::enumerate_paint_mod_items(inv_);
-            }
-            uint32_t primary_hash = 0u;
-            uint32_t secondary_hash = 0u;
-            const bool ok1 = scarlett::find_closest_paint_mod_item(
-                cached_paint_catalog_, preset.primary_r, preset.primary_g, preset.primary_b,
-                scarlett::kSlotPaint1, primary_hash);
-            const bool ok2 = scarlett::find_closest_paint_mod_item(
-                cached_paint_catalog_, preset.secondary_r, preset.secondary_g, preset.secondary_b,
-                scarlett::kSlotPaint2, secondary_hash);
-            if (ok1) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, primary_hash, false);
-            }
-            if (ok2 && secondary_hash != primary_hash) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, secondary_hash, false);
             }
         }
     } else {
@@ -4210,7 +4301,7 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, weapon_key, true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
         inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-        notify("Equipped " + display_name);
+        notify((weapon_key == kCoilShocker ? "Equip requested for " : "Equipped ") + display_name);
         return;
     }
 
@@ -4347,7 +4438,7 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
             ++pending_kit_granted_;
             advance_weapon_kit_queue(ped);
         } else {
-            notify("Acquired & equipped " + name);
+            notify(name == "Coil Shocker" ? "Acquired Coil Shocker. Equip requested." : "Acquired & equipped " + name);
         }
         return;
     }
@@ -5846,7 +5937,14 @@ void Trainer::advance_live_dress_cleanup(vise::NativeHandle ped) {
 
 HudState Trainer::hud_snapshot() const {
     std::lock_guard<std::mutex> lk(hud_mutex_);
-    return hud_;
+    auto snapshot = hud_;
+    if (script_tick_count_.load(std::memory_order_acquire) == 0) {
+        snapshot.script_tick_status = ScriptTickStatus::Waiting;
+    } else if (std::chrono::steady_clock::now() -
+               last_script_tick_.load(std::memory_order_relaxed) > std::chrono::seconds(2)) {
+        snapshot.script_tick_status = ScriptTickStatus::Stalled;
+    }
+    return snapshot;
 }
 
 LiveDiagnosticsSnapshot Trainer::diagnostics_snapshot() const {
@@ -7007,6 +7105,10 @@ void Trainer::shutdown_restore() {
     veh_rainbow_timer_ = 0.0;
     veh_rainbow_index_ = 0u;
     cached_paint_catalog_.clear();
+    vehicle_paint_catalog_.clear();
+    paint_catalog_vehicle_ = {};
+    next_paint_catalog_scan_ = 0.0;
+    next_vehicle_paint_scan_ = 0.0;
     prev_seatbelt_ = false;
     prev_prevent_auto_shuffle_ = false;
     last_proofs_mask_ = 0u;
@@ -7097,6 +7199,7 @@ MenuProfileData Trainer::capture_profile_locked() const {
         prof.prefs.godmode = self_.god_mode;
         prof.prefs.never_wanted = wanted_.never_wanted;
         prof.prefs.infinite_ammo = weapon_.infinite_ammo;
+        prof.prefs.infinite_focus = self_.infinite_focus;
         prof.prefs.vehicle_godmode = vehicle_.god_mode;
         prof.prefs.seatbelt = vehicle_.seatbelt;
     }
@@ -7156,6 +7259,7 @@ MenuSettings Trainer::load_settings() {
         self_.noclip_speed = clean_prefs.noclip_speed;
         camera_.speed = clean_prefs.freecam_speed;
         save_toggles_enabled_ = clean_prefs.save_toggles;
+        self_.infinite_focus = clean_prefs.save_toggles && clean_prefs.infinite_focus;
         if (clean_prefs.save_toggles) {
             self_.god_mode = clean_prefs.godmode;
             wanted_.never_wanted = clean_prefs.never_wanted;
@@ -7212,6 +7316,7 @@ void Trainer::reset_settings_to_defaults() {
         settings_ = defaults;
         vehicle_.speedometer_mode = default_prefs.speedometer_mode();
         self_.fast_run_mult = default_prefs.fast_run_mult;
+        self_.infinite_focus = false;
         self_.super_jump = default_prefs.super_jump;
         vehicle_.boost_speed = default_prefs.boost_speed;
         weapon_.longarm_carry_limit = default_prefs.longarm_carry_limit;
@@ -7383,7 +7488,7 @@ void Trainer::apply_loadout_preset(const LoadoutPreset& raw_preset) {
         std::lock_guard<std::mutex> lk(state_mutex_);
         self_.god_mode = preset.god_mode;
         self_.super_jump = preset.super_jump;
-        self_.fast_run_mult = preset.fast_run_mult;
+        self_.fast_run_mult = sanitize_fast_run_multiplier(preset.fast_run_mult);
         wanted_.never_wanted = preset.never_wanted;
         weapon_.infinite_ammo = preset.infinite_ammo;
         weapon_.no_reload = preset.no_reload;
@@ -7738,12 +7843,29 @@ MenuPage Trainer::build_self_page() {
     p.rows.push_back(make_float_slider("Fast Run Speed", "Overrides ped movement rate (1.0x to 3.0x).",
         st.fast_run_mult, 1.0f, 3.0f, 0.25f, "%.2fx",
         [this](float v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); self_.fast_run_mult = std::clamp(v, 1.0f, 3.0f); }
-            maybe_auto_save_profile();
+            const float speed = sanitize_fast_run_multiplier(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                self_.fast_run_mult = speed;
+                if (speed == kNormalRunSpeed) {
+                    fast_run_reset_pending_.store(true, std::memory_order_release);
+                }
+            }
+            if (speed == kNormalRunSpeed) {
+                (void)save_profile();
+            } else {
+                maybe_auto_save_profile();
+            }
         }));
 
     p.rows.push_back(make_toggle("Infinite Stamina", "Keeps sprint and swim stamina permanently full (PCF_InfiniteStamina=540 + stamina multipliers).", st.infinite_stamina,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_stamina = v; }));
+
+    p.rows.push_back(make_toggle("Infinite Focus", "Refills Focus while the current character's special ability is unlocked.",
+        st.infinite_focus, [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_focus = v; }
+            maybe_auto_save_toggles();
+        }));
 
     p.rows.push_back(make_toggle("Never Drown", "Disables underwater drowning via PCF_DrownsInWater=211 (false).", st.never_drown,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.never_drown = v; }));
@@ -7866,49 +7988,55 @@ MenuPage Trainer::build_self_page() {
         },
         bucket_label));
 
-    auto add_cash_row = [&](const char* label, int64_t delta) {
+    auto cash_row = [&](const char* label, int64_t amount, bool set_balance = false) {
         p.rows.push_back(make_action(label,
-            "Adds cash directly to the selected currency bucket (" + bucket_label + ").",
-            [this, delta]() {
-                scarlett::CashBucket b = scarlett::CashBucket::Wallet;
+            "Updates " + bucket_label + " cash. Wallet limit: $1,000,000 to protect BuckMe purchases. "
+            "Use Remove Cash or Set Cash to recover an over-limit wallet.",
+            [this, amount, set_balance]() {
+                scarlett::CashBucket bucket;
                 {
                     std::lock_guard<std::mutex> lk(state_mutex_);
-                    b = clamp_cash_bucket(self_.cash_bucket);
+                    bucket = clamp_cash_bucket(self_.cash_bucket);
                 }
-                enqueue([this, b, delta]() {
-                    int64_t actual = 0;
-                    if (scarlett::add_cash_bucket(b, delta, actual)) {
-                        notify(std::string(scarlett::cash_bucket_name(b)) + " Cash: " + format_cash(actual));
+                enqueue([this, bucket, amount, set_balance]() {
+                    int64_t balance = 0;
+                    const std::string name = scarlett::cash_bucket_name(bucket);
+                    if (!scarlett::read_cash_bucket_native(inv_, get_player_ped(), bucket, balance) &&
+                        !scarlett::read_cash_bucket(bucket, balance)) {
+                        notify("Could not read " + name + " cash");
+                        return;
+                    }
+                    const auto change = scarlett::plan_cash_adjustment(bucket, balance, amount, set_balance);
+                    const bool wallet_limited = bucket == scarlett::CashBucket::Wallet && change.limited;
+                    const std::string limit = wallet_limited && change.target > 0
+                        ? " (wallet cap $1,000,000)"
+                        : (change.limited ? " (clamped to safe range)" : "");
+                    if (balance == change.target) {
+                        notify(name + " Cash: " + format_cash(balance) + limit);
+                        return;
+                    }
+                    vise::NativeCall call{};
+                    call.push_u32(scarlett::cash_bucket_pathset_hash(bucket));
+                    call.push_i64(change.native_delta);
+                    if (inv_.call_raw(natives::hash::VISE_ADD_CASH, call) && call.return_i64() >= 0) {
+                        notify(name + " Cash: " + format_cash(call.return_i64()) + limit);
                     } else {
-                        notify(std::string("Failed to update ") + scarlett::cash_bucket_name(b) + " cash");
+                        notify("Could not update " + name + " cash and HUD (requires VISE::_ADD_CASH)");
                     }
                 });
             },
             bucket_label));
     };
-    add_cash_row("Add Cash +$1,000",     1000LL);
-    add_cash_row("Add Cash +$10,000",    10000LL);
-    add_cash_row("Add Cash +$100,000",   100000LL);
-    add_cash_row("Add Cash +$1,000,000", 1000000LL);
-
-    p.rows.push_back(make_action("Set Cash to $10,000,000",
-        "Sets selected currency bucket (" + bucket_label + ") balance directly to $10,000,000.",
-        [this]() {
-            scarlett::CashBucket b = scarlett::CashBucket::Wallet;
-            {
-                std::lock_guard<std::mutex> lk(state_mutex_);
-                b = clamp_cash_bucket(self_.cash_bucket);
-            }
-            enqueue([this, b]() {
-                int64_t actual = 0;
-                if (scarlett::set_cash_bucket(b, 10000000LL, actual)) {
-                    notify(std::string(scarlett::cash_bucket_name(b)) + " Cash: " + format_cash(actual));
-                } else {
-                    notify(std::string("Failed to set ") + scarlett::cash_bucket_name(b) + " cash");
-                }
-            });
-        },
-        bucket_label));
+    cash_row("Add Cash +$1,000",       1'000);
+    cash_row("Add Cash +$10,000",     10'000);
+    cash_row("Add Cash +$100,000",   100'000);
+    cash_row("Add Cash +$1,000,000", 1'000'000);
+    cash_row("Remove Cash -$1,000",       -1'000);
+    cash_row("Remove Cash -$10,000",     -10'000);
+    cash_row("Remove Cash -$100,000",   -100'000);
+    cash_row("Remove Cash -$1,000,000", -1'000'000);
+    cash_row("Set Cash to $10,000",   10'000, true);
+    cash_row("Set Cash to $100,000", 100'000, true);
 
     p.rows.push_back(make_action("Unstick / Rescue Self", "Unfreezes ped/vehicle, restores collision and clears tasks.",
         [this]() {
@@ -8935,38 +9063,23 @@ MenuPage Trainer::build_vehicle_mods_page() {
                       preset.primary_r, preset.primary_g, preset.primary_b);
         p.rows.push_back(make_action(
             "Paint: " + pname,
-            preset.description,
+            std::string(preset.description) + " Uses the closest paint items available on this build.",
             [this, preset, pname]() {
-                {
-                    std::lock_guard<std::mutex> lk(state_mutex_);
-                    vehicle_.last_paint_preset_name = pname;
-                }
                 enqueue([this, preset, pname]() {
                     const auto veh = get_player_vehicle(get_player_ped());
                     if (!veh.valid()) {
                         notify("Not in a vehicle");
                         return;
                     }
-                    const auto paints = scarlett::enumerate_paint_mod_items(inv_);
-                    uint32_t primary_hash = 0u;
-                    uint32_t secondary_hash = 0u;
-                    const bool ok1 = scarlett::find_closest_paint_mod_item(
-                        paints, preset.primary_r, preset.primary_g, preset.primary_b,
-                        scarlett::kSlotPaint1, primary_hash);
-                    const bool ok2 = scarlett::find_closest_paint_mod_item(
-                        paints, preset.secondary_r, preset.secondary_g, preset.secondary_b,
-                        scarlett::kSlotPaint2, secondary_hash);
-                    if (!ok1 && !ok2) {
-                        notify("Paint catalog unavailable (requires live 1.0.2.1 g_ModItemCatalog)");
+                    if (!apply_paint_preset(veh, preset)) {
+                        notify("No compatible paint items are available for this vehicle");
                         return;
                     }
-                    if (ok1) {
-                        inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, primary_hash, false);
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        vehicle_.last_paint_preset_name = pname;
                     }
-                    if (ok2 && secondary_hash != primary_hash) {
-                        inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, secondary_hash, false);
-                    }
-                    notify("Applied paint preset: " + pname);
+                    notify("Requested paint preset: " + pname);
                 });
             },
             rgb_badge));
@@ -10459,7 +10572,9 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
         std::snprintf(hexbuf, sizeof(hexbuf), "0x%08X", key);
         p.rows.push_back(make_action(
             display,
-            "Acquires (or equips if owned) '" + display + "' via Scarlett inventory transaction.",
+            key == kCoilShocker
+                ? "Requests the Coil Shocker (taser). The game may reject giving or equipping it for this character."
+                : "Acquires (or equips if owned) '" + display + "' via Scarlett inventory transaction.",
             [this, key, display, ammo]() {
                 enqueue([this, key, display, ammo]() {
                     const auto ped = get_player_ped();
@@ -11282,7 +11397,8 @@ MenuPage Trainer::build_camera_page() {
 
     p.rows.push_back(make_float_slider(
         "First-Person FOV",
-        "Field of view in degrees for Scripted Eye Cam mode (50-110 deg).",
+        "Sets the FOV of the reusable Scripted Eye Cam (50-110 degrees). The eye camera sits ahead of the head "
+        "with a 12 cm near clip to reduce body clipping. Native first-person uses the game's own FOV.",
         sanitize_first_person_fov(cst.first_person_fov), kMinFirstPersonFovDeg, kMaxFirstPersonFovDeg, 2.0f, "%.0f deg",
         [this](float v) {
             const float clamped = sanitize_first_person_fov(v);
@@ -11290,12 +11406,6 @@ MenuPage Trainer::build_camera_page() {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 camera_.first_person_fov = clamped;
             }
-            enqueue([this, clamped]() {
-                if (fp_cam_handle_ >= 0 && inv_.call<bool>(natives::hash::DOES_CAM_EXIST, fp_cam_handle_)) {
-                    inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, clamped);
-                    last_fp_fov_ = clamped;
-                }
-            });
         }));
 
     p.rows.push_back(make_float_slider(
