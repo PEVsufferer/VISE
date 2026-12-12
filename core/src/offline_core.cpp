@@ -172,6 +172,36 @@ bool valid_event_payload(vise_str_view_t payload) noexcept
 constexpr uint32_t valid_event_emit_flags =
     VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF;
 
+// The HUD/key callbacks running on this thread, innermost first, so a stop() made
+// from inside one does not wait for itself.
+struct AsyncCallbackFrame {
+    const void* owner;
+    const AsyncCallbackFrame* prev;
+};
+
+thread_local const AsyncCallbackFrame* t_async_frames = nullptr;
+
+struct AsyncFrameGuard {
+    AsyncCallbackFrame frame;
+    explicit AsyncFrameGuard(const void* owner) noexcept : frame{owner, t_async_frames}
+    {
+        t_async_frames = &frame;
+    }
+    ~AsyncFrameGuard() { t_async_frames = frame.prev; }
+    AsyncFrameGuard(const AsyncFrameGuard&) = delete;
+    AsyncFrameGuard& operator=(const AsyncFrameGuard&) = delete;
+};
+
+uint32_t own_async_frames(const void* owner) noexcept
+{
+    uint32_t count = 0u;
+    for (const auto* frame = t_async_frames; frame; frame = frame->prev) {
+        if (frame->owner == owner)
+            ++count;
+    }
+    return count;
+}
+
 } // namespace
 
 Core::Core(LogSink sink, void* log_context, bool enable_overlay) noexcept
@@ -374,8 +404,12 @@ void Core::clear(Plugin& owner) noexcept
 void Core::script_fiber_trampoline(void* slot_ptr)
 {
     auto& slot = *static_cast<ScriptSlot*>(slot_ptr);
+    const uint32_t generation = slot.generation;
     ScriptInvokeContext invoke_ctx{slot.callback, slot.user};
     const auto report = vise::core::invoke_guarded(invoke_script_thunk, &invoke_ctx);
+    // The script unregistered itself and the slot may now hold another script.
+    if (slot.generation != generation || !slot.owner)
+        return;
     if (report.faulted) {
         slot.faulted = true;
         slot.fault_report = report;
@@ -1058,20 +1092,25 @@ vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
             owner = slot->owner;
             callback = slot->callback;
             user = slot->user;
+            begin_async_callback(*owner);
         }
 
-        HudInvokeContext invoke_ctx{callback, user, draw};
-        const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
-        if (report.faulted) {
-            {
-                std::scoped_lock lock(hud_mutex_);
-                for (auto& slot : hud_slots_) {
-                    if (slot.owner == owner)
-                        erase_hud_locked(slot);
+        {
+            const AsyncFrameGuard frame(owner);
+            HudInvokeContext invoke_ctx{callback, user, draw};
+            const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
+            if (report.faulted) {
+                {
+                    std::scoped_lock lock(hud_mutex_);
+                    for (auto& slot : hud_slots_) {
+                        if (slot.owner == owner)
+                            erase_hud_locked(slot);
+                    }
                 }
+                record_async_fault(owner, "plugin hud faulted: ", report);
             }
-            record_async_fault(owner, "plugin hud faulted: ", report);
         }
+        end_async_callback(*owner);
     }
     return VISE_OK;
 }
@@ -1101,22 +1140,64 @@ vise_status_t Core::dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers
             owner = slot->owner;
             callback = slot->callback;
             user = slot->user;
+            begin_async_callback(*owner);
         }
 
-        KeyInvokeContext invoke_ctx{callback, user, vk_code, down ? 1 : 0, modifiers};
-        const auto report = vise::core::invoke_guarded(invoke_key_thunk, &invoke_ctx);
-        if (report.faulted) {
-            {
-                std::scoped_lock lock(key_mutex_);
-                for (auto& slot : key_slots_) {
-                    if (slot.owner == owner)
-                        erase_key_locked(slot);
+        {
+            const AsyncFrameGuard frame(owner);
+            KeyInvokeContext invoke_ctx{callback, user, vk_code, down ? 1 : 0, modifiers};
+            const auto report = vise::core::invoke_guarded(invoke_key_thunk, &invoke_ctx);
+            if (report.faulted) {
+                {
+                    std::scoped_lock lock(key_mutex_);
+                    for (auto& slot : key_slots_) {
+                        if (slot.owner == owner)
+                            erase_key_locked(slot);
+                    }
                 }
+                record_async_fault(owner, "plugin key faulted: ", report);
             }
-            record_async_fault(owner, "plugin key faulted: ", report);
         }
+        end_async_callback(*owner);
     }
     return VISE_OK;
+}
+
+void Core::begin_async_callback(Plugin& owner) noexcept
+{
+    std::scoped_lock lock(async_inflight_mutex_);
+    ++owner.async_inflight_;
+}
+
+void Core::end_async_callback(Plugin& owner) noexcept
+{
+    {
+        std::scoped_lock lock(async_inflight_mutex_);
+        --owner.async_inflight_;
+    }
+    async_inflight_cv_.notify_all();
+}
+
+void Core::drain_async_callbacks(Plugin& owner) noexcept
+{
+    {
+        std::scoped_lock lock(hud_mutex_);
+        for (auto& slot : hud_slots_) {
+            if (slot.owner == &owner)
+                erase_hud_locked(slot);
+        }
+    }
+    {
+        std::scoped_lock lock(key_mutex_);
+        for (auto& slot : key_slots_) {
+            if (slot.owner == &owner)
+                erase_key_locked(slot);
+        }
+    }
+    // A callback of this plugin running further up this thread's stack cannot finish first.
+    const uint32_t own = own_async_frames(&owner);
+    std::unique_lock lock(async_inflight_mutex_);
+    async_inflight_cv_.wait(lock, [&] { return owner.async_inflight_ <= own; });
 }
 
 void Core::log(vise_log_level_t level, std::string_view message) const noexcept
@@ -1265,6 +1346,8 @@ void Core::Plugin::stop() noexcept
 void Core::Plugin::finish(vise_plugin_shutdown_fn shutdown) noexcept
 {
     state_ = State::stopping;
+    // HUD/key callbacks run off the tick thread: let them return before shutdown frees their state.
+    core_.drain_async_callbacks(*this);
     if (shutdown) {
         ShutdownInvokeContext invoke_ctx{shutdown, &api_};
         const auto report = vise::core::invoke_guarded(invoke_shutdown_thunk, &invoke_ctx);

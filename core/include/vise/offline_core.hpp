@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -174,6 +175,7 @@ public:
         vise_plugin_shutdown_fn shutdown_ = nullptr;
         std::atomic<State> state_{State::stopped};
         uint32_t active_callback_depth_ = 0u;
+        uint32_t async_inflight_ = 0u; // HUD/key callbacks running; guarded by async_inflight_mutex_
     };
 
 private:
@@ -259,6 +261,9 @@ private:
     void record_async_fault(Plugin* owner, const char* prefix,
                             const vise::core::FaultReport& report) noexcept;
     void drain_async_faults() noexcept;
+    void begin_async_callback(Plugin& owner) noexcept;
+    void end_async_callback(Plugin& owner) noexcept;
+    void drain_async_callbacks(Plugin& owner) noexcept;
     void clear(Plugin& owner) noexcept;
     vise_status_t add(Plugin& owner, vise_tick_fn callback, void* user,
                       vise_handle_t& handle) noexcept;
@@ -307,6 +312,8 @@ private:
     std::size_t key_count_ = 0;
     mutable std::mutex async_fault_mutex_;
     std::vector<AsyncFault> async_faults_;
+    std::mutex async_inflight_mutex_;
+    std::condition_variable async_inflight_cv_;
     // Declared after script_slots_ so suspended fibers tear down before their slot storage.
     vise::core::FiberScheduler fiber_scheduler_{};
     LogSink sink_;

@@ -2,9 +2,13 @@
 #include <vise.hpp>
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1775,8 +1779,49 @@ bool abi_13_events()
     return true;
 }
 
+struct SlotReuse {
+    vise::Host api;
+    vise_handle_t self{};
+    vise_handle_t b{};
+    int b_runs = 0;
+    vise_status_t unregistered = VISE_ERR_INTERNAL;
+    vise_status_t registered = VISE_ERR_INTERNAL;
+};
+
+void VISE_CALL slot_reuse_b(void* user)
+{
+    auto& s = *static_cast<SlotReuse*>(user);
+    ++s.b_runs;
+    while (s.api.script_wait(1000.0) == VISE_OK) {
+    }
+}
+
+void VISE_CALL slot_reuse_a(void* user)
+{
+    auto& s = *static_cast<SlotReuse*>(user);
+    s.unregistered = s.api.unregister_script(s.self);
+    s.registered = s.api.register_script(slot_reuse_b, &s, &s.b);
+}
+
 bool abi_14_sdk()
 {
+    // 0. A script that unregisters itself and registers another script into its
+    //    freed slot must not mark that script finished when it returns.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        SlotReuse reuse{vise::Host(first_api)};
+        CHECK(reuse.api.register_script(slot_reuse_a, &reuse, &reuse.self) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(reuse.unregistered == VISE_OK && reuse.registered == VISE_OK);
+        CHECK(reuse.b.id == reuse.self.id && reuse.b.generation != reuse.self.generation);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(reuse.b_runs == 1 && core.script_count() == 1u);
+        CHECK(reuse.api.unregister_script(reuse.b) == VISE_OK);
+        plugin.stop();
+    }
+
     // 1. Script fibers: spawn, script_wait(0), script_wait(100), invoke_native inside fiber,
     //    slot reclamation on exit, unregister_script, and shutdown cleanup.
     {
@@ -2028,6 +2073,126 @@ bool abi_14_sdk()
     return true;
 }
 
+// HUD/key callbacks run on the render and window threads; a plugin stopped on
+// another thread must not reach its shutdown while one of them is still running.
+struct DrainState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    std::atomic<bool> shutdown_ran{false};
+    bool shutdown_seen_in_callback = false;
+    Core::Plugin* stop_self = nullptr;
+};
+
+DrainState* g_drain = nullptr;
+
+void VISE_CALL drain_shutdown(const vise_host_api_v1*)
+{
+    g_drain->shutdown_ran = true;
+}
+
+void drain_block(DrainState& s)
+{
+    std::unique_lock lock(s.mutex);
+    s.entered = true;
+    s.cv.notify_all();
+    s.cv.wait(lock, [&] { return s.release; });
+    s.shutdown_seen_in_callback = s.shutdown_ran.load();
+}
+
+void VISE_CALL drain_hud(void* user, const vise_draw_api_v1*)
+{
+    drain_block(*static_cast<DrainState*>(user));
+}
+
+void VISE_CALL drain_key(void* user, uint32_t, int32_t, uint32_t)
+{
+    drain_block(*static_cast<DrainState*>(user));
+}
+
+void VISE_CALL stop_self_hud(void* user, const vise_draw_api_v1*)
+{
+    auto& s = *static_cast<DrainState*>(user);
+    s.stop_self->stop();
+    s.shutdown_seen_in_callback = s.shutdown_ran.load();
+}
+
+// Blocks one callback in thread A, stops the plugin in thread B, and checks the
+// shutdown waits for the callback.
+bool drain_one(bool key)
+{
+    DrainState state;
+    g_drain = &state;
+    Core core(nullptr, nullptr, /*enable_overlay=*/true);
+    Core::Plugin plugin(core);
+    CHECK(plugin.start(init_first, drain_shutdown) == VISE_OK);
+    const vise::Host api(first_api);
+    vise_handle_t handle{};
+    CHECK((key ? api.register_key(drain_key, &state, &handle)
+               : api.register_hud(drain_hud, &state, &handle)) == VISE_OK);
+
+    vise_draw_api_v1 draw{};
+    draw.size = sizeof(draw);
+    std::thread dispatcher([&] {
+        if (key)
+            (void)core.dispatch_key(0x41u, true);
+        else
+            (void)core.dispatch_hud(&draw);
+    });
+    {
+        std::unique_lock lock(state.mutex);
+        state.cv.wait(lock, [&] { return state.entered; });
+    }
+    std::atomic<bool> stopped{false};
+    std::thread stopper([&] {
+        plugin.stop();
+        stopped = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool early_shutdown = state.shutdown_ran.load();
+    const bool early_stop = stopped.load();
+    {
+        std::scoped_lock lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+    dispatcher.join();
+    stopper.join();
+    g_drain = nullptr;
+
+    CHECK(!early_shutdown && !early_stop);
+    CHECK(!state.shutdown_seen_in_callback);
+    CHECK(state.shutdown_ran.load() && stopped.load());
+    CHECK((key ? core.key_count() : core.hud_count()) == 0u);
+    return true;
+}
+
+bool callback_drain()
+{
+    CHECK(drain_one(false));
+    CHECK(drain_one(true));
+
+    // A stop() from inside the plugin's own HUD callback finishes at once rather
+    // than waiting for itself.
+    DrainState state;
+    g_drain = &state;
+    Core core(nullptr, nullptr, /*enable_overlay=*/true);
+    Core::Plugin plugin(core);
+    state.stop_self = &plugin;
+    CHECK(plugin.start(init_first, drain_shutdown) == VISE_OK);
+    const vise::Host api(first_api);
+    vise_handle_t handle{};
+    CHECK(api.register_hud(stop_self_hud, &state, &handle) == VISE_OK);
+    vise_draw_api_v1 draw{};
+    draw.size = sizeof(draw);
+    CHECK(core.dispatch_hud(&draw) == VISE_OK);
+    g_drain = nullptr;
+    CHECK(state.shutdown_seen_in_callback && core.hud_count() == 0u);
+    CHECK(plugin.info() == nullptr);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2061,9 +2226,12 @@ int main(int argc, char** argv)
     if (scenario == "sdk_14")
         return abi_14_sdk() ? 0 : 1;
 
+    if (scenario == "callback_drain")
+        return callback_drain() ? 0 : 1;
+
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, natives_abi, events_abi, or sdk_14\n",
+        "ui_overlay, natives_abi, events_abi, sdk_14, or callback_drain\n",
         stderr);
     return 2;
 }
