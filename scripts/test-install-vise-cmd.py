@@ -304,6 +304,17 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
         self.assertEqual(self.read("scripts/mymod.luau.pre-vise.bak"), "-- unknown origin")
 
+    def test_upgrade_keeps_vise_toggled_off(self) -> None:
+        self.install("1")
+        self.move("xinput1_4.dll", "xinput1_4.dll.off")
+
+        self.install("2")
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.assertEqual(self.read("xinput1_4.dll.off"), "proxy 2")
+
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("xinput1_4.dll.off"))
+
     def test_original_xinput_is_restored_by_uninstall(self) -> None:
         self.write("xinput1_4.dll", "original")
         self.install("1")
