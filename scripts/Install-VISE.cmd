@@ -247,27 +247,64 @@ function Ensure-Directory {
     }
 }
 
-function Copy-FileLiteral {
+# Stage each file beside its destination. Replace keeps the original in
+# the same directory until the install manifest has committed.
+function Write-InstallFile {
     param(
-        [Parameter(Mandatory = $true)][string]$Source,
         [Parameter(Mandatory = $true)][string]$Destination,
-        [bool]$Overwrite = $true
+        [Parameter(Mandatory = $true, ParameterSetName = 'File')][string]$Source,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Text')][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal
     )
     $parent = [System.IO.Path]::GetDirectoryName($Destination)
-    if (-not [string]::IsNullOrWhiteSpace($parent)) {
-        Ensure-Directory -DirPath $parent
+    Ensure-Directory -DirPath $parent
+    if ([System.IO.Directory]::Exists($Destination)) {
+        throw [System.UnauthorizedAccessException]::new("Destination is a directory: $Destination")
     }
-    if (-not $Overwrite -or -not [System.IO.File]::Exists($Destination)) {
-        [System.IO.File]::Copy($Source, $Destination, $Overwrite)
-        return
-    }
-    # Copy next to the destination first, so a failed write never leaves it half-written.
-    $temp = "$Destination.vise-tmp-$PID"
+    $temp = Join-Path $parent ('.vise-new-' + [System.IO.Path]::GetRandomFileName())
+    $backup = $null
     try {
-        [System.IO.File]::Copy($Source, $temp, $true)
-        [System.IO.File]::Replace($temp, $Destination, [NullString]::Value)
+        if ($PSCmdlet.ParameterSetName -eq 'File') {
+            [System.IO.File]::Copy($Source, $temp, $false)
+        } else {
+            [System.IO.File]::WriteAllText($temp, $Text, $UTF8_NO_BOM)
+        }
+        if ([System.IO.File]::Exists($Destination)) {
+            $backup = Join-Path $parent ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
+            [System.IO.File]::Replace($temp, $Destination, $backup)
+        } else {
+            [System.IO.File]::Move($temp, $Destination)
+        }
+        $Journal.Push(@{ Path = $Destination; Backup = $backup })
     } finally {
         if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+    }
+}
+
+function Complete-InstallJournal {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal,
+        [Parameter(Mandatory = $true)][bool]$Committed
+    )
+    if (-not $Committed -and $Journal.Count) { Write-Warn 'Rolling back installer changes.' }
+    while ($Journal.Count) {
+        $entry = $Journal.Pop()
+        try {
+            if ($Committed) {
+                if ($entry.Backup) { [System.IO.File]::Delete($entry.Backup) }
+            } elseif (-not $entry.Backup) {
+                [System.IO.File]::Delete($entry.Path)
+            } elseif ([System.IO.File]::Exists($entry.Path)) {
+                [System.IO.File]::Replace($entry.Backup, $entry.Path, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($entry.Backup, $entry.Path)
+            }
+        } catch {
+            Write-Warn "Could not finish recovery for $($entry.Path): $($_.Exception.Message)"
+            if ($entry.Backup -and [System.IO.File]::Exists($entry.Backup)) {
+                Write-Warn "Original retained at $($entry.Backup)"
+            }
+        }
     }
 }
 
@@ -458,7 +495,7 @@ function Backup-PreVise {
         $candidate = "$base-$n"
         $n++
     }
-    Copy-FileLiteral -Source $LiteralPath -Destination $candidate -Overwrite $false
+    [System.IO.File]::Copy($LiteralPath, $candidate, $false)
     if ((Get-FileSha256Lower -LiteralPath $candidate) -cne $hash -or
         (Get-FileSha256Lower -LiteralPath $LiteralPath) -cne $hash) {
         throw "File changed while backing up $LiteralPath"
@@ -973,6 +1010,7 @@ function Copy-DirectoryRecursiveTracked {
         [Parameter(Mandatory = $true)][bool]$SameFolder,
         [Parameter(Mandatory = $true)][hashtable]$OldHashes,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal,
         [string[]]$PreserveIfExists = @()
     )
     $normSrc = Normalize-DirPath $SourceDir
@@ -1019,7 +1057,7 @@ function Copy-DirectoryRecursiveTracked {
                     }
                 }
             }
-            Copy-FileLiteral -Source $f.FullName -Destination $destFile -Overwrite $true
+            Write-InstallFile -Source $f.FullName -Destination $destFile -Journal $journal
             $NewHashes[$relTarget] = $srcHash
         }
         $TrackedFiles.Add($relTarget)
@@ -1058,6 +1096,8 @@ function Invoke-InstallCore {
 
     $trackedFiles = [System.Collections.Generic.List[string]]::new()
     $iniStatus = 'created'
+    $journal = [System.Collections.Stack]::new()
+    $committed = $false
 
     try {
         if (-not $sameFolder) { Assert-BundleChecksums }
@@ -1085,7 +1125,7 @@ function Invoke-InstallCore {
             $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
             $dst = Join-Path $TargetDir $liveDll
             if (-not $sameFolder) {
-                Copy-FileLiteral -Source $src -Destination $dst -Overwrite $true
+                Write-InstallFile -Source $src -Destination $dst -Journal $journal
             }
             $trackedFiles.Add($dll)
             $newHashes[$dll] = Get-FileSha256Lower -LiteralPath $src
@@ -1097,7 +1137,7 @@ function Invoke-InstallCore {
         if ([System.IO.File]::Exists($srcBundleManifest)) {
             $dstBundleManifest = Join-Path $TargetDir 'vise-bundle.json'
             if (-not $sameFolder) {
-                Copy-FileLiteral -Source $srcBundleManifest -Destination $dstBundleManifest -Overwrite $true
+                Write-InstallFile -Source $srcBundleManifest -Destination $dstBundleManifest -Journal $journal
             }
             $trackedFiles.Add('vise-bundle.json')
             Write-Ok 'Installed vise-bundle.json'
@@ -1119,7 +1159,7 @@ function Invoke-InstallCore {
             if ($record.Hashes['vise.ini']) { $newHashes['vise.ini'] = $record.Hashes['vise.ini'] }
             Write-Ok 'Preserved existing vise.ini'
         } else {
-            [System.IO.File]::WriteAllText($targetIni, $bundleIniText, $UTF8_NO_BOM)
+            Write-InstallFile -Destination $targetIni -Text $bundleIniText -Journal $journal
             $iniStatus = 'created'
             $newHashes['vise.ini'] = Get-FileSha256Lower -LiteralPath $targetIni
             Write-Ok 'Created default vise.ini'
@@ -1127,13 +1167,13 @@ function Invoke-InstallCore {
         if ($newHashes['vise.ini']) { $trackedFiles.Add('vise.ini') }
 
         # 4. Copy profiles/, plugins/ (preserving user plugin configs), scripts/ (preserving user scripts), tools/.
-        $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
+        $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         Write-Ok "Installed profiles/ ($profilesCount file(s))"
 
-        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -PreserveIfExists $PRESERVED_PLUGIN_FILES
+        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
 
-        $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
+        $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         Write-Ok "Installed scripts/ ($scriptsCount file(s))"
 
         # Clean up legacy pre-v0.4 active starter files that were moved into
@@ -1163,7 +1203,9 @@ function Invoke-InstallCore {
                             Write-Info "Backed up $($item.Active) to $bak"
                         }
                     }
-                    [System.IO.File]::Delete($oldFile)
+                    $retired = Join-Path (Split-Path -Parent $oldFile) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
+                    [System.IO.File]::Move($oldFile, $retired)
+                    $journal.Push(@{ Path = $oldFile; Backup = $retired })
                     Write-Ok "Removed retired starter '$($item.Active)' (now in $($item.Moved))"
                 } catch {}
             }
@@ -1171,7 +1213,7 @@ function Invoke-InstallCore {
 
         $bundleToolsDir = Join-Path $BundleDir 'tools'
         if ([System.IO.Directory]::Exists($bundleToolsDir)) {
-            $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
+            $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
             Write-Ok "Installed tools/ ($toolsCount file(s))"
         }
 
@@ -1183,17 +1225,17 @@ function Invoke-InstallCore {
 
         $bundleModsDir = Join-Path $BundleDir 'mods'
         if ([System.IO.Directory]::Exists($bundleModsDir)) {
-            $null = Copy-DirectoryRecursiveTracked -SourceDir $bundleModsDir -DestRoot $TargetDir -RelRoot 'mods' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes
+            $null = Copy-DirectoryRecursiveTracked -SourceDir $bundleModsDir -DestRoot $TargetDir -RelRoot 'mods' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         }
 
         $dstModsReadme   = Join-Path $modsDir 'README.txt'
         $dstStreamReadme = Join-Path $streamDir 'README.txt'
         if (-not [System.IO.File]::Exists($dstModsReadme)) {
-            [System.IO.File]::WriteAllText($dstModsReadme, $DEFAULT_MODS_README, $UTF8_NO_BOM)
+            Write-InstallFile -Destination $dstModsReadme -Text $DEFAULT_MODS_README -Journal $journal
             $trackedFiles.Add('mods/README.txt')
         }
         if (-not [System.IO.File]::Exists($dstStreamReadme)) {
-            [System.IO.File]::WriteAllText($dstStreamReadme, $DEFAULT_STREAM_README, $UTF8_NO_BOM)
+            Write-InstallFile -Destination $dstStreamReadme -Text $DEFAULT_STREAM_README -Journal $journal
             $trackedFiles.Add('mods/stream/README.txt')
         }
         Write-Ok 'Prepared mods/ and mods/stream/ (existing user mods preserved)'
@@ -1211,7 +1253,9 @@ function Invoke-InstallCore {
         }
         $manifestPath = Join-Path $TargetDir $MANIFEST_NAME
         $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
-        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $UTF8_NO_BOM)
+        Write-InstallFile -Destination $manifestPath -Text $manifestJson -Journal $journal
+
+        $committed = $true
 
         # 7. Summary banner.
         $installedPlugins = @()
@@ -1258,6 +1302,8 @@ function Invoke-InstallCore {
         Write-Host ''
         Write-Err "Install failed: $($_.Exception.Message)"
         return 1
+    } finally {
+        Complete-InstallJournal -Journal $journal -Committed $committed
     }
 }
 

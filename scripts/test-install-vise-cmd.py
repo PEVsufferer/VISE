@@ -110,6 +110,49 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertFalse(self.exists("vise_core.dll"))
         self.assertFalse(self.exists("xinput1_4.dll"))
 
+    def test_late_write_failure_rolls_back_upgrade_and_starter_retirement(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "scripts/reminder.luau").write_bytes(b"old starter")
+        self.run_installer("/install")
+        self.move("plugins/vise-menu.asi", "plugins/.disabled/vise-menu.asi")
+        self.write("tools", "file blocks new directory")
+
+        def inventory() -> dict:
+            return {p.relative_to(self.runner): p.read_bytes()
+                    for p in self.runner.rglob("*") if p.is_file()}
+
+        before = inventory()
+        self.make_bundle("2")
+        (self.bundle / "scripts/new.luau").write_bytes(b"new")
+        (self.bundle / "tools").mkdir()
+        (self.bundle / "tools/tool.py").write_bytes(b"tool")
+        self.run_installer("/install", expected=3)
+        self.assertEqual(inventory(), before)
+
+    def test_locked_manifest_restores_upgrade_and_retry_cleans_snapshots(self) -> None:
+        self.install("1")
+        self.make_bundle("2")
+        manifest = self.runner / ".vise-install-manifest.json"
+        previous = manifest.read_bytes()
+        with manifest.open("rb"):
+            output = self.run_installer("/install", expected=3)
+        self.assertIn("Rolling back", output)
+        self.assertEqual(self.read("vise_core.dll"), "core 1")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
+        self.assertEqual(manifest.read_bytes(), previous)
+        self.run_installer("/install")
+        self.assertEqual(self.read("vise_core.dll"), "core 2")
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 2")
+        self.assertFalse(list(self.runner.rglob(".vise-old-*")))
+        self.assertFalse(list(self.runner.rglob(".vise-new-*")))
+
+    def test_manifest_failure_rolls_back_fresh_install(self) -> None:
+        self.make_bundle("1")
+        (self.runner / ".vise-install-manifest.json").mkdir()
+        self.run_installer("/install", expected=1)
+        self.assertEqual([p.name for p in self.runner.rglob("*") if p.is_file()], ["larp.exe"])
+
     def test_checksums_before_upgrade(self) -> None:
         self.install("1")
         self.make_bundle("2")
