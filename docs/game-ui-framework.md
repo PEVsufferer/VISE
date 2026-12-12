@@ -550,14 +550,15 @@ mints an id for the facade and `phone.remove("picture", id)` returns a reason.
   a new menu survives the callback.
 - **Prompt lifecycle.** A prompt is owned by the game script VISE is ticking in
   and disappears on a save load. `update` drops prompts whose `exists()` is
-  false. Remove your own prompts when the mod turns off; VISE has no unload
-  hook.
+  false. Remove your own prompts when the mod turns off.
 - **Offline.** `vise.native.available()` is checked before every native.
   Offline, prompts/menus/hints/labels/blips return their reason; `update` is a
   no-op; image/sound return `false` if the build lacks them.
-- **Hot reload.** No natives at load time. A hot reload leaves old prompts and
-  a menu behind until `close_all` runs in the new version or the next save
-  load; call `GameUI.close_all()` from `vise.on_unload` when available.
+- **Hot reload.** GameUI calls `close_all()` on script replacement and removal.
+  It skips shutdown because native calls are unavailable then. Call `close_all()`
+  when disabling a feature while the script stays loaded. A later call retries
+  pause rows, Settings entries and radio stations the bridge could not release.
+  Cleanup during unload is best effort because the old VM gets no more ticks.
 - **Text bytes.** Every title text is UTF-8, at most 255 bytes, with no control
   characters. The facade rejects the call before a native sees it.
 - **Menu rows of your words** borrow labels from `ListMenu.LABEL_POOL` while the

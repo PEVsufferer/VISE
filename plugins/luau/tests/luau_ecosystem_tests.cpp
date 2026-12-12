@@ -3302,6 +3302,90 @@ bool timers_and_hashes()
     return true;
 }
 
+bool gameui_cleanup()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("gameui-cleanup");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib"));
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        const auto path = std::string(name) + ".luau";
+        CHECK(std::filesystem::copy_file(lib / path, dir.path / "lib" / path));
+    }
+    struct State {
+        uint32_t next = 0;
+        std::vector<uint32_t> attempts;
+    } state;
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.pause_row_add = [](void* ctx, const char*, uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.radio_station_add = [](void* ctx, const char*, uint64_t, uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.pause_row_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& calls = static_cast<State*>(ctx)->attempts;
+        calls.push_back(id);
+        if (id == 2u || id == 4u)
+            return VISE_ERR_INVALID_ARG;
+        return id == 3u && std::count(calls.begin(), calls.end(), 3u) == 1
+                   ? VISE_ERR_UNAVAILABLE : VISE_OK;
+    };
+    bridge.radio_station_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->attempts.push_back(id);
+        return id == 2u || id == 4u ? VISE_OK : VISE_ERR_INVALID_ARG;
+    };
+    bridge.settings_section_add = bridge.pause_row_add;
+    bridge.settings_row_add_ex = [](void* ctx, uint32_t, const char*, int32_t, int32_t,
+                                    uint32_t* id) -> vise_status_t {
+        *id = ++static_cast<State*>(ctx)->next;
+        return VISE_OK;
+    };
+    bridge.settings_row_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        static_cast<State*>(ctx)->attempts.push_back(id);
+        return VISE_ERR_UNAVAILABLE;
+    };
+    bridge.settings_section_remove = bridge.pause_row_remove;
+    CHECK(dir.write("owner.luau", R"(
+        local UI = require("game_ui")
+        local done = false
+        vise.on_tick(function()
+            if done then return end
+            done = true
+            assert(UI.pause.remove(assert(UI.pause.row({text = "first"}))))
+            assert(UI.radio.remove_station(assert(UI.radio.add_station({name = "first"}))))
+            assert(UI.pause.row({text = "second"}) == 3)
+            assert(UI.radio.add_station({name = "second"}) == 4)
+            assert(UI.settings.section({title = "Display"}) == 5)
+            assert(UI.settings.row({section = 5, label = "Timer"}) == 6)
+            UI.close_all()
+        end)
+    )"));
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto settle = [&] {
+        return host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK;
+    };
+    CHECK(settle());
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+    // Section removal retires its failed row. Only the pause row needs retry.
+    CHECK(state.attempts == std::vector<uint32_t>({1u, 2u, 3u, 4u, 6u, 5u}));
+    CHECK(dir.write("owner.luau", "vise.log('replacement')"));
+    CHECK(settle());
+    CHECK(host.logs.unload_failures == 0 && host.logs.last_info() == "replacement");
+    CHECK(state.attempts == std::vector<uint32_t>({1u, 2u, 3u, 4u, 6u, 5u, 3u}));
+    host.plugin.stop();
+    return true;
+}
+
 bool settings_callbacks()
 {
     struct Settings {
@@ -7956,6 +8040,8 @@ int main(int argc, char** argv)
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
+    if (scenario == "gameui_cleanup")
+        return gameui_cleanup() ? 0 : 1;
     if (scenario == "settings_callbacks")
         return settings_callbacks() ? 0 : 1;
     if (scenario == "module_reload")
@@ -7987,7 +8073,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

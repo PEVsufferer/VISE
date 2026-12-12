@@ -47,7 +47,7 @@ local function state_for(g: NativeTable): any
     if state == nil then
         state = {
             groups = {}, pages = {}, next_id = 0, apps = {}, contacts = {},
-            settings_rows = {}, settings_sections = {},
+            pause_rows = {}, stations = {}, settings_rows = {}, settings_sections = {},
         }
         states[g] = state
     end
@@ -433,13 +433,19 @@ local function build(g: NativeTable): any
             entry.on_call = nil
             provider.phone_remove("contact", id)
         end
+        -- Keep transient failures for a later close. A removed section also
+        -- retires its rows, even if a separate row removal failed.
+        for id in pairs(state.pause_rows) do
+            provider.pause_remove(id)
+        end
+        for id in pairs(state.stations) do
+            provider.radio_remove_station(id)
+        end
         for id in pairs(state.settings_rows) do
-            state.settings_rows[id] = nil
-            pcall(g.settings.row_remove, id)
+            provider.settings_remove(id)
         end
         for id in pairs(state.settings_sections) do
-            state.settings_sections[id] = nil
-            pcall(g.settings.section_remove, id)
+            provider.settings_remove(id)
         end
     end
 
@@ -726,6 +732,7 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the pause row"
         end
+        state.pause_rows[id] = true
         return id, nil
     end
 
@@ -734,7 +741,10 @@ local function build(g: NativeTable): any
             return false, "id is not a number"
         end
         local ok, err = call(g.pause.row_remove, id)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.pause_rows[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the row removal"
         end
         return true, nil
@@ -780,7 +790,7 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the Settings row"
         end
-        state.settings_rows[id] = true
+        state.settings_rows[id] = opts.section
         return id, nil
     end
 
@@ -792,12 +802,17 @@ local function build(g: NativeTable): any
         local ok: any, err: any
         if state.settings_sections[id] then
             ok, err = call(g.settings.section_remove, id)
-            if ok ~= false then
+            if ok == true or err == "not_found" then
                 state.settings_sections[id] = nil
+                for row, section in pairs(state.settings_rows) do
+                    if section == id then
+                        state.settings_rows[row] = nil
+                    end
+                end
             end
         elseif state.settings_rows[id] then
             ok, err = call(g.settings.row_remove, id)
-            if ok ~= false then
+            if ok == true or err == "not_found" then
                 state.settings_rows[id] = nil
             end
         else
@@ -826,6 +841,7 @@ local function build(g: NativeTable): any
         if id == false or id == nil then
             return false, err or "the native bridge refused the station"
         end
+        state.stations[id] = true
         return id, nil
     end
 
@@ -834,7 +850,10 @@ local function build(g: NativeTable): any
             return false, "id is not a number"
         end
         local ok, err = call(g.radio.station_remove, id)
-        if ok == false then
+        if ok == true or err == "not_found" then
+            state.stations[id] = nil
+        end
+        if ok ~= true then
             return false, err or "the native bridge refused the station removal"
         end
         return true, nil

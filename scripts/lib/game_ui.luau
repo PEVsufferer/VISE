@@ -1648,6 +1648,18 @@ function GameUI.close_all()
     end
 end
 
+-- Reload and removal run on the script tick. Shutdown has no native context.
+if type(vise.on_unload) == "function" then
+    local registered, why = pcall(vise.on_unload, function(reason: string)
+        if reason ~= "shutdown" then
+            GameUI.close_all()
+        end
+    end)
+    if not registered then
+        log("could not register unload cleanup: " .. tostring(why))
+    end
+end
+
 refresh_capabilities()
 
 return GameUI
