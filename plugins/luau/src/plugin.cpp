@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -806,8 +807,39 @@ private:
     std::vector<Subscription> subs_;
 };
 
+// Fingerprint the bytes actually compiled, including equal-size edits on filesystems
+// with coarse timestamps. A missing or unreadable dependency can later become usable.
+using ModuleVersion = std::optional<std::size_t>;
+using ModuleVersions = std::map<std::string, ModuleVersion>;
+constexpr std::size_t max_watched_modules_per_script = 64;
+
+const char* read_module(const std::filesystem::path& directory, std::string_view name,
+                        std::size_t limit, std::string& source)
+{
+    const auto path = vise::luau::resolve_module_path(directory, name);
+    if (!path)
+        return "require() rejected invalid or missing module";
+    std::ifstream file(*path, std::ios::binary);
+    if (!file)
+        return "require() could not open module";
+    source.clear();
+    char block[8192];
+    do {
+        file.read(block, sizeof(block));
+        if (file.bad() || (file.fail() && !file.eof()))
+            return "require() failed to read module";
+        const auto count = static_cast<std::size_t>(file.gcount());
+        if (count > limit - source.size())
+            return "require() module exceeds source size limit";
+        source.append(block, count);
+    } while (!file.eof());
+    return nullptr;
+}
+
 class Script {
 public:
+    ModuleVersions dependencies;
+
     Script(vise::Host host, const Runtime* runtime_owner,
            const std::optional<vise_luau_ui_bridge_v1>* ui_bridge_slot,
            EventBus* event_bus, vise::luau::ScriptStorage* shared_storage,
@@ -3392,13 +3424,16 @@ struct Runtime {
     bool replace(std::unique_ptr<Script>& script, const std::string& source, const char* chunk,
                  vise::luau::ScriptStorage* shared_storage,
                  std::optional<std::filesystem::path> owned_storage_path,
-                 bool storage_path_rejected)
+                 bool storage_path_rejected, ModuleVersions* rejected_modules = nullptr)
     {
         auto candidate = std::make_unique<Script>(
             host, this, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
             storage_path_rejected, limits.max_storage_bytes, directory.has_value());
-        if (!candidate->load(source, chunk))
+        if (!candidate->load(source, chunk)) {
+            if (rejected_modules)
+                *rejected_modules = std::move(candidate->dependencies);
             return false;
+        }
 
         // The candidate initialized, so the running version is going away: let it clean up
         // while its VM, timers and event subscriptions are still intact.
@@ -3417,7 +3452,7 @@ struct Runtime {
     void poll_directory(double dt)
     {
         const bool was_unavailable = directory->unavailable();
-        const auto* sources = directory->poll(dt);
+        const auto* sources = directory->poll(dt, true);
         if (!was_unavailable && directory->unavailable())
             report_directory_unavailable();
         if (!sources)
@@ -3447,14 +3482,45 @@ struct Runtime {
                 return false;
             return !(keep_oversized && entry.second.active && oversized.contains(entry.first));
         });
+        // Resolve shared dependencies once per poll. Keep failed candidates separate
+        // so fixing a newly introduced import retries the edit without losing the live VM.
+        ModuleVersions current;
+        std::string buffer;
         for (const auto& [name, source] : *sources) {
             auto& entry = watched[name];
-            if (entry.loaded_source == source) {
-                entry.rejected_source.reset();
-                continue;
+            const bool running = entry.loaded_source == source;
+            const bool rejected_edit = entry.rejected_source == source;
+            if (running || rejected_edit) {
+                ModuleVersions observed;
+                auto matches = [&](const ModuleVersions& dependencies) {
+                    bool same = true;
+                    for (const auto& [key, version] : dependencies) {
+                        auto [it, inserted] = current.try_emplace(key);
+                        if (inserted && !read_module(directory->directory(), key,
+                                                     limits.max_source_bytes, buffer))
+                            it->second = std::hash<std::string>{}(buffer);
+                        observed.emplace(key, it->second);
+                        if (it->second != version)
+                            same = false;
+                    }
+                    return same;
+                };
+                if (running && matches(entry.active->dependencies)) {
+                    entry.rejected_source.reset();
+                    entry.rejected_modules.clear();
+                    entry.pending_modules.clear();
+                    continue;
+                }
+                if (rejected_edit && matches(entry.rejected_modules)) {
+                    entry.pending_modules.clear();
+                    continue;
+                }
+                if (entry.pending_modules != observed) {
+                    entry.pending_modules = std::move(observed);
+                    continue;
+                }
             }
-            if (entry.rejected_source == source)
-                continue;
+            entry.pending_modules.clear();
 
             std::string candidate_source = source;
             const std::string chunk = "@" + std::string(name.begin(), name.end());
@@ -3463,7 +3529,8 @@ struct Runtime {
             auto storage_path = vise::luau::resolve_storage_path(directory->directory(), stem);
             const bool rejected = !storage_path.has_value();
             if (replace(entry.active, source, chunk.c_str(), nullptr, std::move(storage_path),
-                        rejected)) {
+                        rejected, &entry.rejected_modules)) {
+                entry.rejected_modules.clear();
                 entry.loaded_source = std::move(candidate_source);
                 entry.rejected_source.reset();
             } else {
@@ -3571,6 +3638,8 @@ struct Runtime {
     struct WatchedScript {
         std::optional<std::string> loaded_source;
         std::optional<std::string> rejected_source;
+        ModuleVersions rejected_modules;
+        ModuleVersions pending_modules;
         std::unique_ptr<Script> active;
     };
 
@@ -4041,11 +4110,6 @@ int Script::require_module(lua_State* vm)
         return 1;
     }
 
-    const auto resolved =
-        vise::luau::resolve_module_path(self.runtime_->directory->directory(), name_view);
-    if (!resolved)
-        luaL_errorL(vm, "require() rejected invalid or missing module");
-
     for (const auto& loading_name : self.module_loading_stack_) {
         if (loading_name == module_key)
             luaL_errorL(vm, "circular require detected: %s", module_key.c_str());
@@ -4053,19 +4117,19 @@ int Script::require_module(lua_State* vm)
     if (self.module_loading_stack_.size() >= vise::luau::max_require_depth)
         luaL_errorL(vm, "require() nesting depth limit exceeded");
 
-    const std::size_t max_bytes = self.runtime_->limits.max_source_bytes;
     std::string source;
     try {
-        std::ifstream file(*resolved, std::ios::binary);
-        if (!file.is_open())
-            luaL_errorL(vm, "require() could not open module");
-        std::vector<char> buffer(max_bytes + 1u);
-        file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        if (file.bad())
-            luaL_errorL(vm, "require() failed to read module");
-        if (!file.eof() || file.gcount() > static_cast<std::streamsize>(max_bytes))
-            luaL_errorL(vm, "require() module exceeds source size limit");
-        source.assign(buffer.data(), static_cast<std::size_t>(file.gcount()));
+        const char* error = read_module(self.runtime_->directory->directory(), name_view,
+                                        self.runtime_->limits.max_source_bytes, source);
+        if (name_len <= vise::luau::max_module_name_bytes &&
+            self.dependencies.size() < max_watched_modules_per_script) {
+            ModuleVersion version;
+            if (!error)
+                version = std::hash<std::string>{}(source);
+            self.dependencies.try_emplace(module_key, version);
+        }
+        if (error)
+            luaL_errorL(vm, "%s", error);
     } catch (const std::bad_alloc&) {
         luaL_errorL(vm, "require() out of memory");
     }

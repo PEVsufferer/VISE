@@ -97,6 +97,13 @@ source leaves that VM and its timers in place. A stable deletion retires
 the script and its timers. An unreadable or oversized snapshot keeps the last
 working scripts active.
 
+The watcher tracks the first 64 distinct module names requested by each VM,
+including nested imports and missing files. Two matching polls of a changed
+`scripts/lib/` dependency reload its consumers. A failed initialization keeps
+the previous VM running and retries when the rejected source or its dependencies
+change. Restoring the running files preserves timers and subscriptions. To pick
+up changes beyond the tracking limit, edit the entry script.
+
 A `.luau` file over the source size limit is not loaded, and the log says so
 once, naming the file and the limit: `Luau script not loaded: big.luau is over
 the 262144-byte source limit (raise max_source_bytes in vise.ini or move code

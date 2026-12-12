@@ -3302,6 +3302,55 @@ bool timers_and_hashes()
     return true;
 }
 
+bool module_reload()
+{
+    TempDir dir("module-reload");
+    CHECK(!dir.path.empty());
+    CHECK(std::filesystem::create_directories(dir.path / "lib/sub"));
+    CHECK(dir.write("independent.luau", "vise.log('independent init')"));
+    CHECK(dir.write("consumer.luau", R"(
+        local value = require("wrapper")
+        vise.log("consumer init")
+        vise.on_tick(function() vise.log(value) end)
+    )"));
+    CHECK(dir.write("lib/wrapper.luau", "return require('sub/value')"));
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 1);
+
+    // Repair a missing transitive dependency without touching the root.
+    CHECK(dir.write("lib/sub/value.luau", "return 'one'"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "one");
+    CHECK(dir.write("lib/sub/value.luau", "return 'two'"));
+    CHECK(poll() && host.logs.last_info() == "one");
+    CHECK(poll() && host.logs.last_info() == "two");
+
+    // A broken edit is logged once. Reverting preserves the running VM.
+    CHECK(dir.write("lib/sub/value.luau", "return ("));
+    CHECK(poll() && poll() && poll() && poll());
+    CHECK(host.logs.reload_failures == 2 && host.logs.last_info() == "two");
+    CHECK(dir.write("lib/sub/value.luau", "return 'two'"));
+    CHECK(poll() && poll());
+    CHECK(std::filesystem::remove(dir.path / "lib/sub/value.luau"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 3 && host.logs.last_info() == "two");
+    CHECK(dir.write("lib/wrapper.luau", "return 'new'"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "new");
+    CHECK(dir.write("lib/sub/value.luau", "return 'unused'"));
+    CHECK(poll() && poll());
+    const auto& logs = host.logs.infos;
+    CHECK(std::count(logs.begin(), logs.end(), "consumer init") == 3);
+    CHECK(std::count(logs.begin(), logs.end(), "independent init") == 1);
+    CHECK(host.logs.tick_failures == 0);
+    host.plugin.stop();
+    return true;
+}
+
 bool require_and_config_limits()
 {
     // 1. Unit tests: vise.ini limit parsing and safe clamping.
@@ -7768,6 +7817,8 @@ int main(int argc, char** argv)
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
         return timers_and_hashes() ? 0 : 1;
+    if (scenario == "module_reload")
+        return module_reload() ? 0 : 1;
     if (scenario == "require_and_config")
         return require_and_config_limits() ? 0 : 1;
     if (scenario == "menu_bridge_and_libs")
@@ -7795,7 +7846,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

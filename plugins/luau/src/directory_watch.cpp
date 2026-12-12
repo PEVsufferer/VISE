@@ -158,7 +158,7 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
     return snapshot;
 }
 
-const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds)
+const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include_unchanged)
 {
     if (std::isfinite(seconds) && seconds > 0)
         until_poll_ -= seconds;
@@ -177,7 +177,7 @@ const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds)
         pending_ = true;
         return nullptr;
     }
-    if (!std::exchange(pending_, false))
+    if (!std::exchange(pending_, false) && !include_unchanged)
         return nullptr;
 
     return &observed_->sources;

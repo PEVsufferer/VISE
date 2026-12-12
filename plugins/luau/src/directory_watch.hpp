@@ -24,7 +24,8 @@ public:
     const std::filesystem::path& directory() const noexcept { return directory_; }
     std::size_t max_scripts() const noexcept { return max_scripts_; }
     std::size_t max_source_bytes() const noexcept { return max_source_bytes_; }
-    const Sources* poll(double seconds);
+    // Module consumers also need stable polls when no entry script changed.
+    const Sources* poll(double seconds, bool include_unchanged = false);
     // The `.luau` files of the snapshot poll() last returned that are over max_source_bytes.
     // They are not in its Sources; a change to this set alone also makes a new snapshot.
     const Names& oversized() const noexcept;
