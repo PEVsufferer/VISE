@@ -259,3 +259,10 @@ static_assert(sizeof(COutfitCatalog) == 0x30);
   - Pack `(uint64_t(variantHash) << 32) | uint64_t(itemHash)` and pass to `MISC::_INSERT_OUTFIT_COLLECTION_ITEM(coll, packedPair)` -> `MISC::_FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED(coll, 0, ped, 0)`!
 - **Enumerating ALL real loaded Outfit Kits:**
   Same Swiss table walk on `*(uintptr_t*)(base + 0x0AB56730) + bodyType * 0x30` (stride `0xD0` groups, `0x50`-byte `COutfitKit` entries: `+0x3C = u32 itemCount`, `+0x40 = u64* itemPairs`). Passing a kit's `kitHash` as `lo32` (`hi32 = 0`) to `MISC::_INSERT_OUTFIT_COLLECTION_ITEM` automatically expands and inserts the entire outfit kit!
+
+## In-game results
+
+What happened when these natives were called in the running game (build `1.0.2.1`, offline single player, 2026-12) is in:
+
+- [outfits-and-peds-tasks](outfits-and-peds-tasks-1.0.2.1.md): outfit collections and their natives
+- [skeleton-pose](skeleton-pose-1.0.2.1.md): writing ped pose

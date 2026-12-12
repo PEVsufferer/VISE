@@ -311,3 +311,9 @@ Every component getter below takes `uint32_t ecsHandle = *(uint32_t*)(vehPtr + 0
 - **Set Engine / Body / Petrol Tank Health:** Always pass **`[0.0f .. 1.0f]`** (`1.0f` = full health, `0.0f` = destroyed), never GTA V's `1000.0f`!
 - **Speed Boost / Top Speed:** Use `VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, speedMps, 0)` (include the mandatory 3rd `BOOL` cell!), `VEHICLE::MODIFY_VEHICLE_TOP_SPEED(veh, 100.0f)` (clamped `[-99.0f, +100.0f]`), and `VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE(veh, mult)`.
 - **Open/Close Doors & Smash Windows Safely:** Use GTA V script door indices `0..5` (`0=FL, 1=FR, 2=RL, 3=RR, 4=Bonnet, 5=Boot`) and script window indices `0..11` (`0..7` match GTA V; `8..11` for extra GTA VI windows) — never pass the raw `eDoorId` (`0..11`) or `eWindowId` (`0=Windscreen`) metadata enum values directly to script natives!
+
+## In-game results
+
+What happened when these natives were called in the running game (build `1.0.2.1`, offline single player, 2026-12) is in:
+
+- [vehicles-driving-traffic](vehicles-driving-traffic-1.0.2.1.md): control inputs, steering, rotation, driving tasks and traffic lights

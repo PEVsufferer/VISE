@@ -36,3 +36,4 @@ If you change packaging, SDK install rules, or the Windows CLI hosts (`hosts/off
 2. Add or update CTest fixtures when adding behavior or fixing bugs.
 3. Avoid breaking changes to `sdk/include/vise.h` unless coordinated with an ABI version update in [docs/abi.md](docs/abi.md).
 4. Ensure both Windows `Debug` and `Release` CI jobs pass cleanly.
+5. Confirmed a native or an offset by testing it on a real game? Add the result to the matching report listed in [docs/re-deep/README.md](docs/re-deep/README.md) as a dated row, and say how you checked it (called and read back, seen on screen, or read from memory). Results from disassembly alone stay in the reports as static findings.

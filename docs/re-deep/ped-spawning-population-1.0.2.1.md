@@ -526,3 +526,10 @@ namespace gta6_population {
     }
 }
 ```
+
+## In-game results
+
+What happened when these natives were called in the running game (build `1.0.2.1`, offline single player, 2026-12) is in:
+
+- [world-time-density](world-time-density-1.0.2.1.md): density, population type, nearby lists and pool capacities
+- [entity-lifecycle](entity-lifecycle-1.0.2.1.md): async create, deleting and the reuse hazard

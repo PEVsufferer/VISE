@@ -320,3 +320,9 @@ struct GoStraightToCoordParams {
 };
 static_assert(sizeof(GoStraightToCoordParams) == 0x50);
 ```
+
+## In-game results
+
+What happened when these natives were called in the running game (build `1.0.2.1`, offline single player, 2026-12) is in:
+
+- [outfits-and-peds-tasks](outfits-and-peds-tasks-1.0.2.1.md): ped tasks, ragdoll, shooting and weapons
