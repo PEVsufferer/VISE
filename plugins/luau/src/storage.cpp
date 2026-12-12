@@ -757,8 +757,22 @@ bool atomic_replace_file(const std::filesystem::path& tmp_path,
                          const std::filesystem::path& target_path) noexcept
 {
 #ifdef _WIN32
-    return ::MoveFileExW(tmp_path.c_str(), target_path.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    // A concurrent reader without FILE_SHARE_DELETE can briefly deny the
+    // rename even after we have closed the temporary file. Keep retries
+    // bounded on the script tick and never delete the old save to make room.
+    for (unsigned attempt = 0;; ++attempt) {
+        if (::MoveFileExW(tmp_path.c_str(), target_path.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        const DWORD error = ::GetLastError();
+        if (attempt == 8u || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION))
+            return false;
+        const DWORD attrs = ::GetFileAttributesW(target_path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+            return false;
+        ::SwitchToThread();
+    }
 #else
     std::error_code ec;
     std::filesystem::rename(tmp_path, target_path, ec);

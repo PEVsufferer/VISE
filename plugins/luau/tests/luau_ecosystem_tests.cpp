@@ -382,6 +382,28 @@ bool unit_storage_and_input()
         CHECK(!reopened.load() && reopened.size() == 0u);
     }
 
+#ifdef _WIN32
+    // An open MSVC file stream denies delete sharing, including replacement.
+    {
+        const auto path = good->parent_path() / "busy.json";
+        vise::luau::ScriptStorage store(path);
+        CHECK(store.set("value", vise::luau::DataValue(1.0)));
+        std::ifstream reader(path, std::ios::binary);
+        CHECK(reader.is_open());
+        CHECK(!store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(store.get("value") && *store.get("value") == vise::luau::DataValue(1.0));
+        reader.close();
+        vise::luau::ScriptStorage reopened(path);
+        CHECK(reopened.load() && reopened.get("value") &&
+              *reopened.get("value") == vise::luau::DataValue(1.0));
+        for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
+            CHECK(entry.path().filename().string().find("busy.json.tmp.") != 0u);
+        CHECK(store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(reopened.load() && reopened.get("value") &&
+              *reopened.get("value") == vise::luau::DataValue(2.0));
+    }
+#endif
+
     // A commit failure leaves the destination snapshot intact.
     {
         const auto blocked = good->parent_path() / "blocked.json";
