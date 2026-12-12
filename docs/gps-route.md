@@ -5,10 +5,19 @@
 ```lua
 local COLOR_OBJECTIVE = 0x0490DEB3 -- a mission's pink
 local NO_ENTITY = string.rep("\0", 16)
-local ok = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
-                            2, COLOR_OBJECTIVE, 0, x, y, z, NO_ENTITY)
--- later
-vise.native.call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", 2)
+local SLOT = 2
+local x, y, z = 120.0, -840.0, 31.0 -- the target point
+local started = false
+
+vise.on_tick(function()
+    if not started then
+        started = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
+                                   SLOT, COLOR_OBJECTIVE, 0, x, y, z, NO_ENTITY) == 1
+    end
+end)
+
+-- later, also from a tick:
+-- vise.native.call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", SLOT)
 ```
 
 - `slot`: the GPS slot, 0 to 255. Stop the route with `PATH::_STOP_ROUTE_IN_GPS_SLOT`. Slot 0 is the player's waypoint; a mod's own route keeps out of it.
@@ -16,7 +25,7 @@ vise.native.call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", 2)
 - `flags`: the params' flag word (title scripts pass 1, 4, 9 or 11). 0 keeps the default.
 - `x, y, z`: the target point, used when `entity` is 16 zero bytes or gone.
 - `entity`: a 16-byte entity handle the route follows, or 16 zero bytes.
-- Returns 1 when the game took the request, 0 when it refused it.
+- Returns 1 when the game's start native ran, 0 when VISE could not call the init or start native. The start native returns nothing, so 1 does not confirm that the game made a route. A slot outside 0 to 255 raises an error.
 
 The native runs on the game script thread like every native.
 

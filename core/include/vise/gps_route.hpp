@@ -13,7 +13,10 @@
 //            the default
 //   x, y, z  the target point, used when `entity` is all zero or gone
 //   entity   a 16-byte entity handle the route follows, or 16 zero bytes
-//   returns  1 when the game took the request, 0 when it refused the call
+//   returns  1 when the start native ran, 0 when the init or start native
+//            could not be called. The start native returns nothing, so 1 does
+//            not confirm that the game made a route. A slot outside 0..255
+//            raises an error.
 //
 // PATH::_START_SCRIPTED_GPS_ROUTE takes a reference to a script struct whose
 // target is a typed script object (its header points at a type descriptor
