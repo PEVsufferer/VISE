@@ -197,6 +197,28 @@ VISE_TEST_NOINLINE VISE_TEST_NO_UBSAN void trigger_bad_pointer_write(void* user)
     *bad_ptr = args ? args->value : 0;
 }
 
+volatile bool g_keep_recursing = true; // read each call, so no compiler sees endless recursion
+
+VISE_TEST_NOINLINE VISE_TEST_NO_UBSAN void overflow_the_stack(void* user)
+{
+    volatile char frame[4096];
+    frame[0] = 1;
+    if (g_keep_recursing)
+        overflow_the_stack(user);
+    frame[1] = frame[0];
+}
+
+// The handler needs a stack of its own to run on once the thread's is used up.
+// Twice, so whatever catching the first one changed is shown to hold.
+bool test_stack_overflow_is_contained()
+{
+    for (int round = 0; round < 2; ++round) {
+        const FaultReport report = invoke_guarded(overflow_the_stack, nullptr);
+        CHECK(report.faulted);
+    }
+    return true;
+}
+
 struct DivideArgs {
     volatile int numerator = 1;
     volatile int denominator = 0;
@@ -323,6 +345,10 @@ int main()
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
     if (!test_platform_hardware_fault_isolation())
         return 1;
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+    if (!test_stack_overflow_is_contained())
+        return 1;
+#endif
 #endif
 
     std::puts("VISE fault guard tests passed");
