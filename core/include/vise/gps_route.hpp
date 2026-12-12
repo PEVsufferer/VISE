@@ -4,7 +4,7 @@
 // mission's (own colour, not the player's waypoint), to a point or an entity.
 //
 // Lua:
-//   local ok = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
+//   local dispatched = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
 //                               slot, colour, flags, x, y, z, entity)
 //   slot     the GPS slot (0..255); stop it with PATH::_STOP_ROUTE_IN_GPS_SLOT
 //   colour   a HUD colour hash (COLOR_OBJECTIVE 0x0490DEB3 is a mission's pink);
@@ -13,11 +13,9 @@
 //            the default
 //   x, y, z  the target point, used when `entity` is all zero or gone
 //   entity   a 16-byte entity handle the route follows, or 16 zero bytes
-//   returns  1 when the start native ran, 0 when the init or start call did
-//            not complete (not offered, or it faulted, possibly after the
-//            game had begun the route). The start native returns nothing, so 1 does
-//            not confirm that the game made a route. A slot outside 0..255
-//            raises an error.
+//   returns  1 when the game start call completes and 0 if the bridge could
+//            not complete either game call. The game supplies no route status.
+//            Luau raises an error for an invalid slot or a missing VISE bridge.
 //
 // PATH::_START_SCRIPTED_GPS_ROUTE takes a reference to a script struct whose
 // target is a typed script object (its header points at a type descriptor

@@ -7,12 +7,17 @@ local COLOR_OBJECTIVE = 0x0490DEB3 -- a mission's pink
 local NO_ENTITY = string.rep("\0", 16)
 local SLOT = 2
 local x, y, z = 120.0, -840.0, 31.0 -- the target point
-local started = false
+local requested = false
 
 vise.on_tick(function()
-    if not started then
-        started = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
-                                   SLOT, COLOR_OBJECTIVE, 0, x, y, z, NO_ENTITY) == 1
+    if requested then
+        return
+    end
+    requested = true
+    local dispatched = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
+                                       SLOT, COLOR_OBJECTIVE, 0, x, y, z, NO_ENTITY)
+    if dispatched == 0 then
+        vise.log("The GPS route request did not complete")
     end
 end)
 
@@ -25,7 +30,7 @@ end)
 - `flags`: the params' flag word (title scripts pass 1, 4, 9 or 11). 0 keeps the default.
 - `x, y, z`: the target point, used when `entity` is 16 zero bytes or gone.
 - `entity`: a 16-byte entity handle the route follows, or 16 zero bytes.
-- Returns 1 when the game's start native ran, 0 when the init or start call did not complete (not offered, or it faulted, possibly after the game had begun the route). The start native returns nothing, so 1 does not confirm that the game made a route. A slot outside 0 to 255 raises an error.
+- Returns `1` when the game start call completes and `0` if VISE could not complete the initialization or start call. The game supplies no route status. A slot outside 0 to 255 or a build without `VISE::_START_GPS_ROUTE` raises a Luau error.
 
 The native runs on the game script thread like every native.
 

@@ -152,6 +152,25 @@ bool test_bad_slot_touches_nothing()
     return true;
 }
 
+bool test_failed_start_reports_incomplete_dispatch()
+{
+    NativeRegistry registry{};
+    GpsRouteNative native{&registry};
+    g_seen = {};
+    const auto fail_start = [](void*, NativeCallContext&) noexcept -> vise_status_t {
+        ++g_seen.starts;
+        return VISE_ERR_UNAVAILABLE;
+    };
+    CHECK(registry.register_native(gps_route_init_params_hash, &fake_init, nullptr, "init") ==
+               VISE_OK);
+    CHECK(registry.register_native(gps_route_start_hash, fail_start, nullptr, "start") == VISE_OK);
+    NativeCallContext ctx = route_call(2, 0u, 0u, 1.0f, 2.0f, 3.0f, 0u, 0u);
+    CHECK(gps_route_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 0);
+    CHECK(g_seen.inits == 1 && g_seen.starts == 1);
+    return true;
+}
+
 bool test_missing_game_natives()
 {
     NativeRegistry registry{};
@@ -177,6 +196,7 @@ int main()
         {"zero_keeps_defaults", test_zero_keeps_defaults},
         {"bad_slot_touches_nothing", test_bad_slot_touches_nothing},
         {"missing_game_natives", test_missing_game_natives},
+        {"failed_start_reports_incomplete_dispatch", test_failed_start_reports_incomplete_dispatch},
     };
     int failed = 0;
     for (const auto& test : tests) {

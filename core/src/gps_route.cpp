@@ -90,8 +90,9 @@ vise_status_t gps_route_native(void* user, NativeCallContext& ctx) noexcept
     put_ptr(params, kParamsSettings, nullptr);
     put_ptr(params, kParamsTarget, &target.header);
 
-    const bool started = call_with_struct(*native.natives, gps_route_start_hash, &cell);
-    ctx.set_return_i32(started ? 1 : 0);
+    // The game's start native is void. Only the dispatch status is observable.
+    const bool dispatched = call_with_struct(*native.natives, gps_route_start_hash, &cell);
+    ctx.set_return_i32(dispatched ? 1 : 0);
     return VISE_OK;
 }
 
