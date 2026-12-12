@@ -29,6 +29,9 @@
 #  include <setjmp.h>
 #  include <signal.h>
 #  include <ucontext.h>
+#  include <cstddef>
+#  include <memory>
+#  include <new>
 #endif
 
 namespace vise::core {
@@ -337,12 +340,44 @@ void fault_guard_signal_handler(int sig, siginfo_t* info, void* uctx)
     (void)raise(sig);
 }
 
+// A stack overflow leaves no stack to run the handler on, so each guarded thread
+// gets one of its own. A thread that already has one (ASan sets one) keeps it.
+struct SignalStack {
+    static constexpr std::size_t size = 64u * 1024u;
+    std::unique_ptr<std::byte[]> memory;
+
+    SignalStack() noexcept
+    {
+        stack_t current{};
+        if (sigaltstack(nullptr, &current) != 0 || (current.ss_flags & SS_DISABLE) == 0)
+            return;
+        memory.reset(new (std::nothrow) std::byte[size]);
+        if (!memory)
+            return;
+        stack_t mine{};
+        mine.ss_sp = memory.get();
+        mine.ss_size = size;
+        if (sigaltstack(&mine, nullptr) != 0)
+            memory.reset();
+    }
+
+    ~SignalStack()
+    {
+        stack_t current{};
+        if (memory && sigaltstack(nullptr, &current) == 0 && current.ss_sp == memory.get()) {
+            stack_t off{};
+            off.ss_flags = SS_DISABLE;
+            (void)sigaltstack(&off, nullptr);
+        }
+    }
+};
+
 void install_signal_guard_handlers() noexcept
 {
     std::call_once(g_signal_handlers_once, []() noexcept {
         struct sigaction sa{};
         sa.sa_sigaction = &fault_guard_signal_handler;
-        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
         sigemptyset(&sa.sa_mask);
 
         (void)sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
@@ -377,6 +412,7 @@ VISE_POSIX_NOIPA bool invoke_posix_raw(GuardedFn fn,
                                        CapturedFault* out) noexcept
 {
     install_signal_guard_handlers();
+    thread_local const SignalStack signal_stack;
 
     SignalGuardFrame frame{};
     frame.prev = tl_signal_guard;
