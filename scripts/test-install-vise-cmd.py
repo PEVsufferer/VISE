@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -71,6 +72,66 @@ class InstallViseCmdTests(unittest.TestCase):
 
     def exists(self, rel: str) -> bool:
         return (self.runner / rel).exists()
+
+    def test_in_place_install_tracks_only_verified_bundle_files(self) -> None:
+        self.make_bundle("1")
+        sums = "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
+            for p in self.bundle.rglob("*") if p.is_file()
+        )
+        (self.bundle / "SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+        shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
+        self.bundle = self.runner
+        local = (
+            "scripts/personal.luau", "scripts/.data/personal.json", "plugins/local.asi",
+            "plugins/vise-vfs.asi", "mods/stream/custom.ztd", "mods/README.txt",
+            "tools/private.py", "profiles/custom.json",
+        )
+        for path in local:
+            self.write(path, "personal")
+        self.run_installer("/install")
+        self.run_installer("/install")
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertTrue(set(local).isdisjoint(manifest["installed_files"]))
+        self.assertIn("scripts/mymod.luau", manifest["installed_files"])
+        self.run_installer("/uninstall")
+        for path in local:
+            self.assertEqual(self.read(path), "personal")
+        self.assertFalse(self.exists("scripts/mymod.luau"))
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertFalse(self.exists("vise_core.dll"))
+
+    def test_legacy_manifest_cannot_remove_runner_or_mod_data(self) -> None:
+        self.install("1")
+        name = ".vise-install-manifest.json"
+        manifest = json.loads(self.read(name))
+        personal = ("saves/slot.dat", "runner.ini", "scripts/.data/progress.json",
+                    "mods/stream/custom.ztd", "plugins/own.asi.pre-vise.bak")
+        for path in personal:
+            self.write(path, "personal")
+            manifest["installed_files"].append(path)
+            manifest["file_hashes"][path] = hashlib.sha256(b"personal").hexdigest()
+        self.write(name, json.dumps(manifest))
+        self.run_installer("/uninstall")
+        for path in personal:
+            self.assertEqual(self.read(path), "personal")
+        self.assertFalse(self.exists("vise_core.dll"))
+
+    def test_mod_readmes_and_assets_stay_user_owned(self) -> None:
+        self.write("mods/README.txt", "my instructions")
+        self.write("mods/stream/custom.ztd", "my asset")
+        self.make_bundle("1")
+        (self.bundle / "mods/stream").mkdir(parents=True)
+        (self.bundle / "mods/README.txt").write_bytes(b"bundled instructions")
+        (self.bundle / "mods/stream/custom.ztd").write_bytes(b"unrelated asset")
+        self.run_installer("/install")
+        self.assertEqual(self.read("mods/README.txt"), "my instructions")
+        self.assertEqual(self.read("mods/stream/custom.ztd"), "my asset")
+        self.write("mods/stream/README.txt", "edited instructions")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("mods/README.txt"), "my instructions")
+        self.assertEqual(self.read("mods/stream/README.txt"), "edited instructions")
+        self.assertEqual(self.read("mods/stream/custom.ztd"), "my asset")
 
     def test_preexisting_config_and_backup_survive_uninstall(self) -> None:
         self.write("vise.ini", "[vise]\ntick_hz=47\n")

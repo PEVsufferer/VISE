@@ -420,7 +420,7 @@ function Read-InstallRecord {
     $path = Join-Path $Dir $MANIFEST_NAME
     if (-not [System.IO.File]::Exists($path)) { return $record }
     try {
-        $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $data = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
         if ($data.PSObject.Properties['installed_files']) {
             $record.Files = @($data.installed_files | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ -replace '\\', '/' })
         }
@@ -434,11 +434,11 @@ function Read-InstallRecord {
     return $record
 }
 
-# Verify an extracted release before copying anything. Never open paths supplied by the list.
-function Assert-BundleChecksums {
+# Treat checksum names as lookup keys only, never as paths to open.
+function Read-BundleChecksums {
     $list = Join-Path $BundleDir 'SHA256SUMS.txt'
-    if (-not [System.IO.File]::Exists($list)) { return }
     $expected = @{}
+    if (-not [System.IO.File]::Exists($list)) { return $expected }
     foreach ($line in [System.IO.File]::ReadLines($list)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line -notmatch '^([0-9a-fA-F]{64}) [ *](.+)$') {
@@ -446,8 +446,14 @@ function Assert-BundleChecksums {
         }
         $rel = $Matches[2] -replace '\\', '/'
         if ($expected.ContainsKey($rel)) { throw "Duplicate SHA256SUMS.txt entry for $rel" }
-        $expected[$rel] = $Matches[1]
+        $expected[$rel] = $Matches[1].ToLowerInvariant()
     }
+    return $expected
+}
+
+function Assert-BundleChecksums {
+    if (-not [System.IO.File]::Exists((Join-Path $BundleDir 'SHA256SUMS.txt'))) { return }
+    $expected = Read-BundleChecksums
     foreach ($file in Get-ChildItem -LiteralPath $BundleDir -File -Recurse -Force -ErrorAction Stop) {
         $rel = $file.FullName.Substring($BundleDir.Length).TrimStart('\', '/') -replace '\\', '/'
         if ($rel -ieq 'SHA256SUMS.txt') { continue }
@@ -1001,6 +1007,22 @@ function Wait-ForRunnerClosed {
     }
 }
 
+# Old in-place installs could record unrelated runner files. Apply the same
+# payload boundaries on install and uninstall, even to a recorded path.
+function Test-ManagedPayload {
+    param([Parameter(Mandatory = $true)][string]$Rel)
+    if ($Rel -match '[:\x00-\x1f]|(^|/)(\.{1,2}|\.data)(/|$)|//|[. ](/|$)' -or
+        [System.IO.Path]::IsPathRooted($Rel)) { return $false }
+    return (
+        $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'vise-bundle.json', 'vise.ini', 'vise.log',
+                   'mods/README.txt', 'mods/stream/README.txt') -or
+        $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
+        $Rel -match '^profiles/[^/]+\.json$' -or
+        $Rel -match '^tools/[^/]+\.(py|ps1|sh|json)$' -or
+        $Rel -match '^scripts/.+\.(luau|png|wav)$'
+    )
+}
+
 function Copy-DirectoryRecursiveTracked {
     param(
         [Parameter(Mandatory = $true)][string]$SourceDir,
@@ -1030,6 +1052,8 @@ function Copy-DirectoryRecursiveTracked {
     foreach ($f in $files) {
         $relInside = $f.FullName.Substring($normSrc.Length).TrimStart('\', '/')
         $relTarget = ($RelRoot + '/' + ($relInside -replace '\\', '/'))
+        if (-not (Test-ManagedPayload -Rel $relTarget)) { continue }
+        if ($SameFolder -and -not $OldHashes[$relTarget]) { continue }
         $destRel   = Resolve-DisabledRel -Dir $DestRoot -Rel $relTarget
         $destFile  = Join-Path $DestRoot ($destRel -replace '/', '\')
         if ($preserveSet.Contains($relTarget) -and [System.IO.File]::Exists($destFile)) {
@@ -1040,7 +1064,7 @@ function Copy-DirectoryRecursiveTracked {
         $oldHash = $OldHashes[$relTarget]
         if ($SameFolder) {
             # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
-            $NewHashes[$relTarget] = if ($oldHash) { $oldHash } else { $srcHash }
+            $NewHashes[$relTarget] = $oldHash
         } else {
             $plugin = $relTarget -like 'plugins/*.asi'
             if (($plugin -or $relTarget -like 'scripts/*') -and [System.IO.File]::Exists($destFile)) {
@@ -1102,6 +1126,12 @@ function Invoke-InstallCore {
     try {
         if (-not $sameFolder) { Assert-BundleChecksums }
         $record = Read-InstallRecord -Dir $TargetDir
+        if ($sameFolder) {
+            # An extracted bundle can share its tree with personal scripts,
+            # plugins and saves. Never infer ownership from presence alone.
+            $listed = Read-BundleChecksums
+            foreach ($rel in $listed.Keys) { $record.Hashes[$rel] = $listed[$rel] }
+        }
         $newHashes = [ordered]@{}
 
         # 1. Preserve third-party proxies and local core builds before replacing either DLL.
@@ -1127,8 +1157,9 @@ function Invoke-InstallCore {
             if (-not $sameFolder) {
                 Write-InstallFile -Source $src -Destination $dst -Journal $journal
             }
+            if ($sameFolder -and -not $record.Hashes[$dll]) { continue }
             $trackedFiles.Add($dll)
-            $newHashes[$dll] = Get-FileSha256Lower -LiteralPath $src
+            $newHashes[$dll] = if ($sameFolder) { $record.Hashes[$dll] } else { Get-FileSha256Lower -LiteralPath $src }
             Write-Ok "Installed $liveDll"
         }
 
@@ -1139,7 +1170,10 @@ function Invoke-InstallCore {
             if (-not $sameFolder) {
                 Write-InstallFile -Source $srcBundleManifest -Destination $dstBundleManifest -Journal $journal
             }
-            $trackedFiles.Add('vise-bundle.json')
+            if (-not $sameFolder -or $record.Hashes['vise-bundle.json']) {
+                $trackedFiles.Add('vise-bundle.json')
+                $newHashes['vise-bundle.json'] = if ($sameFolder) { $record.Hashes['vise-bundle.json'] } else { Get-FileSha256Lower -LiteralPath $srcBundleManifest }
+            }
             Write-Ok 'Installed vise-bundle.json'
         }
 
@@ -1189,7 +1223,7 @@ function Invoke-InstallCore {
             $activeRel = $item.Active -replace '\\', '/'
             # A manifest that does not list the active path means the user put the file there.
             $userAdded = $record.Found -and ($record.Files -notcontains $activeRel)
-            if (-not $userAdded -and [System.IO.File]::Exists($oldFile) -and [System.IO.File]::Exists($movedFile)) {
+            if (-not $sameFolder -and -not $userAdded -and [System.IO.File]::Exists($oldFile) -and [System.IO.File]::Exists($movedFile)) {
                 try {
                     if ($activeRel -like 'scripts/*') {
                         $current = Get-FileSha256Lower -LiteralPath $oldFile
@@ -1223,20 +1257,23 @@ function Invoke-InstallCore {
         Ensure-Directory -DirPath $modsDir
         Ensure-Directory -DirPath $streamDir
 
-        $bundleModsDir = Join-Path $BundleDir 'mods'
-        if ([System.IO.Directory]::Exists($bundleModsDir)) {
-            $null = Copy-DirectoryRecursiveTracked -SourceDir $bundleModsDir -DestRoot $TargetDir -RelRoot 'mods' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
-        }
-
-        $dstModsReadme   = Join-Path $modsDir 'README.txt'
-        $dstStreamReadme = Join-Path $streamDir 'README.txt'
-        if (-not [System.IO.File]::Exists($dstModsReadme)) {
-            Write-InstallFile -Destination $dstModsReadme -Text $DEFAULT_MODS_README -Journal $journal
-            $trackedFiles.Add('mods/README.txt')
-        }
-        if (-not [System.IO.File]::Exists($dstStreamReadme)) {
-            Write-InstallFile -Destination $dstStreamReadme -Text $DEFAULT_STREAM_README -Journal $journal
-            $trackedFiles.Add('mods/stream/README.txt')
+        # Only seed missing guides. A runner's mods tree is never a payload.
+        foreach ($rel in @('mods/README.txt', 'mods/stream/README.txt')) {
+            $dst = Join-Path $TargetDir $rel
+            $src = Join-Path $BundleDir $rel
+            if ([System.IO.File]::Exists($dst)) {
+                if (-not $record.Hashes[$rel]) { continue }
+                $newHashes[$rel] = $record.Hashes[$rel]
+            } else {
+                if ([System.IO.File]::Exists($src)) {
+                    Write-InstallFile -Source $src -Destination $dst -Journal $journal
+                } else {
+                    $guide = if ($rel -eq 'mods/README.txt') { $DEFAULT_MODS_README } else { $DEFAULT_STREAM_README }
+                    Write-InstallFile -Text $guide -Destination $dst -Journal $journal
+                }
+                $newHashes[$rel] = Get-FileSha256Lower -LiteralPath $dst
+            }
+            $trackedFiles.Add($rel)
         }
         Write-Ok 'Prepared mods/ and mods/stream/ (existing user mods preserved)'
 
@@ -1384,19 +1421,18 @@ function Invoke-UninstallCore {
     $keepProxy = $false
     foreach ($rel in @($filesToRemove | Sort-Object)) {
         $normRel = $rel -replace '\\', '/'
-        if ($normRel -match '\.\.' -or [System.IO.Path]::IsPathRooted($normRel)) { continue }
-        if ($normRel -match '\.exe$') { continue }
+        if (-not (Test-ManagedPayload -Rel $normRel)) { continue }
         if ($protectedSet.Contains($normRel)) { continue }
         $liveRel = Resolve-DisabledRel -Dir $TargetDir -Rel $normRel
         $full = Join-Path $TargetDir ($liveRel -replace '/', '\')
         if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
         $recorded = $record.Hashes[$normRel]
-        if ($normRel -ieq 'vise.ini' -and
+        if (($normRel -ieq 'vise.ini' -or $normRel -like 'mods/*') -and
             (-not $recorded -or (Get-FileSha256Lower -LiteralPath $full) -cne $recorded)) {
             $keptEdited.Add($liveRel)
             continue
         }
-        if ($normRel -like 'scripts/*' -or $normRel -like 'plugins/*.asi' -or $normRel -ieq 'vise_core.dll') {
+        if ($normRel -match '^(scripts|plugins|tools|profiles)/' -or $normRel -in @('vise_core.dll', 'vise-bundle.json')) {
             # Remove only recorded or byte-identical bundled files. A matching
             # basename alone does not establish that VISE installed a plugin.
             $shipped = @($recorded)
@@ -1417,7 +1453,7 @@ function Invoke-UninstallCore {
             $current = Get-FileSha256Lower -LiteralPath $full
             $bundled = Join-Path $BundleDir 'xinput1_4.dll'
             if ($current -cne $recorded -and
-                -not ([System.IO.File]::Exists($bundled) -and $current -ceq (Get-FileSha256Lower -LiteralPath $bundled))) {
+                -not ($TargetDir -ine $BundleDir -and [System.IO.File]::Exists($bundled) -and $current -ceq (Get-FileSha256Lower -LiteralPath $bundled))) {
                 $keepProxy = $true
                 continue
             }
