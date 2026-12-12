@@ -1690,7 +1690,10 @@ def _read_installed_hashes(manifest_path: Path) -> Dict[str, str]:
 
 
 def _install_rel(target_dir: Path, rel: str) -> str:
-    """Where rel belongs: a plugin or script the user disabled is updated in .disabled/."""
+    """Where rel belongs: a plugin or script the user disabled is updated in .disabled/,
+    and the proxy of a toggled-off VISE is updated in xinput1_4.dll.off."""
+    if rel == "xinput1_4.dll" and (target_dir / f"{rel}.off").is_file() and not (target_dir / rel).exists():
+        return f"{rel}.off"
     folder, _, name = rel.partition("/")
     if folder in ("plugins", "scripts") and name and "/" not in name:
         disabled = f"{folder}/.disabled/{name}"

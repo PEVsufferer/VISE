@@ -397,12 +397,17 @@ function Read-InstallRecord {
     return $record
 }
 
-# Where a file lives now: a plugin or script the user moved into .disabled/ stays there.
+# Where a file lives now: a plugin or script the user moved into .disabled/ stays there,
+# and the proxy of a toggled-off VISE is xinput1_4.dll.off.
 function Resolve-DisabledRel {
     param(
         [Parameter(Mandatory = $true)][string]$Dir,
         [Parameter(Mandatory = $true)][string]$Rel
     )
+    if ($Rel -ieq 'xinput1_4.dll' -and [System.IO.File]::Exists((Join-Path $Dir "$Rel.off")) -and
+        -not [System.IO.File]::Exists((Join-Path $Dir $Rel))) {
+        return "$Rel.off"
+    }
     if ($Rel -match '^(plugins|scripts)/([^/]+)$') {
         $disabled = "$($Matches[1])/.disabled/$($Matches[2])"
         if ([System.IO.File]::Exists((Join-Path $Dir $disabled)) -and -not [System.IO.File]::Exists((Join-Path $Dir $Rel))) {
@@ -1026,7 +1031,7 @@ function Invoke-InstallCore {
 
         # 1. Back up any xinput1_4.dll VISE did not write (NEVER overwrite an existing backup!).
         $srcXinput    = Join-Path $BundleDir 'xinput1_4.dll'
-        $targetXinput = Join-Path $TargetDir 'xinput1_4.dll'
+        $targetXinput = Join-Path $TargetDir (Resolve-DisabledRel -Dir $TargetDir -Rel 'xinput1_4.dll')
         $xinputBak    = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
         if (-not $sameFolder -and [System.IO.File]::Exists($targetXinput)) {
             $current = Get-FileSha256Lower -LiteralPath $targetXinput
@@ -1042,7 +1047,7 @@ function Invoke-InstallCore {
         # 2. Core runtime DLLs.
         foreach ($dll in @('xinput1_4.dll', 'vise_core.dll')) {
             $src = Join-Path $BundleDir $dll
-            $dst = Join-Path $TargetDir $dll
+            $dst = Join-Path $TargetDir (Resolve-DisabledRel -Dir $TargetDir -Rel $dll)
             if (-not $sameFolder) {
                 Copy-FileLiteral -Source $src -Destination $dst -Overwrite $true
             }
