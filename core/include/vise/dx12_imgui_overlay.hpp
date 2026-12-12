@@ -140,6 +140,7 @@ public:
 
     using RenderCallback = void (*)(void* user);
     using RenderFn = std::function<void()>;
+    using KeyFn = std::function<void(uint32_t vk_code, bool down, uint32_t modifiers)>;
     using StatusProvider = std::function<Dx12OverlayStatus()>;
 
     struct Config {
@@ -214,6 +215,7 @@ public:
     void set_render_callback(RenderCallback callback, void* user = nullptr) noexcept;
     void set_render_fn(RenderFn fn);
     void set_hud_fn(RenderFn fn);
+    void set_key_fn(KeyFn fn);
     void set_core(vise::offline::Core* core,
                   vise::offline::Core::UiTabObserver observer = nullptr,
                   void* observer_ctx = nullptr) noexcept;
@@ -402,7 +404,9 @@ private:
     void* render_callback_user_ = nullptr;
     RenderFn render_fn_{};
     RenderFn hud_fn_{};
+    KeyFn key_fn_{};
     std::atomic<bool> has_hud_fn_{false};
+    std::atomic<bool> has_key_fn_{false};
     std::atomic<bool> use_default_window_{true};
     std::atomic<bool> prefer_warp_cfg_{false};
     vise::offline::Core* core_ = nullptr;
@@ -457,6 +461,9 @@ private:
     std::atomic<uint32_t> resize_count_{0u};
     std::atomic<HRESULT> last_hr_{S_OK};
 };
+
+// Builds a public ABI 1.4 2D overlay drawing vtable backed by the active DX12 ImGui overlay.
+vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) noexcept;
 
 } // namespace vise::core
 

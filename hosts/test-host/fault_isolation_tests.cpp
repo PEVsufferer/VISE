@@ -175,6 +175,63 @@ vise_status_t VISE_CALL healthy_event_plugin_init(const vise_host_api_v1* host,
     return api.subscribe_event("fault:boom", healthy_event_callback, nullptr, &ev_handle);
 }
 
+void VISE_CALL faulting_script_callback(void*)
+{
+    trigger_bad_read_at(0x54u);
+}
+
+vise_status_t VISE_CALL script_fault_plugin_init(const vise_host_api_v1* host,
+                                                 vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "script-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t h{};
+    return api.register_script(faulting_script_callback, nullptr, &h);
+}
+
+void VISE_CALL faulting_hud_callback(void*, const vise_draw_api_v1*)
+{
+    trigger_bad_read_at(0x58u);
+}
+
+vise_status_t VISE_CALL hud_fault_plugin_init(const vise_host_api_v1* host,
+                                              vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "hud-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t h{};
+    return api.register_hud(faulting_hud_callback, nullptr, &h);
+}
+
+void VISE_CALL faulting_key_callback(void*, uint32_t, int32_t, uint32_t)
+{
+    trigger_bad_read_at(0x5Cu);
+}
+
+vise_status_t VISE_CALL key_fault_plugin_init(const vise_host_api_v1* host,
+                                              vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "key-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t h{};
+    return api.register_key(faulting_key_callback, nullptr, &h);
+}
+
 int test_fault_during_ui_and_shutdown()
 {
     CapturedLogs logs;
@@ -254,6 +311,48 @@ int test_fault_during_ui_and_shutdown()
         return fail("core did not log rich formatted event fault telemetry");
     }
     ev_healthy_plugin.stop();
+
+    // Script fiber, HUD draw, and keyboard callback faults must all isolate & quarantine.
+    Core::Plugin script_fault_plugin(core);
+    if (script_fault_plugin.start(script_fault_plugin_init, nullptr) != VISE_OK ||
+        core.script_count() != 1u) {
+        return fail("script-fault-inline did not start cleanly");
+    }
+    if (core.dispatch(0.016) != VISE_OK || !script_fault_plugin.faulted() ||
+        script_fault_plugin.info() != nullptr || core.script_count() != 0u ||
+        script_fault_plugin.last_fault().fault_addr != 0x54u ||
+        !has_error_log(logs, "plugin script fiber faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000054", "+0x")) {
+        return fail("script fiber fault isolation did not quarantine cleanly");
+    }
+
+    Core::Plugin hud_fault_plugin(core);
+    if (hud_fault_plugin.start(hud_fault_plugin_init, nullptr) != VISE_OK ||
+        core.hud_count() != 1u) {
+        return fail("hud-fault-inline did not start cleanly");
+    }
+    vise_draw_api_v1 fake_draw{};
+    fake_draw.size = sizeof(fake_draw);
+    if (core.dispatch_hud(&fake_draw) != VISE_OK || core.hud_count() != 0u ||
+        core.dispatch(0.016) != VISE_OK || !hud_fault_plugin.faulted() ||
+        hud_fault_plugin.info() != nullptr || hud_fault_plugin.last_fault().fault_addr != 0x58u ||
+        !has_error_log(logs, "plugin hud faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000058", "+0x")) {
+        return fail("hud fault isolation did not quarantine cleanly");
+    }
+
+    Core::Plugin key_fault_plugin(core);
+    if (key_fault_plugin.start(key_fault_plugin_init, nullptr) != VISE_OK ||
+        core.key_count() != 1u) {
+        return fail("key-fault-inline did not start cleanly");
+    }
+    if (core.dispatch_key(0x70u, true, VISE_KEY_MOD_NONE) != VISE_OK || core.key_count() != 0u ||
+        core.dispatch(0.016) != VISE_OK || !key_fault_plugin.faulted() ||
+        key_fault_plugin.info() != nullptr || key_fault_plugin.last_fault().fault_addr != 0x5Cu ||
+        !has_error_log(logs, "plugin key faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x000000000000005C", "+0x")) {
+        return fail("keyboard fault isolation did not quarantine cleanly");
+    }
 
     // Core must remain healthy for subsequent dispatches.
     if (core.dispatch(0.016) != VISE_OK || core.dispatch_ui() != VISE_OK)

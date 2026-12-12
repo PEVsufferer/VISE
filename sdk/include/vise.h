@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 3
+#define VISE_ABI_MINOR 4
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -98,6 +98,86 @@ typedef void (VISE_CALL *vise_event_fn)(
     void *user,
     vise_str_view_t name,
     vise_str_view_t payload_json);
+
+/* Entry point for a cooperative native script fiber (ABI 1.4).
+ * Runs on the script tick thread; call host->script_wait(ctx, ms) to yield.
+ * Returning from this function completes the fiber cleanly. */
+typedef void (VISE_CALL *vise_script_fn)(void *user);
+
+/* Text horizontal alignment values for vise_draw_api_v1::draw_text (ABI 1.4). */
+enum {
+    VISE_TEXT_ALIGN_LEFT   = 0,
+    VISE_TEXT_ALIGN_CENTER = 1,
+    VISE_TEXT_ALIGN_RIGHT  = 2
+};
+
+/* 2D immediate-mode overlay drawing primitives passed to vise_hud_fn (ABI 1.4).
+ * Coordinates are in pixels (origin top-left); RGBA channels are 0.0f..1.0f.
+ * Borrowed table valid only for the duration of the vise_hud_fn callback. */
+typedef struct vise_draw_api_v1 {
+    uint32_t size; /* sizeof(vise_draw_api_v1) */
+    void *ctx;
+    float viewport_width;
+    float viewport_height;
+
+    void (VISE_CALL *draw_rect)(
+        void *ctx,
+        float x, float y, float w, float h,
+        float r, float g, float b, float a,
+        float rounding);
+
+    void (VISE_CALL *draw_rect_outline)(
+        void *ctx,
+        float x, float y, float w, float h,
+        float r, float g, float b, float a,
+        float rounding, float thickness);
+
+    void (VISE_CALL *draw_line)(
+        void *ctx,
+        float x1, float y1, float x2, float y2,
+        float r, float g, float b, float a,
+        float thickness);
+
+    void (VISE_CALL *draw_text)(
+        void *ctx,
+        float x, float y,
+        vise_str_view_t text,
+        float font_scale,
+        float r, float g, float b, float a,
+        int32_t align);
+
+    void (VISE_CALL *measure_text)(
+        void *ctx,
+        vise_str_view_t text,
+        float font_scale,
+        float *out_width,
+        float *out_height);
+} vise_draw_api_v1;
+
+/* Per-frame 2D overlay / HUD draw callback invoked on the overlay render thread
+ * even while the VISE overlay window is hidden (ABI 1.4). Do NOT invoke game
+ * natives from this callback. */
+typedef void (VISE_CALL *vise_hud_fn)(
+    void *user,
+    const vise_draw_api_v1 *draw);
+
+/* Modifier bitflags for vise_key_fn (ABI 1.4). */
+enum {
+    VISE_KEY_MOD_NONE   = 0u,
+    VISE_KEY_MOD_SHIFT  = 1u << 0u,
+    VISE_KEY_MOD_CTRL   = 1u << 1u,
+    VISE_KEY_MOD_ALT    = 1u << 2u,
+    VISE_KEY_MOD_REPEAT = 1u << 3u
+};
+
+/* Invoked when a key is pressed (down == 1) or released (down == 0) in the
+ * game window (ABI 1.4). May run on the game window thread: do NOT invoke
+ * game natives directly; record state or emit a deferred event instead. */
+typedef void (VISE_CALL *vise_key_fn)(
+    void *user,
+    uint32_t vk_code,
+    int32_t down,
+    uint32_t modifiers);
 
 /* Fixed-capacity, allocation-free call context for ABI 1.1 native and
  * typed interface calls. Each 64-bit slot matches an 8-byte RAGE script
@@ -232,6 +312,52 @@ typedef struct vise_host_api_v1 {
         vise_str_view_t name,
         vise_str_view_t payload_json,
         uint32_t flags);
+
+    /* --- Appended in ABI 1.4 --- */
+
+    /* Spawn a cooperative script fiber owned by this plugin ("fibers" capability).
+     * Runs on the script tick thread with native call access and fault isolation. */
+    vise_status_t (VISE_CALL *register_script)(
+        void *ctx,
+        vise_script_fn fn,
+        void *user,
+        vise_handle_t *out_handle);
+
+    /* Cancel a script fiber previously created by register_script. */
+    vise_status_t (VISE_CALL *unregister_script)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* Yield the currently running script fiber for ms milliseconds (0..60000).
+     * 0 yields until the next tick. Returns VISE_ERR_UNAVAILABLE outside a fiber. */
+    vise_status_t (VISE_CALL *script_wait)(
+        void *ctx,
+        double ms);
+
+    /* Register a per-frame 2D HUD / overlay draw callback ("overlay_draw" capability).
+     * Runs on the overlay render thread every frame even while the VISE menu is closed. */
+    vise_status_t (VISE_CALL *register_hud)(
+        void *ctx,
+        vise_hud_fn fn,
+        void *user,
+        vise_handle_t *out_handle);
+
+    /* Remove a HUD draw callback previously created by register_hud. */
+    vise_status_t (VISE_CALL *unregister_hud)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* Register a game-window keyboard event callback ("keyboard" capability). */
+    vise_status_t (VISE_CALL *register_key)(
+        void *ctx,
+        vise_key_fn fn,
+        void *user,
+        vise_handle_t *out_handle);
+
+    /* Remove a keyboard event callback previously created by register_key. */
+    vise_status_t (VISE_CALL *unregister_key)(
+        void *ctx,
+        vise_handle_t handle);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {

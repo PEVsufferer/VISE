@@ -2,6 +2,7 @@
 
 #include <vise.h>
 #include <vise/fault_guard.hpp>
+#include <vise/fiber_scheduler.hpp>
 #include <vise/native_registry.hpp>
 
 #include <array>
@@ -23,6 +24,9 @@ public:
     static constexpr std::size_t tick_capacity = 16;
     static constexpr std::size_t ui_capacity = 16;
     static constexpr std::size_t event_capacity = 64;
+    static constexpr std::size_t script_capacity = vise::core::FiberScheduler::max_fibers;
+    static constexpr std::size_t hud_capacity = 16;
+    static constexpr std::size_t key_capacity = 16;
     static constexpr std::size_t max_ui_tab_name = 64;
     static constexpr std::size_t max_event_name = VISE_EVENT_MAX_NAME_BYTES;
     static constexpr std::size_t max_event_payload = VISE_EVENT_MAX_PAYLOAD_BYTES;
@@ -66,6 +70,9 @@ public:
     bool overlay_enabled() const noexcept;
     std::size_t ui_count() const noexcept;
     std::size_t event_subscription_count() const noexcept;
+    std::size_t script_count() const noexcept;
+    std::size_t hud_count() const noexcept;
+    std::size_t key_count() const noexcept;
     void log(vise_log_level_t level, std::string_view message) const noexcept;
 
     // Emit a host-originated event over the ABI 1.3 event bus. Safe from any thread;
@@ -94,6 +101,12 @@ public:
     vise_status_t dispatch(double dt_seconds) noexcept;
     vise_status_t dispatch_ui(UiTabObserver observer = nullptr,
                               void* observer_context = nullptr) noexcept;
+    // Thread-safe per-frame HUD 2D draw dispatch (ABI 1.4). Safe to call from
+    // the overlay render thread concurrently with dispatch().
+    vise_status_t dispatch_hud(const vise_draw_api_v1* draw) noexcept;
+    // Thread-safe game-window keyboard event dispatch (ABI 1.4). Safe to call
+    // from the window thread concurrently with dispatch().
+    vise_status_t dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers = 0u) noexcept;
 
     class Plugin {
     public:
@@ -142,6 +155,16 @@ public:
         static vise_status_t VISE_CALL unsubscribe_event(void*, vise_handle_t) noexcept;
         static vise_status_t VISE_CALL emit_event(void*, vise_str_view_t, vise_str_view_t,
                                                   uint32_t) noexcept;
+        static vise_status_t VISE_CALL register_script(void*, vise_script_fn, void*,
+                                                       vise_handle_t*) noexcept;
+        static vise_status_t VISE_CALL unregister_script(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL script_wait(void*, double) noexcept;
+        static vise_status_t VISE_CALL register_hud(void*, vise_hud_fn, void*,
+                                                    vise_handle_t*) noexcept;
+        static vise_status_t VISE_CALL unregister_hud(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL register_key(void*, vise_key_fn, void*,
+                                                    vise_handle_t*) noexcept;
+        static vise_status_t VISE_CALL unregister_key(void*, vise_handle_t) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -187,12 +210,55 @@ private:
         bool exclude_self = false;
     };
 
+    struct ScriptSlot {
+        Core* core = nullptr;
+        Plugin* owner = nullptr;
+        vise_script_fn callback = nullptr;
+        void* user = nullptr;
+        vise_handle_t fiber_handle{};
+        uint32_t generation = 0;
+        bool finished = false;
+        bool faulted = false;
+        vise::core::FaultReport fault_report{};
+    };
+
+    struct HudSlot {
+        Plugin* owner = nullptr;
+        vise_hud_fn callback = nullptr;
+        void* user = nullptr;
+        uint32_t generation = 0;
+    };
+
+    struct KeySlot {
+        Plugin* owner = nullptr;
+        vise_key_fn callback = nullptr;
+        void* user = nullptr;
+        uint32_t generation = 0;
+    };
+
+    struct AsyncFault {
+        Plugin* owner = nullptr;
+        const char* prefix = nullptr;
+        vise::core::FaultReport report{};
+    };
+
+    static void script_fiber_trampoline(void* slot_ptr);
+
     Slot* find(vise_handle_t handle) noexcept;
     void erase(Slot& slot) noexcept;
     UiSlot* find_ui(vise_handle_t handle) noexcept;
     void erase_ui(UiSlot& slot) noexcept;
     EventSlot* find_event_locked(vise_handle_t handle) noexcept;
     void erase_event_locked(EventSlot& slot) noexcept;
+    ScriptSlot* find_script(vise_handle_t handle) noexcept;
+    void erase_script(ScriptSlot& slot, bool cancel_fiber) noexcept;
+    HudSlot* find_hud_locked(vise_handle_t handle) noexcept;
+    void erase_hud_locked(HudSlot& slot) noexcept;
+    KeySlot* find_key_locked(vise_handle_t handle) noexcept;
+    void erase_key_locked(KeySlot& slot) noexcept;
+    void record_async_fault(Plugin* owner, const char* prefix,
+                            const vise::core::FaultReport& report) noexcept;
+    void drain_async_faults() noexcept;
     void clear(Plugin& owner) noexcept;
     vise_status_t add(Plugin& owner, vise_tick_fn callback, void* user,
                       vise_handle_t& handle) noexcept;
@@ -200,6 +266,12 @@ private:
                          void* user, vise_handle_t& handle) noexcept;
     vise_status_t add_event(Plugin& owner, vise_str_view_t name, vise_event_fn callback,
                             void* user, vise_handle_t& handle) noexcept;
+    vise_status_t add_script(Plugin& owner, vise_script_fn callback, void* user,
+                             vise_handle_t& handle) noexcept;
+    vise_status_t add_hud(Plugin& owner, vise_hud_fn callback, void* user,
+                          vise_handle_t& handle) noexcept;
+    vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,
+                          vise_handle_t& handle) noexcept;
     vise_status_t emit_event_impl(Plugin* sender, vise_str_view_t name,
                                   vise_str_view_t payload_json, uint32_t flags) noexcept;
     void deliver_event_snapshot(const std::array<vise_handle_t, event_capacity>& pending,
@@ -221,6 +293,22 @@ private:
     bool event_sync_allowed_ = false;
     std::thread::id script_thread_id_{};
     std::size_t event_emit_depth_ = 0;
+    std::array<ScriptSlot, script_capacity> script_slots_{};
+    std::size_t script_count_ = 0;
+    bool in_fiber_tick_ = false;
+    std::vector<Plugin*> deferred_fiber_stops_;
+    mutable std::mutex hud_mutex_;
+    std::array<HudSlot, hud_capacity> hud_slots_{};
+    std::array<vise_handle_t, hud_capacity> hud_order_{};
+    std::size_t hud_count_ = 0;
+    mutable std::mutex key_mutex_;
+    std::array<KeySlot, key_capacity> key_slots_{};
+    std::array<vise_handle_t, key_capacity> key_order_{};
+    std::size_t key_count_ = 0;
+    mutable std::mutex async_fault_mutex_;
+    std::vector<AsyncFault> async_faults_;
+    // Declared after script_slots_ so suspended fibers tear down before their slot storage.
+    vise::core::FiberScheduler fiber_scheduler_{};
     LogSink sink_;
     void* log_context_;
     const vise::core::NativeRegistry* native_registry_ = nullptr;

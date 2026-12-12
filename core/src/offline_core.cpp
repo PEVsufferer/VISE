@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -106,6 +107,43 @@ void invoke_event_thunk(void* user)
     ctx.callback(ctx.user, ctx.name, ctx.payload_json);
 }
 
+struct ScriptInvokeContext {
+    vise_script_fn callback;
+    void* user;
+};
+
+void invoke_script_thunk(void* user)
+{
+    const auto& ctx = *static_cast<const ScriptInvokeContext*>(user);
+    ctx.callback(ctx.user);
+}
+
+struct HudInvokeContext {
+    vise_hud_fn callback;
+    void* user;
+    const vise_draw_api_v1* draw;
+};
+
+void invoke_hud_thunk(void* user)
+{
+    const auto& ctx = *static_cast<const HudInvokeContext*>(user);
+    ctx.callback(ctx.user, ctx.draw);
+}
+
+struct KeyInvokeContext {
+    vise_key_fn callback;
+    void* user;
+    uint32_t vk_code;
+    int32_t down;
+    uint32_t modifiers;
+};
+
+void invoke_key_thunk(void* user)
+{
+    const auto& ctx = *static_cast<const KeyInvokeContext*>(user);
+    ctx.callback(ctx.user, ctx.vk_code, ctx.down, ctx.modifiers);
+}
+
 bool has_embedded_nul(const char* data, std::size_t len) noexcept
 {
     return len > 0u && std::memchr(data, '\0', len) != nullptr;
@@ -155,6 +193,23 @@ std::size_t Core::event_subscription_count() const noexcept
 {
     std::scoped_lock lock(event_mutex_);
     return event_count_;
+}
+
+std::size_t Core::script_count() const noexcept
+{
+    return script_count_;
+}
+
+std::size_t Core::hud_count() const noexcept
+{
+    std::scoped_lock lock(hud_mutex_);
+    return hud_count_;
+}
+
+std::size_t Core::key_count() const noexcept
+{
+    std::scoped_lock lock(key_mutex_);
+    return key_count_;
 }
 
 vise_status_t Core::emit_event(std::string_view name, std::string_view payload_json,
@@ -280,14 +335,264 @@ void Core::clear(Plugin& owner) noexcept
         if (slot.owner == &owner)
             erase_ui(slot);
     }
-    std::scoped_lock lock(event_mutex_);
-    for (auto& slot : event_slots_) {
+    for (auto& slot : script_slots_) {
         if (slot.owner == &owner)
-            erase_event_locked(slot);
+            erase_script(slot, true);
     }
-    for (auto& queued : event_queue_) {
-        if (queued.sender == &owner)
-            queued.sender = nullptr;
+    {
+        std::scoped_lock lock(event_mutex_);
+        for (auto& slot : event_slots_) {
+            if (slot.owner == &owner)
+                erase_event_locked(slot);
+        }
+        for (auto& queued : event_queue_) {
+            if (queued.sender == &owner)
+                queued.sender = nullptr;
+        }
+    }
+    {
+        std::scoped_lock lock(hud_mutex_);
+        for (auto& slot : hud_slots_) {
+            if (slot.owner == &owner)
+                erase_hud_locked(slot);
+        }
+    }
+    {
+        std::scoped_lock lock(key_mutex_);
+        for (auto& slot : key_slots_) {
+            if (slot.owner == &owner)
+                erase_key_locked(slot);
+        }
+    }
+    {
+        std::scoped_lock lock(async_fault_mutex_);
+        std::erase_if(async_faults_,
+                      [&owner](const AsyncFault& entry) { return entry.owner == &owner; });
+    }
+}
+
+void Core::script_fiber_trampoline(void* slot_ptr)
+{
+    auto& slot = *static_cast<ScriptSlot*>(slot_ptr);
+    ScriptInvokeContext invoke_ctx{slot.callback, slot.user};
+    const auto report = vise::core::invoke_guarded(invoke_script_thunk, &invoke_ctx);
+    if (report.faulted) {
+        slot.faulted = true;
+        slot.fault_report = report;
+    }
+    slot.finished = true;
+}
+
+Core::ScriptSlot* Core::find_script(vise_handle_t handle) noexcept
+{
+    constexpr auto first_script_id =
+        static_cast<uint32_t>(tick_capacity + ui_capacity + event_capacity + 1);
+    constexpr auto last_script_id =
+        static_cast<uint32_t>(tick_capacity + ui_capacity + event_capacity + script_capacity);
+    if (handle.id < first_script_id || handle.id > last_script_id)
+        return nullptr;
+
+    auto& slot = script_slots_[handle.id - first_script_id];
+    if (!slot.owner || slot.generation != handle.generation)
+        return nullptr;
+    return &slot;
+}
+
+void Core::erase_script(ScriptSlot& slot, bool cancel_fiber) noexcept
+{
+    const auto generation = slot.generation;
+    const auto fiber_handle = slot.fiber_handle;
+    const bool had_owner = slot.owner != nullptr;
+    slot = ScriptSlot{};
+    slot.generation = generation;
+    if (had_owner && script_count_ > 0u)
+        --script_count_;
+    if (cancel_fiber && vise_handle_valid(fiber_handle))
+        (void)fiber_scheduler_.cancel(fiber_handle);
+}
+
+vise_status_t Core::add_script(Plugin& owner, vise_script_fn callback, void* user,
+                               vise_handle_t& handle) noexcept
+{
+    ScriptSlot* available = nullptr;
+    for (auto& slot : script_slots_) {
+        if (slot.owner == &owner && slot.callback == callback && slot.user == user)
+            return VISE_ERR_ALREADY_REGISTERED;
+        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+            available = &slot;
+    }
+    if (!available)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    const auto index = static_cast<std::size_t>(available - script_slots_.data());
+    const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + event_capacity + 1 + index);
+    const auto generation = available->generation + 1u;
+
+    *available = ScriptSlot{};
+    available->core = this;
+    available->owner = &owner;
+    available->callback = callback;
+    available->user = user;
+    available->generation = generation;
+
+    vise_handle_t fiber_handle{};
+    const auto status = fiber_scheduler_.spawn(&Core::script_fiber_trampoline, available,
+                                               &fiber_handle);
+    if (status != VISE_OK) {
+        *available = ScriptSlot{};
+        available->generation = generation;
+        return status;
+    }
+
+    available->fiber_handle = fiber_handle;
+    ++script_count_;
+    handle = {id, generation};
+    return VISE_OK;
+}
+
+Core::HudSlot* Core::find_hud_locked(vise_handle_t handle) noexcept
+{
+    constexpr auto first_hud_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + 1);
+    constexpr auto last_hud_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity);
+    if (handle.id < first_hud_id || handle.id > last_hud_id)
+        return nullptr;
+
+    auto& slot = hud_slots_[handle.id - first_hud_id];
+    if (!slot.owner || slot.generation != handle.generation)
+        return nullptr;
+    return &slot;
+}
+
+void Core::erase_hud_locked(HudSlot& slot) noexcept
+{
+    const auto index = static_cast<std::size_t>(&slot - hud_slots_.data());
+    const auto id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + 1 + index);
+    const auto end = hud_order_.begin() + hud_count_;
+    const auto position = std::find_if(hud_order_.begin(), end,
+                                       [id](vise_handle_t handle) { return handle.id == id; });
+    if (position != end) {
+        std::move(position + 1, end, position);
+        --hud_count_;
+    }
+    slot = HudSlot{nullptr, nullptr, nullptr, slot.generation};
+}
+
+vise_status_t Core::add_hud(Plugin& owner, vise_hud_fn callback, void* user,
+                            vise_handle_t& handle) noexcept
+{
+    std::scoped_lock lock(hud_mutex_);
+    HudSlot* available = nullptr;
+    for (auto& slot : hud_slots_) {
+        if (slot.owner == &owner && slot.callback == callback && slot.user == user)
+            return VISE_ERR_ALREADY_REGISTERED;
+        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+            available = &slot;
+    }
+    if (!available)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    const auto index = static_cast<std::size_t>(available - hud_slots_.data());
+    const auto id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + 1 + index);
+    const auto generation = available->generation + 1u;
+    *available = HudSlot{&owner, callback, user, generation};
+    handle = {id, generation};
+    hud_order_[hud_count_++] = handle;
+    return VISE_OK;
+}
+
+Core::KeySlot* Core::find_key_locked(vise_handle_t handle) noexcept
+{
+    constexpr auto first_key_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity + 1);
+    constexpr auto last_key_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity +
+        key_capacity);
+    if (handle.id < first_key_id || handle.id > last_key_id)
+        return nullptr;
+
+    auto& slot = key_slots_[handle.id - first_key_id];
+    if (!slot.owner || slot.generation != handle.generation)
+        return nullptr;
+    return &slot;
+}
+
+void Core::erase_key_locked(KeySlot& slot) noexcept
+{
+    const auto index = static_cast<std::size_t>(&slot - key_slots_.data());
+    const auto id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity + 1 + index);
+    const auto end = key_order_.begin() + key_count_;
+    const auto position = std::find_if(key_order_.begin(), end,
+                                       [id](vise_handle_t handle) { return handle.id == id; });
+    if (position != end) {
+        std::move(position + 1, end, position);
+        --key_count_;
+    }
+    slot = KeySlot{nullptr, nullptr, nullptr, slot.generation};
+}
+
+vise_status_t Core::add_key(Plugin& owner, vise_key_fn callback, void* user,
+                            vise_handle_t& handle) noexcept
+{
+    std::scoped_lock lock(key_mutex_);
+    KeySlot* available = nullptr;
+    for (auto& slot : key_slots_) {
+        if (slot.owner == &owner && slot.callback == callback && slot.user == user)
+            return VISE_ERR_ALREADY_REGISTERED;
+        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+            available = &slot;
+    }
+    if (!available)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    const auto index = static_cast<std::size_t>(available - key_slots_.data());
+    const auto id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity + 1 + index);
+    const auto generation = available->generation + 1u;
+    *available = KeySlot{&owner, callback, user, generation};
+    handle = {id, generation};
+    key_order_[key_count_++] = handle;
+    return VISE_OK;
+}
+
+void Core::record_async_fault(Plugin* owner, const char* prefix,
+                              const vise::core::FaultReport& report) noexcept
+{
+    if (!owner)
+        return;
+    std::scoped_lock lock(async_fault_mutex_);
+    try {
+        for (const auto& existing : async_faults_) {
+            if (existing.owner == owner)
+                return;
+        }
+        async_faults_.push_back(AsyncFault{owner, prefix, report});
+    } catch (...) {
+    }
+}
+
+void Core::drain_async_faults() noexcept
+{
+    std::vector<AsyncFault> batch;
+    {
+        std::scoped_lock lock(async_fault_mutex_);
+        if (async_faults_.empty())
+            return;
+        batch.swap(async_faults_);
+    }
+    for (const auto& fault : batch) {
+        if (!fault.owner ||
+            fault.owner->state_.load(std::memory_order_acquire) == Plugin::State::stopped) {
+            continue;
+        }
+        fault.owner->last_fault_ = fault.report;
+        log_fault_message(sink_, log_context_, fault.prefix ? fault.prefix : "plugin faulted: ",
+                          fault.report);
+        fault.owner->quarantine();
     }
 }
 
@@ -594,6 +899,8 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
     if (lifecycle_active_ || dispatching_)
         return VISE_ERR_UNAVAILABLE;
 
+    drain_async_faults();
+
     dispatching_ = true;
     in_script_tick_ = true;
     {
@@ -632,6 +939,50 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
             }
         }
     }
+
+    if (script_count_ > 0u) {
+        const double fiber_dt = (std::isfinite(dt_seconds) && dt_seconds >= 0.0) ? dt_seconds : 0.0;
+        in_fiber_tick_ = true;
+        (void)fiber_scheduler_.tick(fiber_dt);
+        in_fiber_tick_ = false;
+
+        for (auto& slot : script_slots_) {
+            if (!slot.owner)
+                continue;
+            if (slot.faulted) {
+                auto* owner = slot.owner;
+                const auto report = slot.fault_report;
+                erase_script(slot, false);
+                owner->last_fault_ = report;
+                log_fault_message(sink_, log_context_, "plugin script fiber faulted: ", report);
+                owner->quarantine();
+            } else if (slot.finished) {
+                erase_script(slot, false);
+            }
+        }
+
+        if (!deferred_fiber_stops_.empty()) {
+            auto stops = std::move(deferred_fiber_stops_);
+            deferred_fiber_stops_.clear();
+            in_script_tick_ = false;
+            {
+                std::scoped_lock lock(event_mutex_);
+                event_sync_allowed_ = false;
+            }
+            for (Plugin* owner : stops) {
+                if (owner &&
+                    owner->state_.load(std::memory_order_acquire) == Plugin::State::stop_requested) {
+                    owner->stop();
+                }
+            }
+            {
+                std::scoped_lock lock(event_mutex_);
+                event_sync_allowed_ = true;
+            }
+            in_script_tick_ = true;
+        }
+    }
+
     drain_event_queue();
     {
         std::scoped_lock lock(event_mutex_);
@@ -677,6 +1028,97 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
     return VISE_OK;
 }
 
+vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
+{
+    if (!overlay_enabled_)
+        return VISE_ERR_NOT_SUPPORTED;
+    if (!draw || draw->size < sizeof(vise_draw_api_v1))
+        return VISE_ERR_INVALID_ARG;
+
+    std::array<vise_handle_t, hud_capacity> pending{};
+    std::size_t pending_count = 0;
+    {
+        std::scoped_lock lock(hud_mutex_);
+        pending_count = hud_count_;
+        for (std::size_t i = 0; i < pending_count; ++i)
+            pending[i] = hud_order_[i];
+    }
+
+    for (std::size_t i = 0; i < pending_count; ++i) {
+        Plugin* owner = nullptr;
+        vise_hud_fn callback = nullptr;
+        void* user = nullptr;
+        {
+            std::scoped_lock lock(hud_mutex_);
+            const auto* slot = find_hud_locked(pending[i]);
+            if (!slot || !slot->owner)
+                continue;
+            if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                continue;
+            owner = slot->owner;
+            callback = slot->callback;
+            user = slot->user;
+        }
+
+        HudInvokeContext invoke_ctx{callback, user, draw};
+        const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
+        if (report.faulted) {
+            {
+                std::scoped_lock lock(hud_mutex_);
+                for (auto& slot : hud_slots_) {
+                    if (slot.owner == owner)
+                        erase_hud_locked(slot);
+                }
+            }
+            record_async_fault(owner, "plugin hud faulted: ", report);
+        }
+    }
+    return VISE_OK;
+}
+
+vise_status_t Core::dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers) noexcept
+{
+    std::array<vise_handle_t, key_capacity> pending{};
+    std::size_t pending_count = 0;
+    {
+        std::scoped_lock lock(key_mutex_);
+        pending_count = key_count_;
+        for (std::size_t i = 0; i < pending_count; ++i)
+            pending[i] = key_order_[i];
+    }
+
+    for (std::size_t i = 0; i < pending_count; ++i) {
+        Plugin* owner = nullptr;
+        vise_key_fn callback = nullptr;
+        void* user = nullptr;
+        {
+            std::scoped_lock lock(key_mutex_);
+            const auto* slot = find_key_locked(pending[i]);
+            if (!slot || !slot->owner)
+                continue;
+            if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                continue;
+            owner = slot->owner;
+            callback = slot->callback;
+            user = slot->user;
+        }
+
+        KeyInvokeContext invoke_ctx{callback, user, vk_code, down ? 1 : 0, modifiers};
+        const auto report = vise::core::invoke_guarded(invoke_key_thunk, &invoke_ctx);
+        if (report.faulted) {
+            {
+                std::scoped_lock lock(key_mutex_);
+                for (auto& slot : key_slots_) {
+                    if (slot.owner == owner)
+                        erase_key_locked(slot);
+                }
+            }
+            record_async_fault(owner, "plugin key faulted: ", report);
+        }
+    }
+    return VISE_OK;
+}
+
 void Core::log(vise_log_level_t level, std::string_view message) const noexcept
 {
     if (sink_)
@@ -689,7 +1131,9 @@ Core::Plugin::Plugin(Core& core) noexcept
            log, register_tick, unregister_tick, query, register_ui, unregister_ui,
            invoke_native, invoke_interface, resolve_native_name,
            is_menu_open, target_image,
-           subscribe_event, unsubscribe_event, emit_event}
+           subscribe_event, unsubscribe_event, emit_event,
+           register_script, unregister_script, script_wait,
+           register_hud, unregister_hud, register_key, unregister_key}
 {
 }
 
@@ -801,8 +1245,15 @@ void Core::Plugin::stop() noexcept
 {
     if (state_ != State::running && state_ != State::stop_requested)
         return;
-    if (active_callback_depth_ > 0u || core_.active_callback_owner_ == this) {
+    if (active_callback_depth_ > 0u || core_.active_callback_owner_ == this ||
+        core_.in_fiber_tick_) {
         state_ = State::stop_requested;
+        if (core_.in_fiber_tick_) {
+            try {
+                core_.deferred_fiber_stops_.push_back(this);
+            } catch (...) {
+            }
+        }
         return;
     }
 
@@ -907,9 +1358,17 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
     const bool active = plugin.state_ == State::starting || plugin.state_ == State::running;
     const std::string_view capability =
         name.data ? std::string_view(name.data, name.len) : std::string_view{};
+#if defined(_WIN32) || defined(__linux__)
+    constexpr bool fibers_supported = true;
+#else
+    constexpr bool fibers_supported = false;
+#endif
     *out = active && (capability == "script_tick" ||
                       capability == "events" ||
-                      (plugin.core_.overlay_enabled_ && capability == "overlay") ||
+                      capability == "keyboard" ||
+                      (fibers_supported && capability == "fibers") ||
+                      (plugin.core_.overlay_enabled_ &&
+                       (capability == "overlay" || capability == "overlay_draw")) ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image"));
     return VISE_OK;
@@ -1141,6 +1600,123 @@ vise_status_t VISE_CALL Core::Plugin::emit_event(void* ctx, vise_str_view_t name
         return VISE_ERR_INVALID_ARG;
     auto& plugin = *static_cast<Plugin*>(ctx);
     return plugin.core_.emit_event_impl(&plugin, name, payload_json, flags);
+}
+
+vise_status_t VISE_CALL Core::Plugin::register_script(void* ctx, vise_script_fn callback,
+                                                      void* user, vise_handle_t* out) noexcept
+{
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    *out = {};
+    if (!ctx || !callback)
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.add_script(plugin, callback, user, *out);
+}
+
+vise_status_t VISE_CALL Core::Plugin::unregister_script(void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
+        return VISE_ERR_NOT_FOUND;
+
+    auto* slot = plugin.core_.find_script(handle);
+    if (!slot || slot->owner != &plugin)
+        return VISE_ERR_NOT_FOUND;
+
+    plugin.core_.erase_script(*slot, true);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::script_wait(void* ctx, double ms) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    const auto& plugin = *static_cast<const Plugin*>(ctx);
+    if (plugin.state_.load(std::memory_order_acquire) != State::running ||
+        !plugin.core_.in_fiber_tick_) {
+        return VISE_ERR_UNAVAILABLE;
+    }
+    return vise::core::FiberScheduler::yield_ms(ms);
+}
+
+vise_status_t VISE_CALL Core::Plugin::register_hud(void* ctx, vise_hud_fn callback, void* user,
+                                                   vise_handle_t* out) noexcept
+{
+    if (out)
+        *out = {};
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st == State::stopped)
+        return VISE_ERR_UNAVAILABLE;
+    if (!plugin.core_.overlay_enabled_)
+        return VISE_ERR_NOT_SUPPORTED;
+    if (!out || !callback)
+        return VISE_ERR_INVALID_ARG;
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.add_hud(plugin, callback, user, *out);
+}
+
+vise_status_t VISE_CALL Core::Plugin::unregister_hud(void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
+        return VISE_ERR_NOT_FOUND;
+    if (!plugin.core_.overlay_enabled_)
+        return VISE_ERR_NOT_SUPPORTED;
+
+    std::scoped_lock lock(plugin.core_.hud_mutex_);
+    auto* slot = plugin.core_.find_hud_locked(handle);
+    if (!slot || slot->owner != &plugin)
+        return VISE_ERR_NOT_FOUND;
+
+    plugin.core_.erase_hud_locked(*slot);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::register_key(void* ctx, vise_key_fn callback, void* user,
+                                                   vise_handle_t* out) noexcept
+{
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    *out = {};
+    if (!ctx || !callback)
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.add_key(plugin, callback, user, *out);
+}
+
+vise_status_t VISE_CALL Core::Plugin::unregister_key(void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
+        return VISE_ERR_NOT_FOUND;
+
+    std::scoped_lock lock(plugin.core_.key_mutex_);
+    auto* slot = plugin.core_.find_key_locked(handle);
+    if (!slot || slot->owner != &plugin)
+        return VISE_ERR_NOT_FOUND;
+
+    plugin.core_.erase_key_locked(*slot);
+    return VISE_OK;
 }
 
 } // namespace vise::offline

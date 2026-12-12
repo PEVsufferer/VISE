@@ -356,6 +356,73 @@ public:
         return api_->emit_event(api_->ctx, view(name), view(payload_json), flags);
     }
 
+    [[nodiscard]] bool has_fibers() const noexcept { return has_capability("fibers"); }
+    [[nodiscard]] bool has_overlay_draw() const noexcept { return has_capability("overlay_draw"); }
+    [[nodiscard]] bool has_keyboard() const noexcept { return has_capability("keyboard"); }
+
+    vise_status_t register_script(vise_script_fn fn, void *user,
+                                  vise_handle_t *out_handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, register_script),
+                      sizeof(api_->register_script)) ||
+            !api_->register_script)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->register_script(api_->ctx, fn, user, out_handle);
+    }
+
+    vise_status_t unregister_script(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, unregister_script),
+                      sizeof(api_->unregister_script)) ||
+            !api_->unregister_script)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->unregister_script(api_->ctx, handle);
+    }
+
+    vise_status_t script_wait(double ms) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, script_wait), sizeof(api_->script_wait)) ||
+            !api_->script_wait)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->script_wait(api_->ctx, ms);
+    }
+
+    vise_status_t register_hud(vise_hud_fn fn, void *user,
+                               vise_handle_t *out_handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, register_hud), sizeof(api_->register_hud)) ||
+            !api_->register_hud)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->register_hud(api_->ctx, fn, user, out_handle);
+    }
+
+    vise_status_t unregister_hud(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, unregister_hud),
+                      sizeof(api_->unregister_hud)) ||
+            !api_->unregister_hud)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->unregister_hud(api_->ctx, handle);
+    }
+
+    vise_status_t register_key(vise_key_fn fn, void *user,
+                               vise_handle_t *out_handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, register_key), sizeof(api_->register_key)) ||
+            !api_->register_key)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->register_key(api_->ctx, fn, user, out_handle);
+    }
+
+    vise_status_t unregister_key(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, unregister_key),
+                      sizeof(api_->unregister_key)) ||
+            !api_->unregister_key)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->unregister_key(api_->ctx, handle);
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

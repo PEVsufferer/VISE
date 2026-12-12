@@ -736,6 +736,56 @@ void VISE_CALL bridge_draw_rect_outline(void*, float x, float y, float w, float 
         g_active_overlay->draw_rect_outline(x, y, w, h, r, g, b, a, rounding, thickness);
 }
 
+void VISE_CALL public_draw_text(void*, float x, float y, vise_str_view_t text,
+                                float font_scale, float r, float g, float b, float a,
+                                int32_t align)
+{
+    if (ImGui::GetCurrentContext() == nullptr || !text.data || text.len == 0u)
+        return;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (dl == nullptr)
+        return;
+    ImFont* font = ImGui::GetFont();
+    const float base_size = (font != nullptr && font->FontSize > 0.0f) ? font->FontSize : 13.0f;
+    const float scale = (font_scale > 0.0f) ? font_scale : 1.0f;
+    const float font_size = base_size * scale;
+    const char* begin = text.data;
+    const char* end = text.data + text.len;
+    float draw_x = x;
+    if (font != nullptr && (align == VISE_TEXT_ALIGN_CENTER || align == VISE_TEXT_ALIGN_RIGHT)) {
+        const ImVec2 sz = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, begin, end);
+        if (align == VISE_TEXT_ALIGN_CENTER)
+            draw_x -= sz.x * 0.5f;
+        else
+            draw_x -= sz.x;
+    }
+    const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+    dl->AddText(font, font_size, ImVec2(draw_x, y), color, begin, end);
+}
+
+void VISE_CALL public_measure_text(void*, vise_str_view_t text, float font_scale,
+                                   float* out_width, float* out_height)
+{
+    float w = 0.0f;
+    float h = 0.0f;
+    if (ImGui::GetCurrentContext() != nullptr && text.data && text.len > 0u) {
+        ImFont* font = ImGui::GetFont();
+        const float base_size = (font != nullptr && font->FontSize > 0.0f) ? font->FontSize : 13.0f;
+        const float scale = (font_scale > 0.0f) ? font_scale : 1.0f;
+        const float font_size = base_size * scale;
+        if (font != nullptr) {
+            const ImVec2 sz =
+                font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text.data, text.data + text.len);
+            w = sz.x;
+            h = sz.y;
+        }
+    }
+    if (out_width != nullptr)
+        *out_width = w;
+    if (out_height != nullptr)
+        *out_height = h;
+}
+
 #else
 
 int VISE_CALL bridge_begin_window(void*, const char*, float, float, float, float, uint32_t) { return 0; }
@@ -783,6 +833,18 @@ void VISE_CALL bridge_pop_clip_rect(void*) {}
 void VISE_CALL bridge_draw_rect_outline(void*, float, float, float, float,
                                         float, float, float, float, float, float) {}
 
+void VISE_CALL public_draw_text(void*, float, float, vise_str_view_t,
+                                float, float, float, float, float, int32_t) {}
+
+void VISE_CALL public_measure_text(void*, vise_str_view_t, float,
+                                   float* out_width, float* out_height)
+{
+    if (out_width != nullptr)
+        *out_width = 0.0f;
+    if (out_height != nullptr)
+        *out_height = 0.0f;
+}
+
 #endif // VISE_HAS_IMGUI_OVERLAY
 
 } // namespace
@@ -821,6 +883,25 @@ ViseUiDrawBridge make_imgui_ui_draw_bridge() noexcept
     bridge.pop_clip_rect = &bridge_pop_clip_rect;
     bridge.draw_rect_outline = &bridge_draw_rect_outline;
     return bridge;
+}
+
+vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) noexcept
+{
+    vise_draw_api_v1 api{};
+    api.size = sizeof(vise_draw_api_v1);
+    api.ctx = nullptr;
+    float w = 0.0f;
+    float h = 0.0f;
+    if (overlay != nullptr)
+        overlay->get_viewport_size(&w, &h);
+    api.viewport_width = w;
+    api.viewport_height = h;
+    api.draw_rect = &bridge_draw_rect;
+    api.draw_rect_outline = &bridge_draw_rect_outline;
+    api.draw_line = &bridge_draw_line;
+    api.draw_text = &public_draw_text;
+    api.measure_text = &public_measure_text;
+    return api;
 }
 
 Dx12ImGuiOverlay::Dx12ImGuiOverlay() noexcept
@@ -1209,6 +1290,14 @@ void Dx12ImGuiOverlay::set_hud_fn(RenderFn fn)
     const bool has_fn = static_cast<bool>(fn);
     hud_fn_ = std::move(fn);
     has_hud_fn_.store(has_fn, std::memory_order_release);
+}
+
+void Dx12ImGuiOverlay::set_key_fn(KeyFn fn)
+{
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    const bool has_fn = static_cast<bool>(fn);
+    key_fn_ = std::move(fn);
+    has_key_fn_.store(has_fn, std::memory_order_release);
 }
 
 void Dx12ImGuiOverlay::set_core(vise::offline::Core* core,
@@ -3175,6 +3264,29 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 toggle_visible();
                 return 0;
             }
+        }
+    }
+
+    if ((message == WM_KEYDOWN || message == WM_KEYUP ||
+         message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
+        has_key_fn_.load(std::memory_order_acquire)) {
+        KeyFn key_cb;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            key_cb = key_fn_;
+        }
+        if (key_cb) {
+            const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
+            uint32_t mods = VISE_KEY_MOD_NONE;
+            if ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)
+                mods |= VISE_KEY_MOD_SHIFT;
+            if ((::GetKeyState(VK_CONTROL) & 0x8000) != 0)
+                mods |= VISE_KEY_MOD_CTRL;
+            if ((::GetKeyState(VK_MENU) & 0x8000) != 0)
+                mods |= VISE_KEY_MOD_ALT;
+            if (down && (lparam & (static_cast<LPARAM>(1) << 30)) != 0)
+                mods |= VISE_KEY_MOD_REPEAT;
+            key_cb(static_cast<uint32_t>(wparam), down, mods);
         }
     }
 

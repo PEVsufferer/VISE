@@ -1775,6 +1775,259 @@ bool abi_13_events()
     return true;
 }
 
+bool abi_14_sdk()
+{
+    // 1. Script fibers: spawn, script_wait(0), script_wait(100), invoke_native inside fiber,
+    //    slot reclamation on exit, unregister_script, and shutdown cleanup.
+    {
+        vise::core::NativeRegistry registry;
+        int native_hits = 0;
+        const auto fake_native = [](void* user, vise::core::NativeCallContext& ctx) noexcept {
+            ++*static_cast<int*>(user);
+            ctx.return_count = 1u;
+            ctx.returns[0] = 777u;
+            return VISE_OK;
+        };
+        CHECK(registry.register_native(0xCAFEBABE12345678ULL, fake_native, &native_hits,
+                                       "TEST::FIBER_PING") == VISE_OK);
+
+        Core core;
+        core.set_native_registry(&registry);
+        Core::Plugin plugin(core);
+        Core::Plugin peer(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        CHECK(peer.start(init_second) == VISE_OK);
+
+        const vise::Host api(first_api);
+        const vise::Host peer_api(second_api);
+        CHECK(api.has_fibers());
+        CHECK(api.has_keyboard());
+        CHECK(!api.has_overlay_draw()); // overlay disabled on this Core
+
+        // script_wait outside a fiber returns UNAVAILABLE.
+        CHECK(api.script_wait(0.0) == VISE_ERR_UNAVAILABLE);
+
+        // Invalid register_script arguments.
+        vise_handle_t bad{};
+        CHECK(api.register_script(nullptr, nullptr, &bad) == VISE_ERR_INVALID_ARG);
+        CHECK(api.register_script([](void*) {}, nullptr, nullptr) == VISE_ERR_INVALID_ARG);
+
+        struct FiberTrace {
+            vise::Host api;
+            int step = 0;
+            uint64_t native_ret = 0u;
+            vise_status_t bad_wait_status = VISE_OK;
+        } trace{api, 0, 0u, VISE_OK};
+
+        const auto fiber_fn = [](void* user) noexcept {
+            auto& t = *static_cast<FiberTrace*>(user);
+            t.step = 1;
+            t.bad_wait_status = t.api.script_wait(-1.0);
+            vise::NativeCall call;
+            if (t.api.invoke_native(0xCAFEBABE12345678ULL, call) == VISE_OK)
+                t.native_ret = call.return_u64();
+            if (t.api.script_wait(0.0) != VISE_OK)
+                return;
+            t.step = 2;
+            if (t.api.script_wait(100.0) != VISE_OK)
+                return;
+            t.step = 3;
+        };
+
+        vise_handle_t fh{};
+        CHECK(api.register_script(fiber_fn, &trace, &fh) == VISE_OK);
+        CHECK(vise_handle_valid(fh));
+        CHECK(core.script_count() == 1u);
+        // Duplicate (owner, fn, user) rejected; foreign owner cannot unregister.
+        CHECK(api.register_script(fiber_fn, &trace, &bad) == VISE_ERR_ALREADY_REGISTERED);
+        CHECK(peer_api.unregister_script(fh) == VISE_ERR_NOT_FOUND);
+
+        // Tick 1: enters fiber, calls native, yields 0ms.
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(trace.step == 1 && trace.native_ret == 777u && native_hits == 1);
+        CHECK(trace.bad_wait_status == VISE_ERR_INVALID_ARG);
+        CHECK(core.script_count() == 1u);
+
+        // Tick 2: resumes to step 2, yields 100ms.
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(trace.step == 2 && core.script_count() == 1u);
+
+        // Tick 3 (50ms): still waiting.
+        CHECK(core.dispatch(0.050) == VISE_OK);
+        CHECK(trace.step == 2 && core.script_count() == 1u);
+
+        // Tick 4 (60ms -> total 110ms >= 100ms): completes to step 3 and reclaims slot.
+        CHECK(core.dispatch(0.060) == VISE_OK);
+        CHECK(trace.step == 3 && core.script_count() == 0u);
+        CHECK(api.unregister_script(fh) == VISE_ERR_NOT_FOUND);
+
+        // Persistent fiber cancelled on plugin stop().
+        struct LoopState {
+            vise::Host api;
+            int ticks = 0;
+        } loop{api, 0};
+        const auto loop_fn = [](void* user) noexcept {
+            auto& l = *static_cast<LoopState*>(user);
+            while (true) {
+                ++l.ticks;
+                if (l.api.script_wait(0.0) != VISE_OK)
+                    break;
+            }
+        };
+        vise_handle_t loop_h{};
+        CHECK(api.register_script(loop_fn, &loop, &loop_h) == VISE_OK);
+        CHECK(core.dispatch(0.016) == VISE_OK && loop.ticks == 1);
+        CHECK(core.dispatch(0.016) == VISE_OK && loop.ticks == 2);
+        plugin.stop();
+        CHECK(core.script_count() == 0u);
+        CHECK(core.dispatch(0.016) == VISE_OK && loop.ticks == 2);
+        peer.stop();
+    }
+
+    // 2. Public 2D HUD draw API (register_hud / unregister_hud / dispatch_hud).
+    {
+        // Overlay disabled -> NOT_SUPPORTED.
+        Core no_overlay;
+        Core::Plugin p_no(no_overlay);
+        CHECK(p_no.start(init_first) == VISE_OK);
+        const vise::Host api_no(first_api);
+        vise_handle_t h{};
+        CHECK(!api_no.has_overlay_draw());
+        CHECK(api_no.register_hud([](void*, const vise_draw_api_v1*) {}, nullptr, &h) ==
+              VISE_ERR_NOT_SUPPORTED);
+        vise_draw_api_v1 dummy_draw{};
+        dummy_draw.size = sizeof(dummy_draw);
+        CHECK(no_overlay.dispatch_hud(&dummy_draw) == VISE_ERR_NOT_SUPPORTED);
+        p_no.stop();
+
+        // Overlay enabled -> full 2D HUD draw flow.
+        Core overlay_core(nullptr, nullptr, /*enable_overlay=*/true);
+        Core::Plugin p1(overlay_core);
+        Core::Plugin p2(overlay_core);
+        CHECK(p1.start(init_first) == VISE_OK);
+        CHECK(p2.start(init_second) == VISE_OK);
+        const vise::Host api1(first_api);
+        const vise::Host api2(second_api);
+        CHECK(api1.has_overlay_draw());
+
+        struct DrawSink {
+            int rects = 0;
+            int outlines = 0;
+            int lines = 0;
+            std::string last_text;
+            int32_t last_align = -1;
+            float last_w = 0.0f;
+            float last_h = 0.0f;
+        } sink{};
+
+        vise_draw_api_v1 draw{};
+        draw.size = sizeof(draw);
+        draw.ctx = &sink;
+        draw.viewport_width = 1920.0f;
+        draw.viewport_height = 1080.0f;
+        draw.draw_rect = [](void* c, float, float, float, float, float, float, float, float,
+                            float) noexcept { ++static_cast<DrawSink*>(c)->rects; };
+        draw.draw_rect_outline = [](void* c, float, float, float, float, float, float, float, float,
+                                    float, float) noexcept {
+            ++static_cast<DrawSink*>(c)->outlines;
+        };
+        draw.draw_line = [](void* c, float, float, float, float, float, float, float, float,
+                            float) noexcept { ++static_cast<DrawSink*>(c)->lines; };
+        draw.draw_text = [](void* c, float, float, vise_str_view_t text, float, float, float, float,
+                            float, int32_t align) noexcept {
+            auto& s = *static_cast<DrawSink*>(c);
+            s.last_text.assign(vise::view(text));
+            s.last_align = align;
+        };
+        draw.measure_text = [](void*, vise_str_view_t text, float scale, float* ow,
+                               float* oh) noexcept {
+            if (ow)
+                *ow = static_cast<float>(text.len) * 8.0f * scale;
+            if (oh)
+                *oh = 16.0f * scale;
+        };
+
+        const auto hud_cb = [](void*, const vise_draw_api_v1* d) noexcept {
+            auto* s = static_cast<DrawSink*>(d->ctx);
+            d->draw_rect(d->ctx, 10.0f, 20.0f, 200.0f, 100.0f, 0.f, 0.f, 0.f, 0.8f, 4.0f);
+            d->draw_rect_outline(d->ctx, 10.0f, 20.0f, 200.0f, 100.0f, 1.f, 1.f, 1.f, 1.f, 4.0f,
+                                 1.5f);
+            d->draw_line(d->ctx, 10.0f, 50.0f, 210.0f, 50.0f, 1.f, 0.f, 0.f, 1.f, 1.0f);
+            d->draw_text(d->ctx, d->viewport_width * 0.5f, 25.0f, vise::view("VISE HUD"), 1.25f,
+                         1.f, 1.f, 1.f, 1.f, VISE_TEXT_ALIGN_CENTER);
+            d->measure_text(d->ctx, vise::view("VISE HUD"), 1.0f, &s->last_w, &s->last_h);
+        };
+
+        vise_handle_t hh{};
+        CHECK(api1.register_hud(hud_cb, nullptr, &hh) == VISE_OK);
+        CHECK(overlay_core.hud_count() == 1u);
+        CHECK(api2.unregister_hud(hh) == VISE_ERR_NOT_FOUND);
+        CHECK(api1.unregister_tick(hh) == VISE_ERR_NOT_FOUND);
+
+        // Invalid draw table rejected.
+        vise_draw_api_v1 bad_draw = draw;
+        bad_draw.size = sizeof(bad_draw) - 1u;
+        CHECK(overlay_core.dispatch_hud(nullptr) == VISE_ERR_INVALID_ARG);
+        CHECK(overlay_core.dispatch_hud(&bad_draw) == VISE_ERR_INVALID_ARG);
+
+        CHECK(overlay_core.dispatch_hud(&draw) == VISE_OK);
+        CHECK(sink.rects == 1 && sink.outlines == 1 && sink.lines == 1);
+        CHECK(sink.last_text == "VISE HUD" && sink.last_align == VISE_TEXT_ALIGN_CENTER);
+        CHECK(sink.last_w == 64.0f && sink.last_h == 16.0f);
+
+        p1.stop();
+        CHECK(overlay_core.hud_count() == 0u);
+        CHECK(overlay_core.dispatch_hud(&draw) == VISE_OK && sink.rects == 1);
+        p2.stop();
+    }
+
+    // 3. Keyboard event callbacks (register_key / unregister_key / cross-thread dispatch_key).
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        CHECK(api.has_keyboard());
+
+        struct KeyEvent {
+            uint32_t vk = 0u;
+            int32_t down = 0;
+            uint32_t mods = 0u;
+        };
+        std::vector<KeyEvent> keys;
+        const auto on_key = [](void* user, uint32_t vk, int32_t down, uint32_t mods) noexcept {
+            static_cast<std::vector<KeyEvent>*>(user)->push_back({vk, down, mods});
+        };
+
+        vise_handle_t kh{};
+        vise_handle_t bad_kh{};
+        CHECK(api.register_key(nullptr, &keys, &bad_kh) == VISE_ERR_INVALID_ARG);
+        CHECK(api.register_key(on_key, &keys, nullptr) == VISE_ERR_INVALID_ARG);
+        CHECK(api.register_key(on_key, &keys, &kh) == VISE_OK);
+        CHECK(core.key_count() == 1u);
+        CHECK(api.register_key(on_key, &keys, &bad_kh) == VISE_ERR_ALREADY_REGISTERED);
+
+        std::thread wnd_thread([&]() {
+            (void)core.dispatch_key(0x74u, true, VISE_KEY_MOD_CTRL);
+            (void)core.dispatch_key(0x74u, false, VISE_KEY_MOD_NONE);
+        });
+        wnd_thread.join();
+
+        CHECK(keys.size() == 2u);
+        CHECK(keys[0].vk == 0x74u && keys[0].down == 1 && keys[0].mods == VISE_KEY_MOD_CTRL);
+        CHECK(keys[1].vk == 0x74u && keys[1].down == 0 && keys[1].mods == VISE_KEY_MOD_NONE);
+
+        CHECK(api.unregister_key(kh) == VISE_OK);
+        CHECK(api.unregister_key(kh) == VISE_ERR_NOT_FOUND);
+        CHECK(core.key_count() == 0u);
+
+        plugin.stop();
+        CHECK(api.register_key(on_key, &keys, &kh) == VISE_ERR_UNAVAILABLE);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1805,9 +2058,12 @@ int main(int argc, char** argv)
     if (scenario == "events_abi")
         return abi_13_events() ? 0 : 1;
 
+    if (scenario == "sdk_14")
+        return abi_14_sdk() ? 0 : 1;
+
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, natives_abi, or events_abi\n",
+        "ui_overlay, natives_abi, events_abi, or sdk_14\n",
         stderr);
     return 2;
 }

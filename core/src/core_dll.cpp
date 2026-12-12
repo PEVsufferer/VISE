@@ -4216,12 +4216,21 @@ private:
                     luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
                         luau_ui_bound = true;
-                        overlay.set_hud_fn([&overlay, luau_dispatch_ui]() {
-                            (void)luau_dispatch_ui(overlay.visible() ? 1 : 0);
-                        });
                         log(VISE_LOG_INFO, "Luau custom UI/HUD bridge bound to DX12 ImGui overlay");
                     }
                 }
+                overlay.set_hud_fn([&overlay, &core, luau_ui_bound, luau_dispatch_ui]() {
+                    if (luau_ui_bound && luau_dispatch_ui != nullptr)
+                        (void)luau_dispatch_ui(overlay.visible() ? 1 : 0);
+                    if (core.hud_count() > 0u) {
+                        const auto draw_api = vise::core::make_public_overlay_draw_api(&overlay);
+                        (void)core.dispatch_hud(&draw_api);
+                    }
+                });
+                overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {
+                    if (core.key_count() > 0u)
+                        (void)core.dispatch_key(vk, down, mods);
+                });
                 const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
                 if (SUCCEEDED(overlay_hr)) {
                     overlay_installed = true;
@@ -4231,6 +4240,7 @@ private:
                         (void)luau_set_ui_bridge(nullptr);
                         luau_ui_bound = false;
                     }
+                    overlay.set_key_fn({});
                     overlay.set_hud_fn({});
                     overlay.set_render_fn({});
                     log(VISE_LOG_WARN,
@@ -4421,6 +4431,7 @@ private:
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             if (overlay_installed) {
                 overlay.uninstall();
+                overlay.set_key_fn({});
                 overlay.set_hud_fn({});
                 overlay.set_render_fn({});
                 overlay_installed = false;
