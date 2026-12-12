@@ -200,6 +200,9 @@ bool init_game_ui(
     uint32_t& out_hud_verified,
     uint32_t& out_hud_missing) noexcept;
 
+// Our phone apps' ids count up from here.
+inline constexpr uint32_t phone_first_app_id = 0x4C415001u;
+
 struct GameUiRuntime {
     GameUiGame game{};
     NativeRegistry* natives = nullptr;
@@ -265,14 +268,23 @@ struct GameUiRuntime {
         uint32_t label_hash = 0u;
         uint64_t icon_key = 0u;
         uint32_t pending_launches = 0u;
+        // A clone carries this stock app's id, so the phone opens that app
+        // from our tile; 0 = the tile carries `id`.
+        uint32_t clone_of = 0u;
+        bool locked = false;
         bool active = false;
         bool added = false;
     };
     struct PhoneFocus {
         uint32_t id = 0u;
+        uint32_t tile_id = 0u; // the id the focused tile carries
         uint32_t label_hash = 0u;
+        bool clone = false;
+        bool locked = false;
+        std::array<uint32_t, 2> shown_labels{};
         std::array<uint32_t, 2> previous_labels{};
         uint8_t previous_visible = 0u;
+        uint8_t previous_open = 0u;
     };
     bool phone_symbols_ok = false;
     bool phone_event_symbols_ok = false;
@@ -286,7 +298,7 @@ struct GameUiRuntime {
     std::mutex phone_mutex; // guards the fields below
     std::array<PhoneApp, 8> phone_apps{};
     PhoneFocus phone_focus{};
-    uint32_t next_phone_app_id = 0x4C415001u;
+    uint32_t next_phone_app_id = phone_first_app_id;
     struct PhoneContact {
         uint32_t id = 0u;
         uint32_t label_hash = 0u;

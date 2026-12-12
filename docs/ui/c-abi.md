@@ -61,6 +61,7 @@ NUL-terminated UTF-8, at most 255 bytes, no control characters.
 The struct only grows at its end. The newest entries, after `picture_bind`, are `game_atlas`
 (the UI kit's atlas of the game's own font and button icons) and `texture_set_request` /
 `texture_set_release` (the game's own texture sets); [pictures.md](pictures.md) describes them.
+`phone_app_add_clone` and `phone_app_lock` follow `phone_app_poll`; [phone.md](phone.md) describes them.
 
 Notice kinds: `VISE_GAMEUI_NOTICE_TIP/TOAST/BANNER/BIG/CARD/CHOICE`. `picture_key` is an asset key
 already present in the title's picture store (0 = none); only banner and card use it. `seconds <= 0`

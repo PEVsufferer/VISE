@@ -514,6 +514,12 @@ constexpr uint64_t phone_field_enable_inputs = 0x40u;
 constexpr uint64_t phone_field_focused_label = 0x44u;
 constexpr uint64_t phone_field_narration_label = 0x48u;
 constexpr uint64_t phone_field_show_app_name = 0x90u;
+// 0 for a focused app the game locks (gamemodes' focus handler), 1 otherwise.
+constexpr uint64_t phone_field_app_enabled = 0x98u;
+// What that handler writes for a locked app: the lock line ("<lock> not
+// available") and a second label.
+constexpr uint32_t phone_locked_label = 0x29A913F4u;
+constexpr uint32_t phone_locked_narration = 0xFF4552BEu;
 constexpr uint32_t phone_event_channel = 0xC44A10D7u;
 constexpr uint32_t phone_event_focus = 0x984750E7u;
 constexpr uint32_t phone_event_focus_lost = 0xDA4D50F6u;
@@ -4424,6 +4430,8 @@ void phone_unregister_checked(void* user)
     }
 }
 
+bool phone_focus_field_written(GameUiRuntime& runtime, uint64_t home, uint64_t field) noexcept;
+
 void phone_field_checked(void* user)
 {
     auto& call = *static_cast<PhoneRegisterCall*>(user);
@@ -4431,6 +4439,8 @@ void phone_field_checked(void* user)
     if (!phone_cell_args(call.cell, args, 1u))
         return;
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
+    if (home != 0u && phone_focus_field_written(*call.runtime, home, args[0]))
+        return;
     const uint64_t wanted = call.runtime->phone_wallpaper.load(std::memory_order_acquire);
     if (home == 0u || wanted == 0u || args[0] != home + phone_field_wallpaper)
         return;
@@ -4649,6 +4659,46 @@ struct PhoneEventCall {
     void* event;
 };
 
+// The id the grid tile at `index` carries.
+bool phone_tile_id(uint64_t home, uint32_t index, uint32_t& id) noexcept
+{
+    uint64_t list = 0u;
+    uint64_t storage = 0u;
+    uint64_t wrapper = 0u;
+    uint64_t item = 0u;
+    uint32_t count = 0u;
+    if (!phone_read(home + phone_field_grid, list) || list == 0u ||
+        !phone_read(list + phone_list_storage, storage) || storage == 0u ||
+        !phone_read(list + phone_list_count, count) || count > phone_grid_max_items ||
+        index >= count ||
+        !phone_read(storage + phone_array_elements + static_cast<uint64_t>(index) * 8u,
+                    wrapper) ||
+        wrapper == 0u || !phone_read(wrapper + phone_wrapper_item, item) || item == 0u)
+        return false;
+    return phone_read(item + 8u + phone_item_id, id);
+}
+
+// A clone carries its stock app's id; ours is a later tile with that id than
+// the stock one.
+bool phone_tile_is_clone(uint64_t home, uint32_t index, uint32_t stock_id) noexcept
+{
+    uint32_t id = 0u;
+    if (!phone_tile_id(home, index, id) || id != stock_id)
+        return false;
+    for (uint32_t k = 0u; k < index; ++k) {
+        if (phone_tile_id(home, k, id) && id == stock_id)
+            return true;
+    }
+    return false;
+}
+
+uint32_t phone_focus_shown(const GameUiRuntime::PhoneFocus& focus, std::size_t field) noexcept
+{
+    if (!focus.locked)
+        return focus.label_hash;
+    return field == 0u ? phone_locked_label : phone_locked_narration;
+}
+
 void restore_phone_focus(GameUiRuntime& runtime, uint64_t home)
 {
     GameUiRuntime::PhoneFocus focus;
@@ -4662,16 +4712,72 @@ void restore_phone_focus(GameUiRuntime& runtime, uint64_t home)
     constexpr uint64_t label_fields[] = {phone_field_focused_label, phone_field_narration_label};
     const auto notify = runtime.game.phone_notify_field;
     uint32_t label = 0u;
-    uint8_t visible = 0u;
+    uint8_t flag = 0u;
     for (std::size_t i = 0u; i < std::size(label_fields); ++i) {
         const uint64_t field = home + label_fields[i];
-        if (phone_read(field, label) && label == focus.label_hash &&
+        if (phone_read(field, label) && label == focus.shown_labels[i] &&
             phone_write(field, focus.previous_labels[i]))
             notify(reinterpret_cast<void*>(static_cast<uintptr_t>(field)));
     }
     const uint64_t field = home + phone_field_show_app_name;
-    if (phone_read(field, visible) && visible == 1u && phone_write(field, focus.previous_visible))
+    if (phone_read(field, flag) && flag == 1u && phone_write(field, focus.previous_visible))
         notify(reinterpret_cast<void*>(static_cast<uintptr_t>(field)));
+    const uint64_t enabled = home + phone_field_app_enabled;
+    if (focus.locked && phone_read(enabled, flag) && flag == 0u &&
+        phone_write(enabled, focus.previous_open))
+        notify(reinterpret_cast<void*>(static_cast<uintptr_t>(enabled)));
+}
+
+// The phone script writes the pill itself after a clone's focus, as for the
+// stock app it opens, and again at other times: while one of ours has the
+// focus, keep the script's value for the restore and put ours back.
+bool phone_focus_field_written(GameUiRuntime& runtime, uint64_t home, uint64_t field) noexcept
+{
+    int which = -1;
+    if (field == home + phone_field_focused_label)
+        which = 0;
+    else if (field == home + phone_field_narration_label)
+        which = 1;
+    else if (field == home + phone_field_show_app_name)
+        which = 2;
+    else if (field == home + phone_field_app_enabled)
+        which = 3;
+    if (which < 0)
+        return false;
+
+    // Game memory is touched outside the lock: a fault there must not leave it held.
+    GameUiRuntime::PhoneFocus focus;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        focus = runtime.phone_focus;
+    }
+    if (focus.id == 0u || (which == 3 && !focus.locked))
+        return true;
+    uint32_t current = 0u;
+    if (which < 2) {
+        const uint32_t wanted = focus.shown_labels[static_cast<std::size_t>(which)];
+        if (!phone_read(field, current) || current == wanted || !phone_write(field, wanted))
+            return true;
+    } else {
+        uint8_t flag = 0u;
+        const uint8_t wanted = which == 2 ? 1u : 0u;
+        if (!phone_read(field, flag) || flag == wanted || !phone_write(field, wanted))
+            return true;
+        current = flag;
+    }
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        auto& kept = runtime.phone_focus;
+        if (kept.id == focus.id) {
+            if (which < 2)
+                kept.previous_labels[static_cast<std::size_t>(which)] = current;
+            else
+                (which == 2 ? kept.previous_visible : kept.previous_open) =
+                    static_cast<uint8_t>(current);
+        }
+    }
+    (void)phone_notify_field(runtime, field);
+    return true;
 }
 
 void phone_event_checked(void* user)
@@ -4700,8 +4806,12 @@ void phone_event_checked(void* user)
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         for (auto& app : runtime.phone_apps) {
             if (app.active && app.added && app.id == runtime.phone_focus.id) {
-                const uint32_t ignored_type = 0u;
-                std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+                // A clone's launch goes on to the script, which opens the
+                // stock app the tile carries.
+                if (!runtime.phone_focus.clone) {
+                    const uint32_t ignored_type = 0u;
+                    std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+                }
                 if (app.pending_launches != (std::numeric_limits<uint32_t>::max)())
                     ++app.pending_launches;
                 return;
@@ -4714,7 +4824,7 @@ void phone_event_checked(void* user)
         bool lost = false;
         {
             std::lock_guard<std::mutex> guard(runtime.phone_mutex);
-            lost = parameter == runtime.phone_focus.id;
+            lost = runtime.phone_focus.id != 0u && parameter == runtime.phone_focus.tile_id;
         }
         if (lost)
             restore_phone_focus(runtime, home);
@@ -4728,34 +4838,50 @@ void phone_event_checked(void* user)
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         for (const auto& app : runtime.phone_apps) {
-            if (app.active && app.added && app.id == parameter) {
+            if (!app.active || !app.added)
+                continue;
+            if (app.clone_of == 0u ? app.id == parameter : app.clone_of == parameter) {
                 focus.id = app.id;
+                focus.tile_id = parameter;
                 focus.label_hash = app.label_hash;
+                focus.clone = app.clone_of != 0u;
+                focus.locked = app.locked;
                 break;
             }
         }
     }
-    if (focus.id == 0u)
+    // The stock tile carries the same id as a clone: only the later one is ours.
+    if (focus.id == 0u || (focus.clone && !phone_tile_is_clone(home, event[1], parameter)))
         return;
     const uint64_t label = home + phone_field_focused_label;
     const uint64_t narration = home + phone_field_narration_label;
     const uint64_t visible = home + phone_field_show_app_name;
+    const uint64_t enabled = home + phone_field_app_enabled;
     if (!phone_read(label, focus.previous_labels[0]) ||
         !phone_read(narration, focus.previous_labels[1]) ||
-        !phone_read(visible, focus.previous_visible))
+        !phone_read(visible, focus.previous_visible) ||
+        (focus.locked && !phone_read(enabled, focus.previous_open)))
         return;
+    focus.shown_labels = {phone_focus_shown(focus, 0u), phone_focus_shown(focus, 1u)};
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_focus = focus;
     }
-    if (!phone_write(label, focus.label_hash) || !phone_write(narration, focus.label_hash) ||
-        !phone_write(visible, uint8_t{1u}))
+    if (!phone_write(label, focus.shown_labels[0]) ||
+        !phone_write(narration, focus.shown_labels[1]) || !phone_write(visible, uint8_t{1u}) ||
+        (focus.locked && !phone_write(enabled, uint8_t{0u})))
         return;
     notify(reinterpret_cast<void*>(static_cast<uintptr_t>(label)));
     notify(reinterpret_cast<void*>(static_cast<uintptr_t>(narration)));
     notify(reinterpret_cast<void*>(static_cast<uintptr_t>(visible)));
-    const uint32_t ignored_type = 0u;
-    std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+    if (focus.locked)
+        notify(reinterpret_cast<void*>(static_cast<uintptr_t>(enabled)));
+    // A clone's focus goes on to the script: it records the focused stock app
+    // that a launch opens.
+    if (!focus.clone) {
+        const uint32_t ignored_type = 0u;
+        std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+    }
 }
 
 bool read_phone_grid(uint64_t home, PhoneGrid& grid) noexcept
@@ -4972,7 +5098,8 @@ const char* append_phone_app(
                 fields.size());
     auto* const item_bytes = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(live_item)) + 8u;
     std::memcpy(item_bytes, fields.data(), fields.size());
-    if (!phone_write(reinterpret_cast<uint64_t>(item_bytes) + phone_item_id, app.id) ||
+    const uint32_t item_id = app.clone_of != 0u ? app.clone_of : app.id;
+    if (!phone_write(reinterpret_cast<uint64_t>(item_bytes) + phone_item_id, item_id) ||
         !phone_write(reinterpret_cast<uint64_t>(item_bytes) + phone_item_label, app.label_hash) ||
         !phone_write(reinterpret_cast<uint64_t>(item_bytes) + phone_item_icon, app.icon_key))
         return "item fields";
@@ -5005,7 +5132,7 @@ const char* append_phone_app(
         appended == 0u || !phone_read(appended + phone_wrapper_item, appended_item) ||
         appended_item == 0u ||
         !phone_read(appended_item + 8u + phone_item_id, appended_id) ||
-        appended_id != app.id)
+        appended_id != item_id)
         return "item verify";
     const uint32_t new_count = fresh.count + 1u;
     const uint32_t new_length = std::max(fresh.length, new_count);
@@ -5065,6 +5192,7 @@ vise_status_t phone_app_add_impl(
     const char* name,
     const char* label,
     uint64_t icon_key,
+    uint32_t stock_id,
     uint32_t* out_id) noexcept
 {
     if (!out_id)
@@ -5119,6 +5247,15 @@ vise_status_t phone_app_add_impl(
         }
         if (!target)
             return VISE_ERR_OUT_OF_MEMORY;
+        if (stock_id != 0u) {
+            // A clone needs a stock app's id; ours open nothing.
+            if (stock_id >= phone_first_app_id && stock_id < runtime.next_phone_app_id)
+                return VISE_ERR_INVALID_ARG;
+            for (const auto& app : runtime.phone_apps) {
+                if (app.active && &app != target && app.clone_of == stock_id)
+                    return VISE_ERR_ALREADY_REGISTERED;
+            }
+        }
 
         const uint32_t label_hash = TextHook::instance().add(label_text);
         if (label_hash == 0u)
@@ -5137,6 +5274,7 @@ vise_status_t phone_app_add_impl(
         target->name_hash = name_hash;
         target->label_hash = label_hash;
         target->icon_key = icon_key;
+        target->clone_of = stock_id;
     }
 
     *out_id = id;
@@ -5161,12 +5299,15 @@ vise_status_t phone_app_add_impl(
     return home != 0u ? VISE_OK : VISE_ERR_UNAVAILABLE;
 }
 
-bool remove_phone_app(GameUiRuntime& runtime, uint64_t home, uint32_t id) noexcept
+// `id` is the id the tile carries. A clone carries its stock app's id: only a
+// later tile with that id than the stock one is ours.
+bool remove_phone_app(GameUiRuntime& runtime, uint64_t home, uint32_t id, bool clone) noexcept
 {
     PhoneGrid grid{};
     if (!runtime.game.phone_notify_removed || !read_phone_grid(home, grid))
         return false;
-    for (uint32_t i = 0; i < grid.count; ++i) {
+    for (uint32_t n = grid.count; n > 0u; --n) {
+        const uint32_t i = n - 1u;
         uint64_t wrapper = 0u;
         if (!phone_read(grid.storage + phone_array_elements + static_cast<uint64_t>(i) * 8u,
                         wrapper) ||
@@ -5177,6 +5318,8 @@ bool remove_phone_app(GameUiRuntime& runtime, uint64_t home, uint32_t id) noexce
         if (!phone_read(wrapper + phone_wrapper_item, item) || item == 0u ||
             !phone_read(item + 8u, item_id) || item_id != id)
             continue;
+        if (clone && !phone_tile_is_clone(home, i, id))
+            return true;
 
         for (uint32_t j = i; j + 1u < grid.count; ++j) {
             uint64_t next = 0u;
@@ -5213,12 +5356,14 @@ vise_status_t phone_app_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
 
     GameUiRuntime::PhoneApp* entry = nullptr;
     bool added = false;
+    uint32_t clone_of = 0u;
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         for (auto& app : runtime.phone_apps) {
             if (app.active && app.id == id) {
                 entry = &app;
                 added = app.added;
+                clone_of = app.clone_of;
                 break;
             }
         }
@@ -5232,13 +5377,15 @@ vise_status_t phone_app_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
         struct Removal {
             GameUiRuntime& runtime;
             uint32_t id;
+            uint32_t clone_of;
             bool removed = false;
-        } call{runtime, id};
+        } call{runtime, id, clone_of};
         const auto result = invoke_guarded([](void* user) {
             auto& c = *static_cast<Removal*>(user);
             const uint64_t home = c.runtime.phone_home.load(std::memory_order_acquire);
             c.removed = !home || c.runtime.phone_fill_active.load(std::memory_order_acquire) ||
-                        remove_phone_app(c.runtime, home, c.id);
+                        remove_phone_app(c.runtime, home, c.clone_of != 0u ? c.clone_of : c.id,
+                                         c.clone_of != 0u);
             bool focused = false;
             {
                 std::lock_guard<std::mutex> guard(c.runtime.phone_mutex);
@@ -6075,7 +6222,32 @@ vise_status_t VISE_CALL api_phone_app_add(
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     if (!runtime)
         return VISE_ERR_INVALID_ARG;
-    return phone_app_add_impl(*runtime, name, label, icon_key, out_id);
+    return phone_app_add_impl(*runtime, name, label, icon_key, 0u, out_id);
+}
+
+vise_status_t VISE_CALL api_phone_app_add_clone(
+    void* ctx, const char* name, const char* label, uint64_t icon_key, uint32_t stock_id,
+    uint32_t* out_id) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    return phone_app_add_impl(*runtime, name, label, icon_key, stock_id, out_id);
+}
+
+vise_status_t VISE_CALL api_phone_app_lock(void* ctx, uint32_t id, int32_t locked) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+    for (auto& app : runtime->phone_apps) {
+        if (app.active && app.id == id) {
+            app.locked = locked != 0;
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
 }
 
 vise_status_t VISE_CALL api_phone_app_remove(void* ctx, uint32_t id) noexcept
@@ -8650,7 +8822,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_apps.fill({});
         runtime.phone_focus = {};
-        runtime.next_phone_app_id = 0x4C415001u;
+        runtime.next_phone_app_id = phone_first_app_id;
     }
     g_phone_runtime.store(&runtime, std::memory_order_release);
 }
@@ -9415,6 +9587,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_contact_remove = &api_phone_contact_remove;
     api.phone_contact_poll = &api_phone_contact_poll;
     api.phone_app_poll = &api_phone_app_poll;
+    api.phone_app_add_clone = &api_phone_app_add_clone;
+    api.phone_app_lock = &api_phone_app_lock;
     return &api;
 }
 
@@ -9513,7 +9687,7 @@ bool init_game_ui(
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_apps.fill({});
         runtime.phone_focus = {};
-        runtime.next_phone_app_id = 0x4C415001u;
+        runtime.next_phone_app_id = phone_first_app_id;
     }
     runtime.hud_disabled.store(false, std::memory_order_release);
     runtime.prompt_disabled.store(false, std::memory_order_release);

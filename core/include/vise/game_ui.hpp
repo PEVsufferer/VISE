@@ -341,6 +341,23 @@ typedef struct vise_gameui_api_v1 {
 
     // Consume one home-grid launch. Returns zero when no launch is pending.
     vise_status_t (VISE_CALL* phone_app_poll)(void* ctx, uint32_t id, uint32_t* out_opened_id);
+    /* Like phone_app_add, but the tile carries the stock app `stock_id`'s id,
+     * so the phone opens that app from it (one clone per stock app; 0 makes
+     * an ordinary tile). While the clone has the focus the pill names it with
+     * `label`; its launches open the stock app and are also reported to
+     * phone_app_poll. A change takes effect at the next landing. */
+    vise_status_t (VISE_CALL* phone_app_add_clone)(
+        void* ctx,
+        const char* name,
+        const char* label,
+        uint64_t icon_key,
+        uint32_t stock_id,
+        uint32_t* out_id);
+    /* Locked (nonzero): while the app has the focus the pill shows the game's
+     * lock line ("not available"), as for a stock app the game locks. Taken
+     * at the next focus. Launches are still reported; refusing them is the
+     * caller's. */
+    vise_status_t (VISE_CALL* phone_app_lock)(void* ctx, uint32_t id, int32_t locked);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

@@ -2933,6 +2933,151 @@ bool test_phone_app_grid()
     return true;
 }
 
+// A clone tile carries a stock app's id: the phone opens that app from it.
+// Its focus and launch go on to the script; the pill keeps our label against
+// the script's own writes, and a lock shows the game's "not available" line.
+bool test_phone_app_clone()
+{
+    reset_fake();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    alignas(8) uint8_t home[0x100]{};
+    alignas(8) uint8_t home_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t array[0x100]{};
+    alignas(8) uint8_t wrappers[2][0x20]{};
+    alignas(8) uint8_t items[2][0x30]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t item_class[0x80]{};
+    *reinterpret_cast<void**>(home) = home_class;
+    *reinterpret_cast<uint32_t*>(home_class + 0x18u) = 0x910D6A0Fu;
+    *reinterpret_cast<void**>(home + 8u + 0x28u) = list;
+    *reinterpret_cast<void**>(list + 8u) = array;
+    *reinterpret_cast<uint32_t*>(list + 0x10u) = 2u;
+    *reinterpret_cast<uint32_t*>(list + 0x14u) = 1u;
+    *reinterpret_cast<uint32_t*>(array + 0x8u) = 2u;
+    *reinterpret_cast<uint32_t*>(array + 0xCu) = 16u;
+    *reinterpret_cast<uint32_t*>(array + 0x10u) = 8u;
+    *reinterpret_cast<uint32_t*>(array + 0x14u) = 1u;
+    *reinterpret_cast<void**>(array + 0x20u) = wrapper_class;
+    *reinterpret_cast<uint32_t*>(wrapper_class + 0x18u) = 0x3300F2B0u;
+    *reinterpret_cast<uint32_t*>(item_class + 0x18u) = 0x5E564F80u;
+    constexpr uint32_t stock_id = 0x1001u;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        *reinterpret_cast<void**>(wrappers[i]) = wrapper_class;
+        *reinterpret_cast<void**>(wrappers[i] + 8u) = items[i];
+        *reinterpret_cast<void**>(items[i]) = item_class;
+        *reinterpret_cast<uint32_t*>(items[i] + 8u) = 0x1000u + i;
+        *reinterpret_cast<uint32_t*>(items[i] + 0xCu) = 0x2000u + i;
+        *reinterpret_cast<uint64_t*>(items[i] + 0x10u) = 0x3000u + i;
+        *reinterpret_cast<void**>(array + 0x28u + i * 8u) = wrappers[i];
+    }
+
+    uint64_t args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
+    void* cell[1] = {args};
+    game_ui_phone_register_object(cell, nullptr);
+
+    uint32_t id = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_clone", "Clone", 0xABCull, stock_id, &id) ==
+          VISE_OK);
+    CHECK(id != 0u);
+    uint32_t other = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_own", "Own", 0xABCull, id, &other) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_app_add_clone(api->ctx, "vise_twice", "Twice", 0xABCull, stock_id, &other) ==
+          VISE_ERR_ALREADY_REGISTERED);
+
+    uint64_t clear_args[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
+    void* clear_cell[1] = {clear_args};
+    game_ui_phone_array_cleared(clear_cell, nullptr);
+    uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
+    void* text_cell[1] = {text_args};
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 3u);
+    auto* const wrapper = *reinterpret_cast<uint8_t**>(array + 0x28u + 2u * 8u);
+    CHECK(wrapper != nullptr);
+    auto* const item = *reinterpret_cast<uint8_t**>(wrapper + 8u);
+    CHECK(*reinterpret_cast<uint32_t*>(item + 8u) == stock_id);
+    CHECK(*reinterpret_cast<uint64_t*>(item + 0x10u) == 0xABCull);
+    const uint32_t our_label = *reinterpret_cast<uint32_t*>(item + 0xCu);
+
+    runtime.phone_event_symbols_ok = true;
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+    constexpr uint32_t channel = 0xC44A10D7u;
+    uint8_t* fields = home + 8u;
+    fields[0x40u] = 1u;
+    *reinterpret_cast<uint32_t*>(fields + 0x44u) = 111u;
+    *reinterpret_cast<uint32_t*>(fields + 0x48u) = 222u;
+    fields[0x98u] = 1u;
+    const auto label = [fields] { return *reinterpret_cast<uint32_t*>(fields + 0x44u); };
+    const auto script_writes = [fields](uint64_t offset) {
+        uint64_t field_args[1] = {reinterpret_cast<uint64_t>(fields) + offset};
+        void* field_cell[1] = {field_args};
+        game_ui_phone_field_changed(field_cell, nullptr);
+    };
+
+    // The stock tile with the same id is not ours.
+    uint32_t stock_focus[6] = {0x984750E7u, 1u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, stock_focus) == 1u && stock_focus[0] == 0x984750E7u);
+    CHECK(label() == 111u);
+
+    // Our tile: the event goes on to the script, the pill names our app.
+    uint32_t focus[6] = {0x984750E7u, 2u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, focus) == 1u && focus[0] == 0x984750E7u);
+    CHECK(label() == our_label && fields[0x90u] == 1u);
+    // The script names the stock app it found; ours goes back.
+    *reinterpret_cast<uint32_t*>(fields + 0x44u) = 333u;
+    script_writes(0x44u);
+    CHECK(label() == our_label);
+
+    // A launch opens the stock app and is reported too.
+    uint32_t accept[6] = {0xB841988Cu, 7u, 0xE15DE0A1u};
+    CHECK(game_ui_phone_event_peek(channel, accept) == 1u && accept[0] == 0xB841988Cu);
+    uint32_t opened = 0u;
+    CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == id);
+
+    // Leaving our tile gives the pill the script's last words back.
+    uint32_t lost[6] = {0xDA4D50F6u, 2u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, lost) == 1u);
+    CHECK(label() == 333u);
+    script_writes(0x44u);
+    CHECK(label() == 333u);
+
+    // Locked: the lock line, and the app shown as not available.
+    CHECK(api->phone_app_lock(api->ctx, id, 1) == VISE_OK);
+    CHECK(api->phone_app_lock(api->ctx, 0x7777u, 1) == VISE_ERR_NOT_FOUND);
+    uint32_t focus_locked[6] = {0x984750E7u, 2u, stock_id};
+    CHECK(game_ui_phone_event_peek(channel, focus_locked) == 1u);
+    CHECK(label() == 0x29A913F4u && *reinterpret_cast<uint32_t*>(fields + 0x48u) == 0xFF4552BEu);
+    CHECK(fields[0x98u] == 0u);
+    fields[0x98u] = 1u;
+    script_writes(0x98u);
+    CHECK(fields[0x98u] == 0u);
+    uint32_t back[6] = {0xBB5C7348u, 0u, 0xDE4D21CBu};
+    CHECK(game_ui_phone_event_peek(channel, back) == 1u);
+    CHECK(label() == 333u && fields[0x98u] == 1u);
+    game_ui_phone_event_original().store(nullptr);
+
+    // Remove takes out our tile, never the stock one.
+    CHECK(api->phone_app_remove(api->ctx, id) == VISE_OK);
+    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
+    CHECK(*reinterpret_cast<void**>(array + 0x28u + 1u * 8u) == wrappers[1]);
+    CHECK(*reinterpret_cast<void**>(array + 0x28u + 2u * 8u) == nullptr);
+    CHECK(g_fake.phone_removed_index == 2u);
+    return true;
+}
+
 bool test_phone_wallpaper()
 {
     reset_fake();
@@ -3692,7 +3837,8 @@ int main()
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
         !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() ||
-        !test_phone_app_grid() || !test_thread_gate() || !test_prompt() ||
+        !test_phone_app_grid() || !test_phone_app_clone() || !test_thread_gate() ||
+        !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
         !test_pause_parser_detour() || !test_null_ctx_and_out_param_zeroing() ||
