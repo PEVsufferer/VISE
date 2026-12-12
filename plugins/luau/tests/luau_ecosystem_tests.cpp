@@ -7394,6 +7394,31 @@ bool ui_kit_tests()
             assert(released[TABS] == 1 and released[CONTROLS] == nil, "tabs given back after 11 s unused")
             Draw.begin_frame(5.5)
             assert(released[TABS] == 1, "given back once")
+            -- A temporary refusal must not lose the last hold or spin every frame.
+            local attempts = 0
+            Draw.hooks.texture_set_release = function(set)
+                attempts += 1
+                if attempts == 1 then return false, "unavailable" end
+                return true
+            end
+            Draw.begin_frame(5.5)
+            assert(attempts == 1)
+            Draw.begin_frame(0.5)
+            assert(attempts == 1)
+            Draw.begin_frame(0.5)
+            assert(attempts == 2, "retry the failed release")
+            Draw.icon("lock", 0, 0, 32, 32)
+
+            -- No keys or delayed releases from the old host survive a rebind.
+            Draw.hooks.generation = function() return 100 end
+            Draw.hooks.game_atlas = function() return nil, "building" end
+            Draw.state.atlas_key = "stale"
+            Draw.begin_frame(11)
+            assert(Draw.state.atlas_key == nil and Draw.font_source() == "kit")
+            assert(attempts == 2, "old holds belong to the old host")
+            Draw.text("A", 0, 0, {size = 30})
+            assert(Draw.state.record[1][10] ~= GAME)
+            Draw.hooks.generation = nil
             Draw.hooks.game_atlas, Draw.hooks.texture_set, Draw.hooks.texture_set_release = nil, nil, nil
             vise.log("UI_KIT_LOOK_OK")
         end)
