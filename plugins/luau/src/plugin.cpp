@@ -51,6 +51,7 @@
 #include <windows.h>
 #else
 #include <mutex>
+#include <pthread.h>
 #endif
 
 namespace {
@@ -185,25 +186,54 @@ public:
     {
 #ifdef _WIN32
         ::AcquireSRWLockExclusive(&lock_);
+        owner_tid_.store(::GetCurrentThreadId(), std::memory_order_release);
 #else
         lock_.lock();
+        owner_tid_.store(current_tid(), std::memory_order_release);
+        has_owner_.store(true, std::memory_order_release);
 #endif
     }
 
     void unlock() noexcept
     {
 #ifdef _WIN32
+        owner_tid_.store(0u, std::memory_order_release);
         ::ReleaseSRWLockExclusive(&lock_);
 #else
+        has_owner_.store(false, std::memory_order_release);
+        owner_tid_.store(0u, std::memory_order_release);
         lock_.unlock();
+#endif
+    }
+
+    bool owned_by_current_thread() const noexcept
+    {
+#ifdef _WIN32
+        const DWORD tid = ::GetCurrentThreadId();
+        return tid != 0u && owner_tid_.load(std::memory_order_acquire) == tid;
+#else
+        return has_owner_.load(std::memory_order_acquire) &&
+               owner_tid_.load(std::memory_order_acquire) == current_tid();
 #endif
     }
 
 private:
 #ifdef _WIN32
     SRWLOCK lock_ = SRWLOCK_INIT;
+    std::atomic<DWORD> owner_tid_{0u};
 #else
+    static std::uint64_t current_tid() noexcept
+    {
+        const pthread_t self = ::pthread_self();
+        std::uint64_t tid = 0u;
+        constexpr std::size_t n = sizeof(self) < sizeof(tid) ? sizeof(self) : sizeof(tid);
+        std::memcpy(&tid, &self, n);
+        return tid;
+    }
+
     std::mutex lock_;
+    std::atomic<bool> has_owner_{false};
+    std::atomic<std::uint64_t> owner_tid_{0u};
 #endif
 };
 
@@ -216,6 +246,27 @@ public:
 
 private:
     LightweightMutex& mutex_;
+};
+
+class ReentrantScopedLock {
+public:
+    explicit ReentrantScopedLock(LightweightMutex& mutex) noexcept
+        : mutex_(mutex), acquired_(!mutex.owned_by_current_thread())
+    {
+        if (acquired_)
+            mutex_.lock();
+    }
+    ~ReentrantScopedLock() noexcept
+    {
+        if (acquired_)
+            mutex_.unlock();
+    }
+    ReentrantScopedLock(const ReentrantScopedLock&) = delete;
+    ReentrantScopedLock& operator=(const ReentrantScopedLock&) = delete;
+
+private:
+    LightweightMutex& mutex_;
+    bool acquired_;
 };
 
 // Case-insensitive ASCII Jenkins One-At-A-Time hash (RAGE engine convention).
@@ -758,6 +809,15 @@ public:
         return count;
     }
 
+    bool has_active_listener(std::string_view name) const noexcept
+    {
+        for (const auto& sub : subs_) {
+            if (sub.active && sub.name == name)
+                return true;
+        }
+        return false;
+    }
+
     uint64_t subscribe(Script* owner, std::string name, int fn_ref, bool active)
     {
         std::size_t owned = 0;
@@ -1085,6 +1145,8 @@ private:
     static int events_on(lua_State*);
     static int events_off(lua_State*);
     static int events_emit(lua_State*);
+    void forward_event_to_host(std::string_view name,
+                               const vise::luau::DataValue& payload) const noexcept;
     static int timer_after(lua_State*);
     static int timer_every(lua_State*);
     static int timer_cancel(lua_State*);
@@ -1409,8 +1471,10 @@ void Script::activate()
     auto queued = std::move(init_events_);
     init_events_.clear();
     for (const auto& ev : queued) {
-        if (event_bus_->emit_depth() < max_event_emit_depth)
+        if (event_bus_->emit_depth() < max_event_emit_depth) {
             event_bus_->emit(this, ev.name, ev.payload, false, false, true);
+            forward_event_to_host(ev.name, ev.payload);
+        }
     }
 }
 
@@ -2471,6 +2535,29 @@ int Script::events_off(lua_State* vm)
     return 1;
 }
 
+void Script::forward_event_to_host(std::string_view name,
+                                   const vise::luau::DataValue& payload) const noexcept
+{
+    if (!host_.has_events() || name.empty() || name == "*")
+        return;
+    try {
+        if (payload.is_null()) {
+            (void)host_.emit_event(name, {}, VISE_EVENT_EMIT_EXCLUDE_SELF);
+            return;
+        }
+        std::string json;
+        if (!vise::luau::serialize_json(payload, json, VISE_EVENT_MAX_PAYLOAD_BYTES)) {
+            host_.log(VISE_LOG_WARN,
+                      "Luau event '" + std::string(name) +
+                          "' exceeded host payload limit; not forwarded to native plugins");
+            return;
+        }
+        (void)host_.emit_event(name, json, VISE_EVENT_EMIT_EXCLUDE_SELF);
+    } catch (...) {
+        host_.log(VISE_LOG_WARN, "Failed to forward Luau event to host event bus");
+    }
+}
+
 int Script::events_emit(lua_State* vm)
 {
     auto& self = script(vm);
@@ -2509,6 +2596,7 @@ int Script::events_emit(lua_State* vm)
         (self.ui_bridge_active_ == nullptr) && (self.current_ != nullptr || self.in_tick_event_);
     const std::size_t delivered =
         self.event_bus_->emit(&self, name, payload, allow_natives, false, false);
+    self.forward_event_to_host(name, payload);
     lua_pushnumber(vm, static_cast<double>(delivered));
     return 1;
 }
@@ -3537,6 +3625,8 @@ struct Runtime {
     explicit Runtime(const vise_host_api_v1* api) : host(api) {}
 
     static void VISE_CALL tick(void* userdata, double dt) noexcept;
+    static void VISE_CALL on_host_event(void* userdata, vise_str_view_t name,
+                                        vise_str_view_t payload_json) noexcept;
 
     StatsSnapshot snapshot_stats(const Script* caller) const noexcept
     {
@@ -3868,6 +3958,7 @@ struct Runtime {
 
     vise::Host host;
     vise_handle_t tick_handle{};
+    vise_handle_t event_handle{};
     bool shutting_down = false;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
     uint64_t ticks = 0;
@@ -5844,6 +5935,43 @@ void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
     runtime->tick_locked(dt);
 }
 
+void VISE_CALL Runtime::on_host_event(void* userdata, vise_str_view_t name,
+                                      vise_str_view_t payload_json) noexcept
+{
+    ReentrantScopedLock lock(runtime_mutex);
+    if (!runtime || runtime.get() != userdata || runtime->shutting_down)
+        return;
+    const auto name_sv = vise::view(name);
+    if (name_sv.empty() || name_sv.size() > max_event_name_bytes ||
+        name_sv.find('\0') != std::string_view::npos) {
+        return;
+    }
+    if (!runtime->event_bus.has_active_listener(name_sv))
+        return;
+    if (runtime->event_bus.emit_depth() >= max_event_emit_depth) {
+        runtime->host.log(VISE_LOG_WARN, "Host event dropped: Luau event recursion limit exceeded");
+        return;
+    }
+
+    try {
+        vise::luau::DataValue payload(nullptr);
+        const auto payload_sv = vise::view(payload_json);
+        if (!payload_sv.empty()) {
+            if (!vise::luau::parse_json(payload_sv, payload, VISE_EVENT_MAX_PAYLOAD_BYTES,
+                                        vise::luau::max_data_depth, vise::luau::max_data_nodes)) {
+                runtime->host.log(
+                    VISE_LOG_WARN,
+                    "Host event '" + std::string(name_sv) +
+                        "' dropped: payload is not valid JSON or exceeds Luau data limits");
+                return;
+            }
+        }
+        (void)runtime->event_bus.emit(nullptr, name_sv, payload, true, false, false);
+    } catch (...) {
+        runtime->host.log(VISE_LOG_WARN, "Host event dropped: failed to dispatch into Luau");
+    }
+}
+
 } // namespace
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
@@ -5876,20 +6004,38 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
     vise_handle_t tick_handle{};
     const auto status = api.register_tick(Runtime::tick, raw_runtime, &tick_handle);
-    ScopedLock lock(runtime_mutex);
     if (status != VISE_OK) {
+        ScopedLock lock(runtime_mutex);
         if (runtime.get() == raw_runtime)
             runtime.reset();
         return status;
     }
-    if (runtime.get() == raw_runtime)
+
+    vise_handle_t event_handle{};
+    if (api.has_events()) {
+        const auto ev_status =
+            api.subscribe_event("*", Runtime::on_host_event, raw_runtime, &event_handle);
+        if (ev_status != VISE_OK) {
+            (void)api.unregister_tick(tick_handle);
+            ScopedLock lock(runtime_mutex);
+            if (runtime.get() == raw_runtime)
+                runtime.reset();
+            return ev_status;
+        }
+    }
+
+    ScopedLock lock(runtime_mutex);
+    if (runtime.get() == raw_runtime) {
         runtime->tick_handle = tick_handle;
+        runtime->event_handle = event_handle;
+    }
     return VISE_OK;
 }
 
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     vise_handle_t tick_handle{};
+    vise_handle_t event_handle{};
     {
         ScopedLock lock(runtime_mutex);
         if (!runtime || runtime->host.get() != host || runtime->shutting_down)
@@ -5900,8 +6046,12 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->release_gameui_resources();
         runtime->gameui.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
+        event_handle = runtime->event_handle;
     }
-    vise::Host(host).unregister_tick(tick_handle);
+    const vise::Host api(host);
+    if (vise_handle_valid(event_handle))
+        (void)api.unsubscribe_event(event_handle);
+    (void)api.unregister_tick(tick_handle);
     {
         ScopedLock lock(runtime_mutex);
         if (runtime && runtime->host.get() == host) {

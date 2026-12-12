@@ -571,6 +571,192 @@ bool events_pubsub_and_hot_reload()
     return true;
 }
 
+bool native_to_luau_event_channel()
+{
+    struct ReceivedEvent {
+        std::string name;
+        std::string payload;
+    };
+    struct NativeBridgeState {
+        const vise_host_api_v1* host = nullptr;
+        vise_handle_t sub_ask{};
+        vise_handle_t sub_empty{};
+        vise_handle_t sub_leaked{};
+        std::vector<ReceivedEvent> received;
+    };
+
+    static NativeBridgeState* active_bridge = nullptr;
+
+    const auto on_luau_event = [](void* user, vise_str_view_t name,
+                                  vise_str_view_t payload) noexcept {
+        auto& st = *static_cast<NativeBridgeState*>(user);
+        const std::string name_str(vise::view(name));
+        const std::string payload_str(vise::view(payload));
+        st.received.push_back({name_str, payload_str});
+        // Synchronously emit a reply back into Luau while Luau holds runtime_mutex:
+        // verifies deadlock-free bidirectional ping-pong on the script tick thread.
+        if (name_str == "luau:ask" && st.host) {
+            (void)vise::Host(st.host).emit_event("native:reply", "{\"ack\":7}");
+        }
+    };
+
+    const auto bridge_init = [](const vise_host_api_v1* host,
+                                vise_plugin_info_v1* info) noexcept -> vise_status_t {
+        const vise::Host api(host);
+        if (const auto st = api.check(); st != VISE_OK)
+            return st;
+        if (!api.has_events())
+            return VISE_ERR_NOT_SUPPORTED;
+        if (const auto st = vise::fill_info(info, "native-event-bridge", "1.0.0", "test");
+            st != VISE_OK) {
+            return st;
+        }
+        active_bridge->host = host;
+        return VISE_OK;
+    };
+
+    const auto bridge_shutdown = [](const vise_host_api_v1* host) noexcept {
+        if (!active_bridge || active_bridge->host != host)
+            return;
+        const vise::Host api(host);
+        if (vise_handle_valid(active_bridge->sub_ask))
+            (void)api.unsubscribe_event(active_bridge->sub_ask);
+        if (vise_handle_valid(active_bridge->sub_empty))
+            (void)api.unsubscribe_event(active_bridge->sub_empty);
+        if (vise_handle_valid(active_bridge->sub_leaked))
+            (void)api.unsubscribe_event(active_bridge->sub_leaked);
+        active_bridge->host = nullptr;
+    };
+
+    // Mock native invoked from inside a Luau event handler driven by a native plugin.
+    int native_call_count = 0;
+    const auto mock_native = [](void* user, vise::core::NativeCallContext& ctx) noexcept {
+        ++*static_cast<int*>(user);
+        ctx.return_count = 1u;
+        ctx.returns[0] = 99u;
+        return VISE_OK;
+    };
+
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0x1122334455667788ULL, mock_native, &native_call_count,
+                                   "TEST::PING_NATIVE") == VISE_OK);
+
+    Host host;
+    host.core.set_native_registry(&registry);
+    CHECK(host.start());
+
+    NativeBridgeState bridge{};
+    active_bridge = &bridge;
+    Core::Plugin native_plugin(host.core);
+    CHECK(native_plugin.start(bridge_init, bridge_shutdown) == VISE_OK);
+    const vise::Host native_api(bridge.host);
+    CHECK(native_api.subscribe_event("luau:ask", on_luau_event, &bridge, &bridge.sub_ask) ==
+          VISE_OK);
+    CHECK(native_api.subscribe_event("luau:empty", on_luau_event, &bridge, &bridge.sub_empty) ==
+          VISE_OK);
+    CHECK(native_api.subscribe_event("luau:leaked", on_luau_event, &bridge, &bridge.sub_leaked) ==
+          VISE_OK);
+
+    CHECK(host.queue(R"(
+        local ask_self_hits = 0
+        local reply_ack = 0
+
+        vise.events.on("native:spawn", function(p)
+            assert(type(p) == "table")
+            assert(p.model == "adder")
+            assert(p.hp == 250)
+            assert(p.flag == true)
+            assert(p.tags[1] == "fast" and p.tags[2] == "red")
+            local res = vise.native.call("TEST::PING_NATIVE", "->i32")
+            assert(res == 99)
+            vise.log("luau_got_spawn:" .. p.model .. ":" .. tostring(res))
+        end)
+
+        vise.events.on("native:nil", function(p)
+            assert(p == nil)
+            vise.log("luau_got_nil")
+        end)
+
+        vise.events.on("native:bg", function(p)
+            assert(type(p) == "table" and p.from == "thread")
+            vise.log("luau_got_bg:" .. p.from)
+        end)
+
+        vise.events.on("luau:ask", function(_p)
+            ask_self_hits += 1
+        end)
+
+        vise.events.on("native:reply", function(p)
+            assert(type(p) == "table" and p.ack == 7)
+            reply_ack = p.ack
+        end)
+
+        local ran = false
+        vise.on_tick(function()
+            if ran then return end
+            ran = true
+            local n = vise.events.emit("luau:ask", { id = 7, label = "hello" })
+            assert(n == 1)
+            assert(ask_self_hits == 1) -- Must NOT double-deliver via host echo!
+            assert(reply_ack == 7)     -- Synchronous native reply arrived inline!
+            local e = vise.events.emit("luau:empty")
+            assert(e == 0)
+            vise.log("ping_pong_ok")
+        end)
+    )") == VISE_OK);
+
+    // Tick 1: load script, run on_tick (Luau -> C++ -> Luau ping-pong).
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u &&
+          host.logs.event_failures == 0u);
+    CHECK(host.logs.last_info() == "ping_pong_ok");
+    CHECK(bridge.received.size() == 2u);
+    CHECK(bridge.received[0].name == "luau:ask");
+    CHECK(bridge.received[0].payload == "{\"id\":7,\"label\":\"hello\"}");
+    CHECK(bridge.received[1].name == "luau:empty");
+    CHECK(bridge.received[1].payload.empty());
+
+    // Emit from background thread + empty payload + malformed JSON (must drop safely).
+    std::thread bg([&]() {
+        (void)native_api.emit_event(
+            "native:spawn",
+            "{\"model\":\"adder\",\"hp\":250,\"flag\":true,\"tags\":[\"fast\",\"red\"]}");
+        (void)native_api.emit_event("native:nil", "");
+        (void)native_api.emit_event("native:bg", "{\"from\":\"thread\"}");
+        (void)native_api.emit_event("native:spawn", "{broken_json");
+    });
+    bg.join();
+
+    // Tick 2: drains queued native events into Luau on the script tick thread.
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.tick_failures == 0u && host.logs.event_failures == 0u);
+    CHECK(native_call_count == 1);
+    const auto has_info = [&](std::string_view needle) {
+        for (const auto& s : host.logs.infos) {
+            if (s == needle)
+                return true;
+        }
+        return false;
+    };
+    CHECK(has_info("luau_got_spawn:adder:99"));
+    CHECK(has_info("luau_got_nil"));
+    CHECK(has_info("luau_got_bg:thread"));
+
+    // Failed reload that calls vise.events.emit before erroring must NOT leak to native plugin.
+    CHECK(host.queue(R"(
+        vise.events.emit("luau:leaked", { bad = true })
+        error("abort reload")
+    )") == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 1u);
+    CHECK(bridge.received.size() == 2u);
+
+    native_plugin.stop();
+    host.plugin.stop();
+    active_bridge = nullptr;
+    return true;
+}
+
 bool storage_persistence_and_isolation()
 {
     // Rejecting a script must discard its initialization writes. The next
@@ -2254,7 +2440,7 @@ bool runtime_diagnostics_and_telemetry()
             assert(type(ver) == "table")
             assert(ver.version == "0.2.0")
             assert(ver.abi_major == 1)
-            assert(ver.abi_minor == 2)
+            assert(ver.abi_minor == 3)
             assert(ver.engine == "luau")
 
             -- vise.platform()
@@ -9140,7 +9326,7 @@ int main(int argc, char** argv)
     if (scenario == "unit")
         return unit_storage_and_input() ? 0 : 1;
     if (scenario == "events")
-        return events_pubsub_and_hot_reload() ? 0 : 1;
+        return (events_pubsub_and_hot_reload() && native_to_luau_event_channel()) ? 0 : 1;
     if (scenario == "storage")
         return storage_persistence_and_isolation() ? 0 : 1;
     if (scenario == "input")

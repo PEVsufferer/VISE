@@ -7268,13 +7268,14 @@ type ViseInputApi = {
 }
 
 type ViseEventsApi = {
-    -- Subscribes to a named cross-script event. Returns a unique subscription token.
-    -- Subscriptions are automatically cleaned up when the owning script hot-reloads or unloads.
+    -- Subscribes to a named event from other Luau scripts or native C/C++ plugins (ABI 1.3).
+    -- Returns a unique subscription token; cleaned up automatically when the script reloads or unloads.
     on: (name: string, callback: (payload: any) -> ()) -> number,
     -- Unsubscribes a previously registered listener token owned by this script.
     off: (token: number) -> boolean,
     -- Broadcasts a JSON-serializable payload (nil, boolean, finite number, string, or table)
-    -- to all active subscribers across loaded scripts. Returns the number of listeners invoked.
+    -- to active Luau subscribers and native C/C++ plugin listeners over the ABI 1.3 host event bus.
+    -- Returns the number of Luau listeners invoked.
     emit: (name: string, payload: any?) -> number,
 }
 

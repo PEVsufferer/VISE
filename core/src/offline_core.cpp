@@ -93,6 +93,47 @@ void invoke_shutdown_thunk(void* user)
     ctx.shutdown(ctx.api);
 }
 
+struct EventInvokeContext {
+    vise_event_fn callback;
+    void* user;
+    vise_str_view_t name;
+    vise_str_view_t payload_json;
+};
+
+void invoke_event_thunk(void* user)
+{
+    const auto& ctx = *static_cast<const EventInvokeContext*>(user);
+    ctx.callback(ctx.user, ctx.name, ctx.payload_json);
+}
+
+bool has_embedded_nul(const char* data, std::size_t len) noexcept
+{
+    return len > 0u && std::memchr(data, '\0', len) != nullptr;
+}
+
+bool valid_event_name(vise_str_view_t name, bool allow_wildcard) noexcept
+{
+    if (!name.data || name.len == 0u || name.len > Core::max_event_name)
+        return false;
+    if (has_embedded_nul(name.data, name.len))
+        return false;
+    if (!allow_wildcard && name.len == 1u && name.data[0] == '*')
+        return false;
+    return true;
+}
+
+bool valid_event_payload(vise_str_view_t payload) noexcept
+{
+    if (payload.len == 0u)
+        return true;
+    if (!payload.data || payload.len > Core::max_event_payload)
+        return false;
+    return !has_embedded_nul(payload.data, payload.len);
+}
+
+constexpr uint32_t valid_event_emit_flags =
+    VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF;
+
 } // namespace
 
 Core::Core(LogSink sink, void* log_context, bool enable_overlay) noexcept
@@ -108,6 +149,21 @@ bool Core::overlay_enabled() const noexcept
 std::size_t Core::ui_count() const noexcept
 {
     return ui_count_;
+}
+
+std::size_t Core::event_subscription_count() const noexcept
+{
+    std::scoped_lock lock(event_mutex_);
+    return event_count_;
+}
+
+vise_status_t Core::emit_event(std::string_view name, std::string_view payload_json,
+                               uint32_t flags) noexcept
+{
+    const vise_str_view_t name_view{name.data(), name.size()};
+    const vise_str_view_t payload_view{payload_json.empty() ? nullptr : payload_json.data(),
+                                       payload_json.size()};
+    return emit_event_impl(nullptr, name_view, payload_view, flags);
 }
 
 void Core::set_native_registry(const vise::core::NativeRegistry* registry) noexcept
@@ -224,6 +280,258 @@ void Core::clear(Plugin& owner) noexcept
         if (slot.owner == &owner)
             erase_ui(slot);
     }
+    std::scoped_lock lock(event_mutex_);
+    for (auto& slot : event_slots_) {
+        if (slot.owner == &owner)
+            erase_event_locked(slot);
+    }
+    for (auto& queued : event_queue_) {
+        if (queued.sender == &owner)
+            queued.sender = nullptr;
+    }
+}
+
+Core::EventSlot* Core::find_event_locked(vise_handle_t handle) noexcept
+{
+    constexpr auto first_event_id = static_cast<uint32_t>(tick_capacity + ui_capacity + 1);
+    constexpr auto last_event_id =
+        static_cast<uint32_t>(tick_capacity + ui_capacity + event_capacity);
+    if (handle.id < first_event_id || handle.id > last_event_id)
+        return nullptr;
+
+    auto& slot = event_slots_[handle.id - first_event_id];
+    if (!slot.owner || slot.generation != handle.generation)
+        return nullptr;
+    return &slot;
+}
+
+void Core::erase_event_locked(EventSlot& slot) noexcept
+{
+    const auto index = static_cast<std::size_t>(&slot - event_slots_.data());
+    const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + 1 + index);
+    const auto end = event_order_.begin() + event_count_;
+    const auto position = std::find_if(event_order_.begin(), end,
+                                       [id](vise_handle_t handle) { return handle.id == id; });
+    if (position != end) {
+        std::move(position + 1, end, position);
+        --event_count_;
+    }
+    const auto generation = slot.generation;
+    slot = EventSlot{};
+    slot.generation = generation;
+}
+
+vise_status_t Core::add_event(Plugin& owner, vise_str_view_t name, vise_event_fn callback,
+                              void* user, vise_handle_t& handle) noexcept
+{
+    const std::string_view name_sv(name.data, name.len);
+    const bool wildcard = (name_sv == "*");
+
+    std::scoped_lock lock(event_mutex_);
+    EventSlot* available = nullptr;
+    for (auto& slot : event_slots_) {
+        if (slot.owner == &owner && slot.callback == callback && slot.user == user &&
+            slot.name_len == name.len &&
+            std::memcmp(slot.name.data(), name.data, name.len) == 0) {
+            return VISE_ERR_ALREADY_REGISTERED;
+        }
+
+        // Retire an exhausted slot instead of making an old handle valid again.
+        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+            available = &slot;
+    }
+
+    if (!available)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    const auto index = static_cast<std::size_t>(available - event_slots_.data());
+    const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + 1 + index);
+    const auto generation = available->generation + 1;
+    *available = EventSlot{};
+    available->owner = &owner;
+    available->callback = callback;
+    available->user = user;
+    available->generation = generation;
+    std::copy_n(name.data, name.len, available->name.data());
+    available->name_len = name.len;
+    available->wildcard = wildcard;
+    handle = {id, generation};
+    event_order_[event_count_++] = handle;
+    return VISE_OK;
+}
+
+vise_status_t Core::emit_event_impl(Plugin* sender, vise_str_view_t name,
+                                    vise_str_view_t payload_json, uint32_t flags) noexcept
+{
+    if (!valid_event_name(name, false) || !valid_event_payload(payload_json))
+        return VISE_ERR_INVALID_ARG;
+    if ((flags & ~valid_event_emit_flags) != 0u)
+        return VISE_ERR_INVALID_ARG;
+
+    const bool deferred = (flags & VISE_EVENT_EMIT_DEFERRED) != 0u;
+    const bool exclude_self = (flags & VISE_EVENT_EMIT_EXCLUDE_SELF) != 0u;
+    const vise_str_view_t normalized_payload{
+        payload_json.len > 0u ? payload_json.data : nullptr,
+        payload_json.len,
+    };
+
+    std::array<vise_handle_t, event_capacity> pending{};
+    std::size_t pending_count = 0;
+
+    {
+        std::scoped_lock lock(event_mutex_);
+        if (sender != nullptr) {
+            const auto st = sender->state_.load(std::memory_order_acquire);
+            if (st != Plugin::State::starting && st != Plugin::State::running)
+                return VISE_ERR_UNAVAILABLE;
+        }
+
+        const bool sender_running =
+            (sender == nullptr) ||
+            (sender->state_.load(std::memory_order_acquire) == Plugin::State::running);
+        const bool can_sync = !deferred && sender_running && event_sync_allowed_ &&
+                              (script_thread_id_ == std::this_thread::get_id());
+
+        if (!can_sync) {
+            if (event_queue_.size() >= max_queued_events)
+                return VISE_ERR_OUT_OF_MEMORY;
+            try {
+                QueuedEvent queued{};
+                queued.name.assign(name.data, name.len);
+                if (normalized_payload.len > 0u)
+                    queued.payload.assign(normalized_payload.data, normalized_payload.len);
+                queued.sender = sender;
+                queued.exclude_self = exclude_self;
+                event_queue_.push_back(std::move(queued));
+                return VISE_OK;
+            } catch (...) {
+                return VISE_ERR_OUT_OF_MEMORY;
+            }
+        }
+
+        if (event_emit_depth_ >= max_event_emit_depth)
+            return VISE_ERR_UNAVAILABLE;
+
+        const std::string_view name_sv(name.data, name.len);
+        for (std::size_t i = 0; i < event_count_; ++i) {
+            const auto handle = event_order_[i];
+            const auto* slot = find_event_locked(handle);
+            if (!slot || !slot->owner)
+                continue;
+            if (exclude_self && sender != nullptr && slot->owner == sender)
+                continue;
+            if (!slot->wildcard &&
+                std::string_view(slot->name.data(), slot->name_len) != name_sv) {
+                continue;
+            }
+            pending[pending_count++] = handle;
+        }
+    }
+
+    deliver_event_snapshot(pending, pending_count, sender, exclude_self, name, normalized_payload);
+    return VISE_OK;
+}
+
+void Core::deliver_event_snapshot(const std::array<vise_handle_t, event_capacity>& pending,
+                                  std::size_t pending_count, Plugin* sender, bool exclude_self,
+                                  vise_str_view_t name, vise_str_view_t payload_json) noexcept
+{
+    struct DepthGuard {
+        std::size_t& depth;
+        explicit DepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
+        ~DepthGuard() noexcept { --depth; }
+    };
+
+    DepthGuard guard(event_emit_depth_);
+    for (std::size_t i = 0; i < pending_count; ++i) {
+        Plugin* owner = nullptr;
+        vise_event_fn callback = nullptr;
+        void* user = nullptr;
+        {
+            std::scoped_lock lock(event_mutex_);
+            const auto* slot = find_event_locked(pending[i]);
+            if (!slot || !slot->owner)
+                continue;
+            if (exclude_self && sender != nullptr && slot->owner == sender)
+                continue;
+            if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                continue;
+            owner = slot->owner;
+            callback = slot->callback;
+            user = slot->user;
+        }
+
+        Plugin* prev_owner = active_callback_owner_;
+        active_callback_owner_ = owner;
+        ++owner->active_callback_depth_;
+        EventInvokeContext invoke_ctx{callback, user, name, payload_json};
+        const auto report = vise::core::invoke_guarded(invoke_event_thunk, &invoke_ctx);
+        --owner->active_callback_depth_;
+        active_callback_owner_ = prev_owner;
+
+        if (report.faulted) {
+            owner->last_fault_ = report;
+            log_fault_message(sink_, log_context_, "plugin event faulted: ", report);
+            owner->quarantine();
+        } else if (owner->active_callback_depth_ == 0u &&
+                   owner->state_.load(std::memory_order_acquire) ==
+                       Plugin::State::stop_requested) {
+            in_script_tick_ = false;
+            {
+                std::scoped_lock lock(event_mutex_);
+                event_sync_allowed_ = false;
+            }
+            owner->stop();
+            {
+                std::scoped_lock lock(event_mutex_);
+                event_sync_allowed_ = true;
+            }
+            in_script_tick_ = true;
+        }
+    }
+}
+
+void Core::drain_event_queue() noexcept
+{
+    std::vector<QueuedEvent> batch;
+    {
+        std::scoped_lock lock(event_mutex_);
+        if (event_queue_.empty())
+            return;
+        batch.swap(event_queue_);
+    }
+
+    for (const auto& ev : batch) {
+        std::array<vise_handle_t, event_capacity> pending{};
+        std::size_t pending_count = 0;
+        {
+            std::scoped_lock lock(event_mutex_);
+            if (event_emit_depth_ >= max_event_emit_depth)
+                break;
+            for (std::size_t i = 0; i < event_count_; ++i) {
+                const auto handle = event_order_[i];
+                const auto* slot = find_event_locked(handle);
+                if (!slot || !slot->owner)
+                    continue;
+                if (ev.exclude_self && ev.sender != nullptr && slot->owner == ev.sender)
+                    continue;
+                if (!slot->wildcard &&
+                    std::string_view(slot->name.data(), slot->name_len) != ev.name) {
+                    continue;
+                }
+                pending[pending_count++] = handle;
+            }
+        }
+        if (pending_count == 0u)
+            continue;
+        const vise_str_view_t name_view{ev.name.data(), ev.name.size()};
+        const vise_str_view_t payload_view{
+            ev.payload.empty() ? nullptr : ev.payload.data(),
+            ev.payload.size(),
+        };
+        deliver_event_snapshot(pending, pending_count, ev.sender, ev.exclude_self, name_view,
+                               payload_view);
+    }
 }
 
 vise_status_t Core::add(Plugin& owner, vise_tick_fn callback, void* user,
@@ -288,25 +596,46 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
 
     dispatching_ = true;
     in_script_tick_ = true;
+    {
+        std::scoped_lock lock(event_mutex_);
+        script_thread_id_ = std::this_thread::get_id();
+        event_sync_allowed_ = true;
+    }
     const auto pending = order_;
     const auto count = count_;
     for (std::size_t i = 0; i < count; ++i) {
         if (const auto* slot = find(pending[i])) {
             auto* owner = slot->owner;
             active_callback_owner_ = owner;
+            ++owner->active_callback_depth_;
             TickInvokeContext invoke_ctx{slot->callback, slot->user, dt_seconds};
             const auto report = vise::core::invoke_guarded(invoke_tick_thunk, &invoke_ctx);
+            --owner->active_callback_depth_;
             active_callback_owner_ = nullptr;
             if (report.faulted) {
                 owner->last_fault_ = report;
                 log_fault_message(sink_, log_context_, "plugin tick faulted: ", report);
                 owner->quarantine();
-            } else if (owner->state_ == Plugin::State::stop_requested) {
+            } else if (owner->active_callback_depth_ == 0u &&
+                       owner->state_ == Plugin::State::stop_requested) {
                 in_script_tick_ = false;
+                {
+                    std::scoped_lock lock(event_mutex_);
+                    event_sync_allowed_ = false;
+                }
                 owner->stop();
+                {
+                    std::scoped_lock lock(event_mutex_);
+                    event_sync_allowed_ = true;
+                }
                 in_script_tick_ = true;
             }
         }
+    }
+    drain_event_queue();
+    {
+        std::scoped_lock lock(event_mutex_);
+        event_sync_allowed_ = false;
     }
     in_script_tick_ = false;
     dispatching_ = false;
@@ -327,16 +656,19 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
         if (const auto* slot = find_ui(pending[i])) {
             auto* owner = slot->owner;
             active_callback_owner_ = owner;
+            ++owner->active_callback_depth_;
             if (observer)
                 observer(observer_context, {slot->tab_name.data(), slot->tab_name_len});
             UiInvokeContext invoke_ctx{slot->callback, slot->user};
             const auto report = vise::core::invoke_guarded(invoke_ui_thunk, &invoke_ctx);
+            --owner->active_callback_depth_;
             active_callback_owner_ = nullptr;
             if (report.faulted) {
                 owner->last_fault_ = report;
                 log_fault_message(sink_, log_context_, "plugin ui faulted: ", report);
                 owner->quarantine();
-            } else if (owner->state_ == Plugin::State::stop_requested) {
+            } else if (owner->active_callback_depth_ == 0u &&
+                       owner->state_ == Plugin::State::stop_requested) {
                 owner->stop();
             }
         }
@@ -356,7 +688,8 @@ Core::Plugin::Plugin(Core& core) noexcept
       api_{sizeof(vise_host_api_v1), VISE_ABI_MAJOR, VISE_ABI_MINOR, this,
            log, register_tick, unregister_tick, query, register_ui, unregister_ui,
            invoke_native, invoke_interface, resolve_native_name,
-           is_menu_open, target_image}
+           is_menu_open, target_image,
+           subscribe_event, unsubscribe_event, emit_event}
 {
 }
 
@@ -468,7 +801,7 @@ void Core::Plugin::stop() noexcept
 {
     if (state_ != State::running && state_ != State::stop_requested)
         return;
-    if (core_.active_callback_owner_ == this) {
+    if (active_callback_depth_ > 0u || core_.active_callback_owner_ == this) {
         state_ = State::stop_requested;
         return;
     }
@@ -575,6 +908,7 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
     const std::string_view capability =
         name.data ? std::string_view(name.data, name.len) : std::string_view{};
     *out = active && (capability == "script_tick" ||
+                      capability == "events" ||
                       (plugin.core_.overlay_enabled_ && capability == "overlay") ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image"));
@@ -763,6 +1097,50 @@ vise_status_t VISE_CALL Core::Plugin::target_image(void* ctx,
         plugin.core_.target_build_len_,
     };
     return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::subscribe_event(void* ctx, vise_str_view_t name,
+                                                      vise_event_fn callback, void* user,
+                                                      vise_handle_t* out) noexcept
+{
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    *out = {};
+    if (!ctx || !callback || !valid_event_name(name, true))
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.add_event(plugin, name, callback, user, *out);
+}
+
+vise_status_t VISE_CALL Core::Plugin::unsubscribe_event(void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
+        return VISE_ERR_NOT_FOUND;
+
+    std::scoped_lock lock(plugin.core_.event_mutex_);
+    auto* slot = plugin.core_.find_event_locked(handle);
+    if (!slot || slot->owner != &plugin)
+        return VISE_ERR_NOT_FOUND;
+
+    plugin.core_.erase_event_locked(*slot);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::emit_event(void* ctx, vise_str_view_t name,
+                                                 vise_str_view_t payload_json,
+                                                 uint32_t flags) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    return plugin.core_.emit_event_impl(&plugin, name, payload_json, flags);
 }
 
 } // namespace vise::offline

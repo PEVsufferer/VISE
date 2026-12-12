@@ -2,7 +2,7 @@
 
 The public interface is `sdk/include/vise.h`. `vise.hpp` is a header-only C++20 wrapper over the same types. Nothing in the wrapper crosses a DLL boundary as a C++ object: no STL containers, no exceptions, no vtables of our own.
 
-Current version: **1.2** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 2`). ABI 1.2 is strictly append-only and remains backward compatible with compiled ABI 1.0 and 1.1 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
+Current version: **1.3** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 3`). ABI 1.3 is strictly append-only and remains backward compatible with compiled ABI 1.0, 1.1, and 1.2 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
 
 ## Game UI bridge
 
@@ -47,7 +47,7 @@ On Windows the calling convention is `__cdecl`. On x64 that is the platform defa
 
 ## Host API
 
-`log`, `register_tick` / `unregister_tick`, `query_capability`, and `register_ui` / `unregister_ui` form the ABI 1.0 surface. Tick callbacks run on the script thread once that hook exists; until then the offline host drives them itself. `query_capability` is how a plugin asks whether `"overlay"`, `"script_tick"`, `"natives"`, or `"target_image"` is actually live — unknown names come back as `VISE_OK` with `0`, not as an error.
+`log`, `register_tick` / `unregister_tick`, `query_capability`, and `register_ui` / `unregister_ui` form the ABI 1.0 surface. Tick callbacks run on the script thread once that hook exists; until then the offline host drives them itself. `query_capability` is how a plugin asks whether `"overlay"`, `"script_tick"`, `"natives"`, `"target_image"`, or `"events"` is actually live — unknown names come back as `VISE_OK` with `0`, not as an error.
 
 ABI 1.1 appends three native dispatch functions directly after `unregister_ui` on `vise_host_api_v1`, preserving exact offsets and strict backward compatibility for ABI 1.0 plugins:
 
@@ -59,6 +59,12 @@ ABI 1.2 appends two read-only host query functions directly after `resolve_nativ
 
 - `is_menu_open(ctx, out_open)` — sets `*out_open` to `1` while a VISE menu or UI capturing input is open, `0` otherwise.
 - `target_image(ctx, out_info)` — fills a size-tagged `vise_target_image_info_v1` struct with the matched game image's `base_address`, `image_size`, `coff_timestamp`, and `build` string (returns `VISE_ERR_UNAVAILABLE` when no game image is matched).
+
+ABI 1.3 appends a bidirectional host event bus directly after `target_image` on `vise_host_api_v1` (`query_capability("events")`), bridging native plugins with each other and with Luau scripts (`vise.events`):
+
+- `subscribe_event(ctx, name, fn, user, out_handle)` — subscribes to an exact event name (`1..VISE_EVENT_MAX_NAME_BYTES` UTF-8 bytes without NUL) or `"*"` to receive all host events. Callbacks always run on the script tick thread inside the platform fault guard; subscriptions are removed automatically on plugin shutdown or quarantine.
+- `unsubscribe_event(ctx, handle)` — removes a subscription owned by the calling plugin (`VISE_ERR_NOT_FOUND` for stale, foreign, or non-event handles).
+- `emit_event(ctx, name, payload_json, flags)` — broadcasts a named event (`"*"` rejected) with an optional UTF-8 JSON payload (`0..VISE_EVENT_MAX_PAYLOAD_BYTES` bytes, empty for `nil`/no payload). Safe from any thread, init, or overlay UI: delivers synchronously when called on the active script tick thread without `VISE_EVENT_EMIT_DEFERRED` (capped at recursion depth 8), and otherwise queues into a bounded thread-safe queue drained on the next script tick. `VISE_EVENT_EMIT_EXCLUDE_SELF` skips subscriptions owned by the emitting plugin. `vise-luau` subscribes with `"*"` and bridges incoming JSON payloads directly to `vise.events.on(...)` listeners (and forwards `vise.events.emit(...)` back to native plugins).
 
 Arguments and return values cross `invoke_native` and `invoke_interface` through the fixed-capacity, allocation-free `vise_native_ctx_v1` struct (`size`, `arg_count` up to `VISE_NATIVE_MAX_ARGS = 16`, `return_count` up to `VISE_NATIVE_MAX_RETURNS = 4`, `flags = 0`, `args[16]`, `returns[4]`). Each 64-bit slot matches an 8-byte RAGE script stack cell (16-byte entity handles and 3D vectors span 2 consecutive slots). Plugins must check `query_capability("natives")` before calling native APIs and may call `invoke_native` / `invoke_interface` only on the active script thread (`VISE_ERR_UNAVAILABLE` during init, overlay UI dispatch, and shutdown). See [docs/natives-abi-1.1.md](natives-abi-1.1.md) for slot encoding rules and error codes.
 

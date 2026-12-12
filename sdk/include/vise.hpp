@@ -326,6 +326,36 @@ public:
         return api_->target_image(api_->ctx, out_info);
     }
 
+    [[nodiscard]] bool has_events() const noexcept { return has_capability("events"); }
+
+    vise_status_t subscribe_event(std::string_view name, vise_event_fn fn, void *user,
+                                  vise_handle_t *out_handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, subscribe_event),
+                      sizeof(api_->subscribe_event)) ||
+            !api_->subscribe_event)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->subscribe_event(api_->ctx, view(name), fn, user, out_handle);
+    }
+
+    vise_status_t unsubscribe_event(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, unsubscribe_event),
+                      sizeof(api_->unsubscribe_event)) ||
+            !api_->unsubscribe_event)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->unsubscribe_event(api_->ctx, handle);
+    }
+
+    vise_status_t emit_event(std::string_view name, std::string_view payload_json = {},
+                             uint32_t flags = VISE_EVENT_EMIT_NONE) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, emit_event), sizeof(api_->emit_event)) ||
+            !api_->emit_event)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->emit_event(api_->ctx, view(name), view(payload_json), flags);
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

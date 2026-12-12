@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1538,6 +1539,242 @@ bool abi_12_accessors()
     return true;
 }
 
+bool abi_13_events()
+{
+    struct EventRecord {
+        std::string name;
+        std::string payload;
+    };
+    struct Collector {
+        std::vector<EventRecord> records;
+    };
+
+    const auto collect_cb = [](void* user, vise_str_view_t name,
+                               vise_str_view_t payload) noexcept {
+        auto& col = *static_cast<Collector*>(user);
+        col.records.push_back({std::string(vise::view(name)), std::string(vise::view(payload))});
+    };
+
+    // 1. Capability, validation, handle isolation, exact + wildcard, EXCLUDE_SELF, DEFERRED.
+    {
+        Core core;
+        Core::Plugin first(core);
+        Core::Plugin second(core);
+        CHECK(first.start(init_first) == VISE_OK);
+        CHECK(second.start(init_second) == VISE_OK);
+
+        const vise::Host api1(first_api);
+        const vise::Host api2(second_api);
+        CHECK(api1.has_events());
+        CHECK(api2.has_events());
+        CHECK(core.event_subscription_count() == 0u);
+
+        Collector c1_exact{};
+        Collector c1_wild{};
+        Collector c2_exact{};
+
+        // Invalid subscribe arguments.
+        vise_handle_t bad{};
+        CHECK(api1.subscribe_event("ok", collect_cb, &c1_exact, nullptr) == VISE_ERR_INVALID_ARG);
+        CHECK(api1.subscribe_event("ok", nullptr, &c1_exact, &bad) == VISE_ERR_INVALID_ARG);
+        CHECK(api1.subscribe_event("", collect_cb, &c1_exact, &bad) == VISE_ERR_INVALID_ARG);
+        const std::string long_name(VISE_EVENT_MAX_NAME_BYTES + 1u, 'a');
+        CHECK(api1.subscribe_event(long_name, collect_cb, &c1_exact, &bad) == VISE_ERR_INVALID_ARG);
+        const std::string nul_name("a\0b", 3u);
+        CHECK(api1.subscribe_event(nul_name, collect_cb, &c1_exact, &bad) == VISE_ERR_INVALID_ARG);
+
+        // Invalid emit arguments ("*" rejected on emit, unknown flag, oversized/NUL payload).
+        CHECK(api1.emit_event("*", "{}") == VISE_ERR_INVALID_ARG);
+        CHECK(api1.emit_event("", "{}") == VISE_ERR_INVALID_ARG);
+        CHECK(api1.emit_event("ok", "{}", 1u << 7u) == VISE_ERR_INVALID_ARG);
+        const std::string long_payload(VISE_EVENT_MAX_PAYLOAD_BYTES + 1u, 'x');
+        CHECK(api1.emit_event("ok", long_payload) == VISE_ERR_INVALID_ARG);
+        const std::string nul_payload("{\"a\":\"\0\"}", 9u);
+        CHECK(api1.emit_event("ok", nul_payload) == VISE_ERR_INVALID_ARG);
+
+        // Register subscriptions and verify duplicate detection + cross-kind handle rejection.
+        vise_handle_t h1_exact{};
+        vise_handle_t h1_wild{};
+        vise_handle_t h2_exact{};
+        CHECK(api1.subscribe_event("mod:ping", collect_cb, &c1_exact, &h1_exact) == VISE_OK);
+        CHECK(vise_handle_valid(h1_exact));
+        CHECK(api1.subscribe_event("mod:ping", collect_cb, &c1_exact, &bad) ==
+              VISE_ERR_ALREADY_REGISTERED);
+        CHECK(api1.subscribe_event("*", collect_cb, &c1_wild, &h1_wild) == VISE_OK);
+        CHECK(api2.subscribe_event("mod:ping", collect_cb, &c2_exact, &h2_exact) == VISE_OK);
+        CHECK(core.event_subscription_count() == 3u);
+
+        // Wrong owner cannot unsubscribe; tick handle cannot be unsubscribed as event.
+        CHECK(api2.unsubscribe_event(h1_exact) == VISE_ERR_NOT_FOUND);
+        vise_handle_t tick_h{};
+        int tick_count = 0;
+        CHECK(api1.register_tick(count_tick, &tick_count, &tick_h) == VISE_OK);
+        CHECK(api1.unsubscribe_event(tick_h) == VISE_ERR_NOT_FOUND);
+        CHECK(api1.unregister_tick(h1_exact) == VISE_ERR_NOT_FOUND);
+        CHECK(api1.unregister_tick(tick_h) == VISE_OK);
+
+        // Synchronous emit inside tick vs DEFERRED vs EXCLUDE_SELF.
+        struct TickEmitter {
+            vise::Host api;
+            Collector* c1_exact = nullptr;
+            Collector* c1_wild = nullptr;
+            Collector* c2_exact = nullptr;
+            bool ok = false;
+        } emitter{api1, &c1_exact, &c1_wild, &c2_exact, false};
+
+        const auto emit_tick = [](void* user, double) noexcept {
+            auto& e = *static_cast<TickEmitter*>(user);
+            // Sync default: all 3 listeners receive immediately inline.
+            if (e.api.emit_event("mod:ping", "{\"n\":1}") != VISE_OK)
+                return;
+            if (e.c1_exact->records.size() != 1u || e.c1_wild->records.size() != 1u ||
+                e.c2_exact->records.size() != 1u) {
+                return;
+            }
+            // Sync EXCLUDE_SELF: only plugin 2 receives.
+            if (e.api.emit_event("mod:ping", "{\"n\":2}", VISE_EVENT_EMIT_EXCLUDE_SELF) != VISE_OK)
+                return;
+            if (e.c1_exact->records.size() != 1u || e.c1_wild->records.size() != 1u ||
+                e.c2_exact->records.size() != 2u) {
+                return;
+            }
+            // DEFERRED: must NOT fire inline yet, only during end-of-tick drain.
+            if (e.api.emit_event("mod:ping", "", VISE_EVENT_EMIT_DEFERRED) != VISE_OK)
+                return;
+            if (e.c1_exact->records.size() != 1u || e.c2_exact->records.size() != 2u)
+                return;
+            e.ok = true;
+        };
+
+        CHECK(api1.register_tick(emit_tick, &emitter, &tick_h) == VISE_OK);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(emitter.ok);
+        CHECK(api1.unregister_tick(tick_h) == VISE_OK);
+
+        // After dispatch, the deferred event has drained to all 3 listeners with empty payload.
+        CHECK(c1_exact.records.size() == 2u && c1_exact.records[1].payload.empty());
+        CHECK(c1_wild.records.size() == 2u && c1_wild.records[1].payload.empty());
+        CHECK(c2_exact.records.size() == 3u && c2_exact.records[2].payload.empty());
+
+        // Cross-thread emission from worker thread + direct Core::emit_event.
+        std::thread worker([&]() {
+            (void)api1.emit_event("mod:ping", "{\"from\":\"worker\"}");
+            (void)core.emit_event("mod:host_only", "{\"v\":42}");
+        });
+        worker.join();
+        // Nothing delivered until dispatch runs on the script thread.
+        CHECK(c1_exact.records.size() == 2u);
+        CHECK(c1_wild.records.size() == 2u);
+
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(c1_exact.records.size() == 3u &&
+              c1_exact.records[2].payload == "{\"from\":\"worker\"}");
+        CHECK(c2_exact.records.size() == 4u &&
+              c2_exact.records[3].payload == "{\"from\":\"worker\"}");
+        CHECK(c1_wild.records.size() == 4u &&
+              c1_wild.records[3].name == "mod:host_only" &&
+              c1_wild.records[3].payload == "{\"v\":42}");
+
+        // Unsubscribe returns OK once, then NOT_FOUND on stale handle.
+        CHECK(api1.unsubscribe_event(h1_exact) == VISE_OK);
+        CHECK(api1.unsubscribe_event(h1_exact) == VISE_ERR_NOT_FOUND);
+        CHECK(core.event_subscription_count() == 2u);
+
+        // Stopping plugins clears remaining subscriptions and blocks further subscribes/emits.
+        first.stop();
+        second.stop();
+        CHECK(core.event_subscription_count() == 0u);
+        CHECK(api1.subscribe_event("after", collect_cb, &c1_exact, &bad) == VISE_ERR_UNAVAILABLE);
+        CHECK(api1.emit_event("after", "{}") == VISE_ERR_UNAVAILABLE);
+    }
+
+    // 2. Recursion depth cap (max_event_emit_depth).
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+
+        struct RecState {
+            vise::Host api;
+            std::size_t hits = 0u;
+            vise_status_t terminal_status = VISE_OK;
+        } rec{api, 0u, VISE_OK};
+
+        const auto rec_cb = [](void* user, vise_str_view_t, vise_str_view_t) noexcept {
+            auto& r = *static_cast<RecState*>(user);
+            ++r.hits;
+            const auto st = r.api.emit_event("loop", "{}");
+            if (st != VISE_OK)
+                r.terminal_status = st;
+        };
+
+        vise_handle_t h{};
+        CHECK(api.subscribe_event("loop", rec_cb, &rec, &h) == VISE_OK);
+        CHECK(core.emit_event("loop", "{}") == VISE_OK);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(rec.hits == Core::max_event_emit_depth);
+        CHECK(rec.terminal_status == VISE_ERR_UNAVAILABLE);
+        plugin.stop();
+    }
+
+    // 3. Deferred self-stop during nested synchronous event delivery (A -> B -> A).
+    {
+        Core core;
+        Core::Plugin plugin_a(core);
+        Core::Plugin plugin_b(core);
+        CHECK(plugin_a.start(init_first) == VISE_OK);
+        CHECK(plugin_b.start(init_second) == VISE_OK);
+
+        const vise::Host api_a(first_api);
+        const vise::Host api_b(second_api);
+
+        struct NestedStop {
+            Core::Plugin* a = nullptr;
+            Core::Plugin* b = nullptr;
+            vise::Host api_a;
+            vise::Host api_b;
+            bool b_handled = false;
+            bool a_handled = false;
+            bool a_tick_finished = false;
+        } ns{&plugin_a, &plugin_b, api_a, api_b, false, false, false};
+
+        const auto on_a_reply = [](void* user, vise_str_view_t, vise_str_view_t) noexcept {
+            auto& s = *static_cast<NestedStop*>(user);
+            s.a_handled = true;
+            // A is still inside its outer tick() frame: stop() must defer until tick returns.
+            s.a->stop();
+        };
+        const auto on_b_req = [](void* user, vise_str_view_t, vise_str_view_t) noexcept {
+            auto& s = *static_cast<NestedStop*>(user);
+            s.b_handled = true;
+            (void)s.api_b.emit_event("nested:reply", "{\"ok\":true}");
+            s.b->stop();
+        };
+        const auto a_tick = [](void* user, double) noexcept {
+            auto& s = *static_cast<NestedStop*>(user);
+            (void)s.api_a.emit_event("nested:req", "{}");
+            // Plugin B stopped when on_b_req returned; Plugin A is still finishing its tick.
+            s.a_tick_finished = (s.b->info() == nullptr);
+        };
+
+        vise_handle_t ha{};
+        vise_handle_t hb{};
+        vise_handle_t ht{};
+        CHECK(api_a.subscribe_event("nested:reply", on_a_reply, &ns, &ha) == VISE_OK);
+        CHECK(api_b.subscribe_event("nested:req", on_b_req, &ns, &hb) == VISE_OK);
+        CHECK(api_a.register_tick(a_tick, &ns, &ht) == VISE_OK);
+
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(ns.b_handled && ns.a_handled && ns.a_tick_finished);
+        CHECK(plugin_a.info() == nullptr);
+        CHECK(plugin_b.info() == nullptr);
+        CHECK(core.event_subscription_count() == 0u);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1565,9 +1802,12 @@ int main(int argc, char** argv)
     if (scenario == "natives_abi")
         return (natives_abi() && abi_12_accessors()) ? 0 : 1;
 
+    if (scenario == "events_abi")
+        return abi_13_events() ? 0 : 1;
+
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, or natives_abi\n",
+        "ui_overlay, natives_abi, or events_abi\n",
         stderr);
     return 2;
 }

@@ -135,6 +135,46 @@ void VISE_CALL faulting_shutdown_callback(const vise_host_api_v1*)
     trigger_bad_read_at(0x60u);
 }
 
+void VISE_CALL faulting_event_callback(void*, vise_str_view_t, vise_str_view_t)
+{
+    trigger_bad_read_at(0x50u);
+}
+
+vise_status_t VISE_CALL event_fault_plugin_init(const vise_host_api_v1* host,
+                                                vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "event-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t ev_handle{};
+    return api.subscribe_event("fault:boom", faulting_event_callback, nullptr, &ev_handle);
+}
+
+int healthy_event_hits = 0;
+
+void VISE_CALL healthy_event_callback(void*, vise_str_view_t, vise_str_view_t) noexcept
+{
+    ++healthy_event_hits;
+}
+
+vise_status_t VISE_CALL healthy_event_plugin_init(const vise_host_api_v1* host,
+                                                  vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "event-healthy-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t ev_handle{};
+    return api.subscribe_event("fault:boom", healthy_event_callback, nullptr, &ev_handle);
+}
+
 int test_fault_during_ui_and_shutdown()
 {
     CapturedLogs logs;
@@ -185,6 +225,35 @@ int test_fault_during_ui_and_shutdown()
                        "reading 0x0000000000000060", "+0x")) {
         return fail("core did not log rich formatted shutdown fault telemetry");
     }
+
+    // Event callback fault must quarantine the faulting plugin while subsequent
+    // subscribers still receive the event.
+    healthy_event_hits = 0;
+    Core::Plugin ev_fault_plugin(core);
+    Core::Plugin ev_healthy_plugin(core);
+    if (ev_fault_plugin.start(event_fault_plugin_init, nullptr) != VISE_OK ||
+        ev_healthy_plugin.start(healthy_event_plugin_init, nullptr) != VISE_OK ||
+        core.event_subscription_count() != 2u) {
+        return fail("event fault isolation plugins did not start cleanly");
+    }
+    if (core.emit_event("fault:boom", "{}") != VISE_OK || core.dispatch(0.016) != VISE_OK)
+        return fail("core.dispatch failed during event fault isolation test");
+
+    if (!ev_fault_plugin.faulted() ||
+        ev_fault_plugin.info() != nullptr ||
+        ev_fault_plugin.last_fault().exception_code != 0xC0000005u ||
+        !ev_fault_plugin.last_fault().has_access_info ||
+        ev_fault_plugin.last_fault().fault_addr != 0x50u ||
+        healthy_event_hits != 1 ||
+        ev_healthy_plugin.info() == nullptr ||
+        core.event_subscription_count() != 1u) {
+        return fail("event fault isolation did not quarantine faulting subscriber or preserve healthy peer");
+    }
+    if (!has_error_log(logs, "plugin event faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000050", "+0x")) {
+        return fail("core did not log rich formatted event fault telemetry");
+    }
+    ev_healthy_plugin.stop();
 
     // Core must remain healthy for subsequent dispatches.
     if (core.dispatch(0.016) != VISE_OK || core.dispatch_ui() != VISE_OK)

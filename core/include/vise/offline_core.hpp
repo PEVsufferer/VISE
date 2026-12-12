@@ -8,7 +8,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace vise::offline {
 
@@ -18,7 +22,12 @@ class Core {
 public:
     static constexpr std::size_t tick_capacity = 16;
     static constexpr std::size_t ui_capacity = 16;
+    static constexpr std::size_t event_capacity = 64;
     static constexpr std::size_t max_ui_tab_name = 64;
+    static constexpr std::size_t max_event_name = VISE_EVENT_MAX_NAME_BYTES;
+    static constexpr std::size_t max_event_payload = VISE_EVENT_MAX_PAYLOAD_BYTES;
+    static constexpr std::size_t max_queued_events = 256;
+    static constexpr std::size_t max_event_emit_depth = 8;
     using LogSink = void (*)(void*, vise_log_level_t, vise_str_view_t) noexcept;
     using UiTabObserver = void (*)(void*, vise_str_view_t) noexcept;
 
@@ -56,7 +65,14 @@ public:
 
     bool overlay_enabled() const noexcept;
     std::size_t ui_count() const noexcept;
+    std::size_t event_subscription_count() const noexcept;
     void log(vise_log_level_t level, std::string_view message) const noexcept;
+
+    // Emit a host-originated event over the ABI 1.3 event bus. Safe from any thread;
+    // delivers synchronously when called on the active script tick thread unless
+    // VISE_EVENT_EMIT_DEFERRED is set, and otherwise queues for the next dispatch().
+    vise_status_t emit_event(std::string_view name, std::string_view payload_json = {},
+                             uint32_t flags = VISE_EVENT_EMIT_NONE) noexcept;
 
     // Optional native/interface registry exposed via ABI 1.1 ("natives" capability).
     // Caller must keep the registry alive until Core is destroyed or cleared with nullptr.
@@ -121,6 +137,11 @@ public:
         static vise_status_t VISE_CALL is_menu_open(void*, int32_t*) noexcept;
         static vise_status_t VISE_CALL target_image(void*,
                                                     vise_target_image_info_v1*) noexcept;
+        static vise_status_t VISE_CALL subscribe_event(void*, vise_str_view_t, vise_event_fn,
+                                                       void*, vise_handle_t*) noexcept;
+        static vise_status_t VISE_CALL unsubscribe_event(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL emit_event(void*, vise_str_view_t, vise_str_view_t,
+                                                  uint32_t) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -129,6 +150,7 @@ public:
         vise::core::FaultReport last_fault_{};
         vise_plugin_shutdown_fn shutdown_ = nullptr;
         std::atomic<State> state_{State::stopped};
+        uint32_t active_callback_depth_ = 0u;
     };
 
 private:
@@ -148,15 +170,42 @@ private:
         std::size_t tab_name_len = 0;
     };
 
+    struct EventSlot {
+        Plugin* owner = nullptr;
+        vise_event_fn callback = nullptr;
+        void* user = nullptr;
+        uint32_t generation = 0;
+        std::array<char, max_event_name> name{};
+        std::size_t name_len = 0;
+        bool wildcard = false;
+    };
+
+    struct QueuedEvent {
+        std::string name;
+        std::string payload;
+        Plugin* sender = nullptr;
+        bool exclude_self = false;
+    };
+
     Slot* find(vise_handle_t handle) noexcept;
     void erase(Slot& slot) noexcept;
     UiSlot* find_ui(vise_handle_t handle) noexcept;
     void erase_ui(UiSlot& slot) noexcept;
+    EventSlot* find_event_locked(vise_handle_t handle) noexcept;
+    void erase_event_locked(EventSlot& slot) noexcept;
     void clear(Plugin& owner) noexcept;
     vise_status_t add(Plugin& owner, vise_tick_fn callback, void* user,
                       vise_handle_t& handle) noexcept;
     vise_status_t add_ui(Plugin& owner, vise_str_view_t tab_name, vise_ui_fn callback,
                          void* user, vise_handle_t& handle) noexcept;
+    vise_status_t add_event(Plugin& owner, vise_str_view_t name, vise_event_fn callback,
+                            void* user, vise_handle_t& handle) noexcept;
+    vise_status_t emit_event_impl(Plugin* sender, vise_str_view_t name,
+                                  vise_str_view_t payload_json, uint32_t flags) noexcept;
+    void deliver_event_snapshot(const std::array<vise_handle_t, event_capacity>& pending,
+                                std::size_t pending_count, Plugin* sender, bool exclude_self,
+                                vise_str_view_t name, vise_str_view_t payload_json) noexcept;
+    void drain_event_queue() noexcept;
 
     std::array<Slot, tick_capacity> slots_{};
     std::array<vise_handle_t, tick_capacity> order_{};
@@ -164,6 +213,14 @@ private:
     std::array<UiSlot, ui_capacity> ui_slots_{};
     std::array<vise_handle_t, ui_capacity> ui_order_{};
     std::size_t ui_count_ = 0;
+    mutable std::mutex event_mutex_;
+    std::array<EventSlot, event_capacity> event_slots_{};
+    std::array<vise_handle_t, event_capacity> event_order_{};
+    std::size_t event_count_ = 0;
+    std::vector<QueuedEvent> event_queue_;
+    bool event_sync_allowed_ = false;
+    std::thread::id script_thread_id_{};
+    std::size_t event_emit_depth_ = 0;
     LogSink sink_;
     void* log_context_;
     const vise::core::NativeRegistry* native_registry_ = nullptr;

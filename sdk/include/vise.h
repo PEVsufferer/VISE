@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 2
+#define VISE_ABI_MINOR 3
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -76,6 +76,28 @@ typedef void (VISE_CALL *vise_tick_fn)(void *user, double dt_seconds);
 /* Called on the overlay thread once the shared UI is up. May be a no-op
  * until the DX12 host lands. */
 typedef void (VISE_CALL *vise_ui_fn)(void *user);
+
+/* Limits and flags for the host event bus (ABI 1.3). */
+#define VISE_EVENT_MAX_NAME_BYTES    128u
+#define VISE_EVENT_MAX_PAYLOAD_BYTES 32768u
+
+enum {
+    VISE_EVENT_EMIT_NONE         = 0u,
+    /* Always enqueue for delivery on the script tick thread instead of
+     * delivering synchronously when called inside a script tick. */
+    VISE_EVENT_EMIT_DEFERRED     = 1u << 0u,
+    /* Skip subscriptions owned by the calling plugin. */
+    VISE_EVENT_EMIT_EXCLUDE_SELF = 1u << 1u
+};
+
+/* Invoked on the script tick thread when a matching host event is delivered.
+ * name and payload_json are borrowed UTF-8 views valid only for this call.
+ * payload_json is empty (len == 0) when no payload / nil was supplied, or a
+ * UTF-8 JSON value otherwise. */
+typedef void (VISE_CALL *vise_event_fn)(
+    void *user,
+    vise_str_view_t name,
+    vise_str_view_t payload_json);
 
 /* Fixed-capacity, allocation-free call context for ABI 1.1 native and
  * typed interface calls. Each 64-bit slot matches an 8-byte RAGE script
@@ -182,6 +204,34 @@ typedef struct vise_host_api_v1 {
     vise_status_t (VISE_CALL *target_image)(
         void *ctx,
         vise_target_image_info_v1 *out_info);
+
+    /* --- Appended in ABI 1.3 --- */
+
+    /* Subscribe to a named host event (1..VISE_EVENT_MAX_NAME_BYTES UTF-8 bytes
+     * without NUL) or "*" to receive all host events. Callbacks always run on
+     * the script tick thread with fault isolation. */
+    vise_status_t (VISE_CALL *subscribe_event)(
+        void *ctx,
+        vise_str_view_t name,
+        vise_event_fn fn,
+        void *user,
+        vise_handle_t *out_handle);
+
+    /* Remove a host event subscription previously created by subscribe_event. */
+    vise_status_t (VISE_CALL *unsubscribe_event)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* Emit a named event (1..VISE_EVENT_MAX_NAME_BYTES bytes, not "*", no NUL)
+     * with an optional UTF-8 JSON payload (0..VISE_EVENT_MAX_PAYLOAD_BYTES bytes,
+     * no NUL). Delivers synchronously when called on the script tick thread
+     * without VISE_EVENT_EMIT_DEFERRED; otherwise queues safely for the next
+     * script tick (safe to call from any thread, init, or overlay UI). */
+    vise_status_t (VISE_CALL *emit_event)(
+        void *ctx,
+        vise_str_view_t name,
+        vise_str_view_t payload_json,
+        uint32_t flags);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {
