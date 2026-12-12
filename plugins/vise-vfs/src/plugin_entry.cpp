@@ -356,10 +356,22 @@ std::filesystem::path current_module_dir() {
     }
     return std::filesystem::path(path_buf).parent_path();
 }
+
+// A thread still inside a hook after a timed-out drain is running this DLL's code, so
+// once the runtime is leaked the host must not unload the module either.
+void pin_vfs_module() noexcept {
+    HMODULE mod = nullptr;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&pin_vfs_module),
+        &mod);
+}
 #else
 std::filesystem::path current_module_dir() {
     return std::filesystem::current_path();
 }
+
+void pin_vfs_module() noexcept {}
 #endif
 
 std::filesystem::path utf8_to_path(std::string_view utf8) {
@@ -809,10 +821,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         const auto tick_status = api.register_tick(&on_tick, rt.get(), &rt->tick_handle);
         if (tick_status != VISE_OK) {
-            (void)vise_vfs::shutdown_runtime(std::move(rt), [](VfsRuntime& r) {
-                detach_vise_menu(r);
-                return uninstall_hooks(r);
-            });
+            if (!vise_vfs::shutdown_runtime(std::move(rt), [](VfsRuntime& r) {
+                    detach_vise_menu(r);
+                    return uninstall_hooks(r);
+                })) {
+                pin_vfs_module();
+            }
             return tick_status;
         }
 
@@ -844,8 +858,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         if (freed) {
             log_msg(active_host, VISE_LOG_INFO, "[vise-vfs] unloaded cleanly");
         } else {
+            pin_vfs_module();
             log_msg(active_host, VISE_LOG_WARN,
-                    "[vise-vfs] hook call still in flight after drain timeout; runtime kept alive");
+                    "[vise-vfs] hook call still in flight after drain timeout; runtime and module kept alive");
         }
     } catch (...) {
     }

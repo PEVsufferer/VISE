@@ -616,13 +616,15 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
 
     InFlightGuard guard(g_stream_hook.in_flight);
 
+    // Load `installed` first so the snapshot below is ordered after install()'s release.
+    const bool installed = g_stream_hook.installed.load(std::memory_order_acquire);
     // Snapshot once: uninstall() clears these globals even when its drain times out on
     // this call, and the runtime they point into is then kept alive for us.
-    StreamIndex* const index = g_stream_hook.index;
-    const StreamLogFn log_fn = g_stream_hook.log_fn;
-    void* const log_user = g_stream_hook.log_user;
-    const GetCollectionFn fn_get_collection = g_stream_hook.fn_get_collection;
-    const uintptr_t game_base = g_stream_hook.game_base;
+    StreamIndex* const index = installed ? g_stream_hook.index : nullptr;
+    const StreamLogFn log_fn = installed ? g_stream_hook.log_fn : nullptr;
+    void* const log_user = installed ? g_stream_hook.log_user : nullptr;
+    const GetCollectionFn fn_get_collection = installed ? g_stream_hook.fn_get_collection : nullptr;
+    const uintptr_t game_base = installed ? g_stream_hook.game_base : 0u;
 
     uint32_t effective_handle = handle;
     bool intercepted = false;
@@ -632,7 +634,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     uint32_t matched_type_id = kInvalidFileTypeId;
     std::string matched_path;
 
-    if (g_stream_hook.installed.load(std::memory_order_acquire) &&
+    if (installed &&
         index != nullptr &&
         index->enabled() &&
         index->has_bound_entries()) {
