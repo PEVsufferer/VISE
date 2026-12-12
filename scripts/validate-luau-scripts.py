@@ -2295,6 +2295,69 @@ def check_removed_global_print(
         )
 
 
+# Libraries plugins/luau/src/plugin.cpp does not open: indexing them fails at run time.
+MISSING_LIBRARY_RE = re.compile(r"(?<![A-Za-z0-9_.:])(os|coroutine|utf8|debug)\s*[.:\[]")
+# Names a chunk declares itself (local, function parameters, for loop variables).
+DECLARED_RE = re.compile(
+    r"\blocal\s+(?!function\b)([^=\n]+)"
+    r"|\bfunction\b[^(\n]*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)"
+    r"|\bfor\s+([^=\n]+?)(?:=|\bin\b)"
+)
+# `a = `, `a, b = `, `a += ` where a statement can start, and `function name(`.
+GLOBAL_WRITE_RE = re.compile(
+    r"(?:^|;|\bthen\b|\bdo\b|\belse\b|\brepeat\b)[ \t]*"
+    r"(?P<names>[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)[ \t]*(?:=(?!=)|\+=|-=|\*=|//=|/=|%=|\^=|\.\.=)"
+    r"|^[ \t]*function[ \t]+(?P<fn>[A-Za-z_]\w*)[ \t]*[(<]",
+    re.MULTILINE,
+)
+
+
+def check_sandbox_globals(
+    file_label: str,
+    code: str,
+    masked_code: str,
+    directives: dict[int, set[str]],
+    diagnostics: list[Diagnostic],
+) -> None:
+    """Flag missing standard libraries and writes to the read-only global table."""
+    declared: set[str] = set()
+    declared.update(re.findall(r"\blocal\s+function\s+([A-Za-z_]\w*)", masked_code))
+    for m in DECLARED_RE.finditer(masked_code):
+        declared.update(re.findall(r"[A-Za-z_]\w*", " ".join(g for g in m.groups() if g)))
+
+    def report(offset: int, rule: str, message: str) -> None:
+        line, col = offset_to_line_col(code, offset)
+        if "ignore" not in directives.get(line, set()):
+            diagnostics.append(
+                Diagnostic(file=file_label, line=line, column=col, severity="error", rule=rule, message=message)
+            )
+
+    for m in MISSING_LIBRARY_RE.finditer(masked_code):
+        if m.group(1) not in declared:
+            report(
+                m.start(1),
+                "sandbox-missing-library",
+                f"The `{m.group(1)}` library is not available in VISE Luau.",
+            )
+
+    for m in GLOBAL_WRITE_RE.finditer(masked_code):
+        group = "fn" if m.group("fn") else "names"
+        start = m.start(group)
+        # A table constructor field follows `{` or `,`; a statement never does.
+        if group == "names" and masked_code[:start].rstrip()[-1:] in ("{", ","):
+            continue
+        names = re.findall(r"[A-Za-z_]\w*", m.group(group))
+        if any(name in ("nil", "true", "false") for name in names):
+            continue  # `else nil, key =` inside a table constructor
+        for name in names:
+            if name not in declared:
+                report(
+                    start,
+                    "global-write",
+                    f"`{name}` is not declared `local`; the global table is read-only in VISE Luau.",
+                )
+
+
 def check_input_keys(
     file_label: str,
     code: str,
@@ -3454,6 +3517,7 @@ def validate_source(
 
     # Pass 7: Removed global print(...) check.
     check_removed_global_print(file_label, code, masked_code, directives, diagnostics)
+    check_sandbox_globals(file_label, code, masked_code, directives, diagnostics)
 
     # Pass 8: Input key validation for vise.input.is_down / just_pressed.
     check_input_keys(file_label, code, masked_code, directives, diagnostics)

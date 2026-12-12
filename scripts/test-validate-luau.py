@@ -1056,6 +1056,61 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         good_diags, _, _ = self._validate(good_src)
         self.assertEqual(good_diags, [])
 
+    def test_libraries_the_sandbox_does_not_open_are_flagged(self) -> None:
+        bad_src = """
+        vise.on_tick(function()
+            local t = os.time()
+            coroutine.wrap(function() end)()
+            local n = utf8.len("x")
+            debug.traceback()
+        end)
+        """
+        diags, _, _ = self._validate(bad_src)
+        self.assertEqual([d.rule for d in diags], ["sandbox-missing-library"] * 4)
+        self.assertTrue(all(d.severity == "error" for d in diags))
+
+        good_src = """
+        local debug = { on = true }
+        -- os.time() in a comment
+        vise.on_tick(function()
+            vise.log("os.time() in a string", debug.on)
+            local chaos = { os = 1 }
+            chaos.os.x = 2
+        end)
+        """
+        self.assertEqual(self._validate(good_src)[0], [])
+
+    def test_global_writes_are_flagged(self) -> None:
+        bad_src = """
+        counter = 0
+        vise.on_tick(function()
+            if true then total += 1 end
+        end)
+        function helper() end
+        """
+        diags, _, _ = self._validate(bad_src)
+        self.assertEqual([(d.rule, d.line) for d in diags], [("global-write", n) for n in (2, 4, 6)])
+
+        good_src = """
+        local counter, label: string = 0, ""
+        local later
+        local options = {
+            title = "x",
+            size = (1 == 1) and 2 or 3,
+        }
+        local function step(dt: number, obj: { x: number })
+            dt = dt + 1
+            obj.x = dt
+            counter += 1
+            counter, label = 1, "y"
+        end
+        for i, v in ipairs({}) do v = i end
+        later = function(a) a = 2 end
+        type Point = { x: number }
+        vise.on_tick(function() if counter == 0 then step(1, { x = 1 }) end end)
+        """
+        self.assertEqual(self._validate(good_src)[0], [])
+
     def test_removed_global_print_flagged_without_false_positives(self) -> None:
         bad_src = """
         vise.on_tick(function()
