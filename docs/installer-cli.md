@@ -46,6 +46,13 @@ LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlet
 
 ---
 
+From a freshly extracted Windows or Linux runner bundle, you can validate mods and preview an install without a source checkout. The validator and ABI audit data ship in `tools/`. Use `python3` on Linux.
+
+```text
+python tools/vise-manage.py validate scripts/lib/math_helpers.luau --strict --check
+python tools/vise-manage.py install --target "<runner_dir>" --dry-run
+```
+
 ## Commands
 
 ### 1. `install` — Install or Update VISE
@@ -54,7 +61,7 @@ LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlet
 vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--platform auto|windows|linux] [--dry-run] [--force-config] [--json]
 ```
 
-- `--bundle`: Accepts a release `.zip`, Linux `.tar.gz`, or extracted bundle directory (automatically strips single top-level archive directories). If omitted, auto-discovers a local build or bundle under `build*/dist/`.
+- `--bundle`: Accepts a release `.zip`, Linux `.tar.gz`, or extracted bundle directory (automatically strips single top-level archive directories). If omitted, the source checkout searches for a local build or archive under `build*/dist/`. The CLI in an extracted release uses its own bundle when both `vise-bundle.json` and `SHA256SUMS.txt` are present. Keep the extracted folder separate from your runner.
 - `--platform`: Defaults to `auto` (inferred from target runner files, bundle contents, then host OS).
 - `--dry-run`: Prints planned actions (`CREATE`, `UPDATE`, `KEEP`, `UNCHANGED`) without writing to disk.
 - `--force-config`: Overwrites an existing `vise.ini` while keeping `enable_overlay = false`. A `vise.ini` that differs from the new one is first copied to `vise.ini.bak-<YYYYmmdd-HHMMSS>`, and the install summary prints its path (`vise_ini_backup` in `--json`).

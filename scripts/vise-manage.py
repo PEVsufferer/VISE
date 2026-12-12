@@ -1524,6 +1524,13 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
     repo_root = Path(__file__).resolve().parent.parent
     entries: Dict[str, bytes] = {}
 
+    # An extracted release carries its own CLI. Never infer a bundle from an
+    # installed runner's tools directory, which may contain unrelated mods.
+    if Path(__file__).parent.name == "tools":
+        if (repo_root / "vise-bundle.json").is_file() and (repo_root / "SHA256SUMS.txt").is_file():
+            return load_bundle_from_dir(repo_root)
+        raise CliError("Pass --bundle or run the CLI from a freshly extracted runner bundle.")
+
     # 1. Prefer packaged runner bundle archive if present under build*/dist/
     dist_patterns = (
         ["VISE-Runner-Bundle-*-windows-x64.zip"]
@@ -4451,6 +4458,11 @@ def discover_repo_root(repo_arg: Optional[str] = None) -> Path:
     return candidates[0]
 
 
+def _abi_patches_path(root: Path) -> Path:
+    source = root / "docs" / "ragetools-pr-patches.json"
+    return source if source.is_file() else root / "tools" / source.name
+
+
 def _normalize_hex_str(raw: str) -> str:
     s = raw.strip().lower()
     if s.startswith("0x"):
@@ -4621,7 +4633,7 @@ def perform_lookup(
             datasets_loaded,
             datasets_missing,
         )
-        patches_path = root / "docs" / "ragetools-pr-patches.json"
+        patches_path = _abi_patches_path(root)
         patches_by_hash: Dict[str, Dict[str, Any]] = {}
         if patches_path.is_file():
             try:
@@ -4630,7 +4642,7 @@ def perform_lookup(
                     ph = str(patch.get("hash", "")).strip().upper()
                     if ph:
                         patches_by_hash[ph] = patch
-                datasets_loaded.append("docs/ragetools-pr-patches.json")
+                datasets_loaded.append(patches_path.relative_to(root).as_posix())
             except (OSError, json.JSONDecodeError):
                 pass
 
@@ -5343,7 +5355,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.repo:
         repo_root = discover_repo_root(args.repo)
         cmd.extend(["--natives", str(repo_root / "profiles" / "natives.1.0.2.1.json")])
-        cmd.extend(["--patches", str(repo_root / "docs" / "ragetools-pr-patches.json")])
+        cmd.extend(["--patches", str(_abi_patches_path(repo_root))])
     if args.strict:
         cmd.append("--strict")
     if args.check:

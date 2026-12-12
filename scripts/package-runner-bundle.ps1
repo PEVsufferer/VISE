@@ -345,6 +345,18 @@ if ($includeMnkBool) {
     }
 }
 $items.Add([PSCustomObject]@{
+    RelPath    = 'tools/validate-luau-scripts.py'
+    SourcePath = Join-Path $RepoRoot 'scripts/validate-luau-scripts.py'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+$items.Add([PSCustomObject]@{
+    RelPath    = 'tools/ragetools-pr-patches.json'
+    SourcePath = Join-Path $RepoRoot 'docs/ragetools-pr-patches.json'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+$items.Add([PSCustomObject]@{
     RelPath    = 'tools/vise-manage.py'
     SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.py'
     Bytes      = $null

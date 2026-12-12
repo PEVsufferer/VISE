@@ -23,6 +23,7 @@ from typing import Iterable, List, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CLI_PATH = SCRIPT_DIR / "vise-manage.py"
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
 
 
 def build_minimal_pe64(exports: Iterable[str]) -> bytes:
@@ -2954,7 +2955,7 @@ local api = require( --[[ shared API ]] "api")
             spec.loader.exec_module(mod)
         return mod
 
-    @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "Windows runner packager needs pwsh")
+    @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Windows runner packager needs PowerShell")
     def test_packaged_windows_examples_keep_their_assets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2969,7 +2970,7 @@ local api = require( --[[ shared API ]] "api")
                 binary.write_bytes(build_minimal_pe64(["vise_plugin_init"]))
 
             package = subprocess.run(
-                ["pwsh", "-NoProfile", "-File", str(SCRIPT_DIR / "package-runner-bundle.ps1"),
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT_DIR / "package-runner-bundle.ps1"),
                  "-BuildDir", str(root), "-OutDir", str(root / "dist"), "-Config", "Release"],
                 capture_output=True, text=True, errors="replace", timeout=120,
             )
@@ -2979,8 +2980,35 @@ local api = require( --[[ shared API ]] "api")
             install = run_cli("install", "--bundle", str(archive), "--target", str(target), "--json")
             self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
             with zipfile.ZipFile(archive) as bundle:
+                extracted = root / "extracted"
+                bundle.extractall(extracted)
                 payloads = [e for e in bundle.infolist() if not e.is_dir()]
                 self.assertEqual(json.loads(install.stdout)["verified_checksums"], len(payloads) - 1)
+            cli, = extracted.rglob("vise-manage.py")
+            release = cli.parent.parent
+            self.assertTrue((release / "tools/ragetools-pr-patches.json").is_file())
+            for args in (
+                ["validate", "scripts/lib/math_helpers.luau", "--strict", "--check"],
+                ["install", "--target", str(root / "second"), "--dry-run", "--json"],
+            ):
+                proc = subprocess.run([sys.executable, str(cli), *args], cwd=release,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["verified_checksums"], len(payloads) - 1)
+            lookup = subprocess.run(
+                [sys.executable, str(cli), "lookup", "PLAYER_PED_ID", "--kind", "native", "--json"],
+                cwd=release, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(lookup.returncode, 0, lookup.stdout + lookup.stderr)
+            self.assertIn("tools/ragetools-pr-patches.json", lookup.stdout)
+            (release / "tools/validate-luau-scripts.py").write_bytes(b"changed")
+            damaged = subprocess.run(
+                [sys.executable, str(cli), "install", "--target", str(root / "second"), "--json"],
+                cwd=root, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(damaged.returncode, 2)
+            self.assertIn("SHA-256 mismatch", damaged.stdout)
+            self.assertFalse((root / "second").exists())
             for asset in ("lib/ui_kit_atlas.png", "examples/ui_kit_examples/banner.png",
                           "examples/game_ui_quadrants.png", "examples/game_ui_demo/icon.png",
                           "examples/game_ui_demo/wallpaper.png", "examples/game_ui_demo/wallpaper_blurred.png",

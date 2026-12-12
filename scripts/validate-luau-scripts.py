@@ -33,6 +33,8 @@ from typing import Iterable, Optional
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_NATIVES_PATH = REPO_ROOT / "profiles" / "natives.1.0.2.1.json"
 DEFAULT_PATCHES_PATH = REPO_ROOT / "docs" / "ragetools-pr-patches.json"
+if pathlib.Path(__file__).parent.name == "tools":
+    DEFAULT_PATCHES_PATH = REPO_ROOT / "tools" / "ragetools-pr-patches.json"
 
 SET_PLAYER_MODEL_HASH = "0X895CEAF912BFC7FF"
 CHANGE_PLAYER_PED_HASH = "0XF4F8302A9720DDC6"
