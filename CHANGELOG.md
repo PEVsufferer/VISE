@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Upgrade recovery** — `vise-manage install` now skips identical files and rolls back earlier writes if an update fails. Both installers check bundled SHA-256 lists before copying from a separate release and respect the Windows proxy's off state.
 - **Mod manager** — `doctor` checks disabled mods in their current locations. CLI installs now include the UI kit atlas and example images. Both runner bundles include the GameUI demo pictures and click sound.
 - **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
+- **`vise-luau-prof.py` knows every built-in native:** ten of VISE's own natives (`_GET_TEXT_LABEL`, `_START_GPS_ROUTE`, `_CREATE_PED`, `_CREATE_VEHICLE`, `_LOAD_OUTFIT_COLLECTION`, the objective and timecycle natives) were missing from its catalog, so a script calling them failed the profiler as an unknown native. `scripts/test-luau-prof.py` now checks the catalog against the validator's and runs in the offline smoke workflow.
 
 ---
 

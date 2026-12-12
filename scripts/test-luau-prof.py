@@ -16,19 +16,35 @@ from contextlib import redirect_stdout
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROF_PATH = REPO_ROOT / "scripts" / "vise-luau-prof.py"
+VALIDATOR_PATH = REPO_ROOT / "scripts" / "validate-luau-scripts.py"
 NATIVES_PATH = REPO_ROOT / "profiles" / "natives.1.0.2.1.json"
 
 
-def _load_prof_module():
-    spec = importlib.util.spec_from_file_location("vise_luau_prof", PROF_PATH)
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["vise_luau_prof"] = mod
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-prof = _load_prof_module()
+prof = _load_module("vise_luau_prof", PROF_PATH)
+validator = _load_module("vise_validate_luau_scripts", VALIDATOR_PATH)
+
+
+class TestBuiltinCatalog(unittest.TestCase):
+    def test_matches_the_validator(self) -> None:
+        expected = {
+            name: {
+                "name": name,
+                "hash": "0x" + hash_[2:],
+                "signature": validator.VISE_BUILTIN_NATIVES[name],
+            }
+            for hash_, name in validator.VISE_BUILTIN_NATIVE_HASHES.items()
+        }
+        self.assertEqual(set(validator.VISE_BUILTIN_NATIVES), set(expected))
+        self.assertEqual(prof.VISE_BUILTIN_NATIVES, expected)
 
 
 class TestTokenizerAndLuauConstructs(unittest.TestCase):
