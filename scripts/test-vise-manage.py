@@ -2244,6 +2244,61 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(len(layout["basename_conflicts"]), 2 if case_sensitive_fs else 1)
             self.assertEqual(len(layout["enabled_disabled_conflicts"]), 1)
 
+    def test_doctor_traces_nested_require_failures_and_ignores_literal_examples(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            target = root / "runner"
+            self.assertEqual(run_cli("install", "--target", str(target), "--bundle", str(bundle)).returncode, 0)
+            scripts = target / "scripts"
+            lib = scripts / "lib"
+            (lib / "nested").mkdir(parents=True, exist_ok=True)
+            (scripts / "consumer.luau").write_text(
+                """local title = 'require("fake")'
+local example = [=[require("example")]=]
+local description = `require("description")`
+obj:require("method")
+local api = require( --[[ shared API ]] "api")
+""", encoding="utf-8")
+            (lib / "api.luau").write_text("return require 'nested/item'", encoding="utf-8")
+            leaf = lib / "nested/item.luau"
+            leaf.write_text("-- hello\nreturn require('absent')", encoding="utf-8")
+
+            def diagnose():
+                result = run_cli("doctor", "--target", str(target), "--json")
+                report = json.loads(result.stdout)
+                entry = next(s for s in report["scripts"] if s["name"] == "consumer.luau")
+                return result.returncode, entry["broken_requires"], report["checks"]
+
+            rc, errors, checks = diagnose()
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0]["target"], "absent")
+            self.assertEqual(errors[0]["line"], 2)
+            self.assertEqual(errors[0]["chain"], ["api", "nested/item"])
+            check = next(c for c in checks if c["id"] == "script.consumer.luau.require")
+            self.assertIn("lib/nested/item.luau", check["message"])
+            leaf.write_text("return require('api')", encoding="utf-8")
+            rc, errors, _ = diagnose()
+            self.assertEqual(rc, 1)
+            self.assertIn("circular", errors[0]["reason"])
+            leaf.write_text("return {}", encoding="utf-8")
+            rc, errors, _ = diagnose()
+            self.assertEqual((rc, errors), (0, []))
+
+            # api and nested/item consume two of the sixteen nesting slots.
+            leaf.write_text("return require('m1')", encoding="utf-8")
+            for idx in range(1, 16):
+                (lib / f"m{idx}.luau").write_text(
+                    f"return require('m{idx + 1}')" if idx < 15 else "return {}", encoding="utf-8")
+            rc, errors, _ = diagnose()
+            self.assertEqual(rc, 1)
+            self.assertEqual(errors[0]["target"], "m15")
+            self.assertIn("16", errors[0]["reason"])
+            (lib / "m14.luau").write_text("return {}", encoding="utf-8")
+            self.assertEqual(diagnose()[:2], (0, []))
+
     def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

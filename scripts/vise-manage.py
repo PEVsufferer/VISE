@@ -75,6 +75,7 @@ LUAU_MAX_STORAGE_BYTES_UPPER = 1024 * 1024
 LUAU_MAX_MODULE_NAME_BYTES = 128
 LUAU_MAX_MODULE_SEGMENT_BYTES = 64
 LUAU_MAX_MODULE_DEPTH = 4
+LUAU_MAX_REQUIRE_DEPTH = 16
 LUAU_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "max_scripts": (LUAU_MIN_SCRIPTS, LUAU_MAX_SCRIPTS_UPPER),
     "max_source_bytes": (LUAU_MIN_SOURCE_BYTES, LUAU_MAX_SOURCE_BYTES_UPPER),
@@ -2557,72 +2558,54 @@ def _extract_luau_require_calls(raw_bytes: bytes) -> List[Tuple[int, str]]:
     if text.startswith("\ufeff"):
         text = text[1:]
 
-    # Strip comments while preserving newlines so line numbers stay exact.
-    out_chars: List[str] = []
-    n = len(text)
+    # Match calls only at code positions. A quoted example or method named
+    # require is not a request to load a sandbox module.
+    pattern = re.compile(
+        r"""(?<![\w.:])require\s*(?:\(\s*["']([^"'\n]*)["']\s*\)|["']([^"'\n]*)["'])"""
+    )
+    positions: List[Tuple[int, int]] = []
+    code = list(text)
     i = 0
-    while i < n:
-        ch = text[i]
-        if ch == "-" and i + 1 < n and text[i + 1] == "-":
-            long_open = _match_long_bracket_open(text, i + 2)
-            if long_open is not None:
-                eq_count, body_start = long_open
-                close_tok = "]" + ("=" * eq_count) + "]"
-                close_pos = text.find(close_tok, body_start)
-                if close_pos == -1:
-                    out_chars.append("\n" * text[i:].count("\n"))
-                    break
-                seg = text[i : close_pos + len(close_tok)]
-                out_chars.append("\n" * seg.count("\n"))
-                i = close_pos + len(close_tok)
-                continue
-            nl = text.find("\n", i + 2)
-            if nl == -1:
+    line = 1
+    while i < len(text):
+        start = i
+        comment = text.startswith("--", i)
+        bracket = _match_long_bracket_open(text, i + 2 if comment else i)
+        if bracket is not None:
+            equals, body = bracket
+            close = "]" + "=" * equals + "]"
+            end = text.find(close, body)
+            if end < 0:
                 break
-            out_chars.append(" ")
-            i = nl
-            continue
-        if ch == "[":
-            long_open = _match_long_bracket_open(text, i)
-            if long_open is not None:
-                eq_count, body_start = long_open
-                close_tok = "]" + ("=" * eq_count) + "]"
-                close_pos = text.find(close_tok, body_start)
-                if close_pos == -1:
-                    out_chars.append(text[i:])
-                    break
-                out_chars.append(text[i : close_pos + len(close_tok)])
-                i = close_pos + len(close_tok)
-                continue
-        if ch in ('"', "'"):
-            quote = ch
-            start_i = i
+            i = end + len(close)
+        elif comment:
+            i = text.find("\n", i + 2)
+            if i < 0:
+                break
+        elif text[i] in ('"', "'", "`"):
+            quote = text[i]
             i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\":
+            while i < len(text):
+                if text[i] == "\\":
                     i += 2
-                    continue
-                if c == "\n":
-                    break
-                if c == quote:
+                elif text[i] == quote:
                     i += 1
                     break
-                i += 1
-            out_chars.append(text[start_i:i])
-            continue
-        out_chars.append(ch)
-        i += 1
-
-    stripped = "".join(out_chars)
+                else:
+                    i += 1
+        else:
+            if text.startswith("require", i):
+                positions.append((i, line))
+            i += 1
+        if comment:
+            code[start:i] = " " * (i - start)
+        line += text.count("\n", start, i)
+    stripped = "".join(code)
     calls: List[Tuple[int, str]] = []
-    pattern = re.compile(
-        r"""(?<!\.)\brequire\s*(?:\(\s*["']([^"'\n]*)["']\s*\)|["']([^"'\n]*)["'])"""
-    )
-    for match in pattern.finditer(stripped):
-        target = match.group(1) if match.group(1) is not None else match.group(2)
-        line_no = stripped.count("\n", 0, match.start()) + 1
-        calls.append((line_no, target))
+    for pos, line in positions:
+        match = pattern.match(stripped, pos)
+        if match:
+            calls.append((line, match[1] if match[1] is not None else match[2]))
     return calls
 
 
@@ -2707,6 +2690,45 @@ def _validate_luau_require_target(scripts_dir: Path, target: str) -> Optional[Di
     return None
 
 
+def _diagnose_luau_imports(
+    scripts_dir: Path, source: bytes, max_bytes: int,
+) -> List[Dict[str, Any]]:
+    """Follow literal imports once per script, matching the VM's per-script cache."""
+    errors: List[Dict[str, Any]] = []
+    visited = set()
+
+    def visit(raw: bytes, chain: List[str]) -> None:
+        for line, target in _extract_luau_require_calls(raw):
+            if target in visited:
+                continue
+            issue = _validate_luau_require_target(scripts_dir, target)
+            if issue is None and target in chain:
+                issue = {
+                    "reason": "circular require: " + " -> ".join(chain + [target]),
+                    "fix": "Move shared definitions to a module outside the cycle.",
+                }
+            if issue is None and len(chain) >= LUAU_MAX_REQUIRE_DEPTH:
+                issue = {
+                    "reason": f"require() nesting exceeds {LUAU_MAX_REQUIRE_DEPTH} modules",
+                    "fix": "Shorten the chain of nested imports.",
+                }
+            if issue is None:
+                visited_path = scripts_dir / "lib" / (target + ".luau")
+                try:
+                    with visited_path.open("rb") as stream:
+                        data = stream.read(max_bytes + 1)
+                    if len(data) <= max_bytes:
+                        visit(data, chain + [target])
+                except OSError as exc:
+                    issue = {"reason": str(exc), "fix": "Check the module's read permissions."}
+                visited.add(target)
+            if issue is not None:
+                errors.append({"line": line, "target": target, "chain": chain, **issue})
+
+    visit(source, [])
+    return errors
+
+
 def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYTES) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     pairs = [(scripts_dir, "enabled"), (scripts_dir / ".disabled", "disabled")]
@@ -2729,22 +2751,13 @@ def _scan_scripts(scripts_dir: Path, max_source_bytes: int = LUAU_MAX_SCRIPT_BYT
                 except OSError:
                     size = 0
                 broken_requires = []
-                if state == "enabled" and not is_sym:
+                if state == "enabled" and not is_sym and size <= max_source_bytes:
                     try:
-                        raw = entry.read_bytes()
+                        with entry.open("rb") as stream:
+                            raw = stream.read(max_source_bytes + 1)
                     except OSError:
                         raw = b""
-                    for req_line, req_target in _extract_luau_require_calls(raw):
-                        issue = _validate_luau_require_target(scripts_dir, req_target)
-                        if issue is not None:
-                            broken_requires.append(
-                                {
-                                    "line": req_line,
-                                    "target": req_target,
-                                    "reason": issue["reason"],
-                                    "fix": issue["fix"],
-                                }
-                            )
+                    broken_requires = _diagnose_luau_imports(scripts_dir, raw, max_source_bytes)
             results.append(
                 {
                     "name": entry.name,
@@ -3049,9 +3062,13 @@ def _scan_lib_modules(
                 safety_warnings.append("symlink rejected by vise-luau require() sandbox")
             else:
                 try:
-                    raw = entry.read_bytes()
-                    size_bytes = len(raw)
-                    syntax_errors, safety_warnings = _check_luau_module_syntax_and_safety(raw)
+                    size_bytes = entry.stat().st_size
+                    if size_bytes <= max_source_bytes:
+                        with entry.open("rb") as stream:
+                            raw = stream.read(max_source_bytes + 1)
+                        size_bytes = len(raw)
+                        if size_bytes <= max_source_bytes:
+                            syntax_errors, safety_warnings = _check_luau_module_syntax_and_safety(raw)
                 except OSError as exc:
                     syntax_errors.append(f"failed to read module: {exc}")
 
@@ -3067,7 +3084,7 @@ def _scan_lib_modules(
                     "is_symlink": entry_is_symlink,
                     "path_valid": path_valid,
                     "path_error": path_error,
-                    "syntax_ok": len(syntax_errors) == 0,
+                    "syntax_ok": not syntax_errors if size_bytes <= max_source_bytes else None,
                     "syntax_errors": syntax_errors,
                     "safety_warnings": safety_warnings,
                 }
@@ -3682,7 +3699,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             broken_reqs = s.get("broken_requires") or []
             if broken_reqs:
                 summary_parts = [
-                    f"line {r['line']}: require('{r['target']}') ({r['reason']})"
+                    (f"lib/{r['chain'][-1]}.luau " if r['chain'] else "")
+                    + f"line {r['line']}: require('{r['target']}') ({r['reason']})"
                     for r in broken_reqs[:5]
                 ]
                 extra = f" (+{len(broken_reqs) - 5} more)" if len(broken_reqs) > 5 else ""
@@ -3795,7 +3813,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "max_source_bytes in vise.ini (up to 1048576)."
                     ),
                 )
-            if not mod["syntax_ok"]:
+            if mod["syntax_errors"]:
                 add_check(
                     f"lib_module.{mod_id}.syntax",
                     "error",
