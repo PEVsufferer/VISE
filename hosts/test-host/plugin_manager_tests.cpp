@@ -411,7 +411,13 @@ int test_symlink_and_duplicate_load_rejection()
         return fail("load_directory did not ignore symlinked .asi plugin");
     }
 
-    if (symlink_created && (!contains(logs.warning, expected) ||
+    std::error_code canon_ec;
+    const auto canonical_dir = std::filesystem::weakly_canonical(plugin_dir.path(), canon_ec);
+    const auto scanned_link = (canon_ec ? plugin_dir.path() : canonical_dir) / "02-escape.asi";
+    const auto scanned_name = scanned_link.u8string();
+    const std::string expected_scanned(
+        reinterpret_cast<const char*>(scanned_name.data()), scanned_name.size());
+    if (symlink_created && (!contains(logs.warning, expected_scanned) ||
                             !contains(logs.warning, "regular file copy instead of a symlink")))
         return fail("plugin scan did not explain how to replace the skipped symlink");
 
