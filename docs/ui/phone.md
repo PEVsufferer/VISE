@@ -71,8 +71,9 @@ the phone's own fill window**.
   changes `list+0x14`; storage length at `storage+0x8`, room at `storage+0xC`, elements from
   `storage+0x28`). A `NearHook` (first 13 bytes) on `_EVENTS_UI_NOTIFY_ARRAY_CLEARED` (handler
   `0x044CC860`) sees `&home+0x28` and opens the window. A `NearHook` (first 14 bytes) on
-  `_CREATE_LOCALIZED_TEXT` (handler `0x037589B0`) sees the `0xA7853678` card text the script creates
-  immediately after the grid and closes it; the hash is accepted in any of the three arguments.
+  `_CREATE_LOCALIZED_TEXT` (handler `0x037589B0`) sees the card-count text the script creates
+  immediately after the grid and closes it (`0xCC808DDD` "No Notifications", `0xB779D600`
+  "1 Notification" or `0xA7853678` "~1~ Notifications", by count); the hash is accepted in any of the three arguments.
   Nothing is allocated at any other time. A home registration never closes an open window: the script
   can clear the grid before it registers the (new) home on a reopen, and that clear is the only fill
   start available. A new home only marks every tracked app not-yet-added, so the pending app lands in

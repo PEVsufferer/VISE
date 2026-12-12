@@ -508,7 +508,9 @@ constexpr uint64_t phone_field_wallpaper = 0x50u;
 constexpr uint64_t phone_field_grid = 0x28u;
 constexpr uint32_t phone_class_wrapper = 0x3300F2B0u;
 constexpr uint32_t phone_class_grid_item = 0x5E564F80u;
-constexpr uint32_t phone_text_card_count = 0xA7853678u;
+// The script picks the card text by notification count: "No Notifications",
+// "1 Notification" or "~1~ Notifications". Any of them ends the fill.
+constexpr uint32_t phone_text_card_counts[] = {0xCC808DDDu, 0xB779D600u, 0xA7853678u};
 constexpr uint64_t phone_field_enable_inputs = 0x40u;
 constexpr uint64_t phone_field_focused_label = 0x44u;
 constexpr uint64_t phone_field_narration_label = 0x48u;
@@ -4576,10 +4578,10 @@ void phone_text_checked(void* user)
     uint64_t args[3]{};
     if (!phone_cell_args(call.cell, args, 3u))
         return;
-    const bool is_card_text =
-        static_cast<uint32_t>(args[0]) == phone_text_card_count ||
-        static_cast<uint32_t>(args[1]) == phone_text_card_count ||
-        static_cast<uint32_t>(args[2]) == phone_text_card_count;
+    bool is_card_text = false;
+    for (const uint64_t arg : args)
+        for (const uint32_t hash : phone_text_card_counts)
+            is_card_text = is_card_text || static_cast<uint32_t>(arg) == hash;
     if (!is_card_text) {
         // Keep one line per distinct call while the window is open so the next
         // run shows the actual end marker if the hash moved.
