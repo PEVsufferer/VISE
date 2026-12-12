@@ -378,6 +378,25 @@ class CreateViseModShellTests(unittest.TestCase):
             self.assertEqual(r_force.returncode, 0, msg=r_force.stderr)
 
 
+@unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "Requires Windows PowerShell")
+class CreateViseModPowerShellTests(unittest.TestCase):
+    def test_c_author_comment_breakout_is_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vise-mod-ps-") as tmp:
+            out_dir = pathlib.Path(tmp) / "my_c_mod"
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    str(REPO_ROOT / "scripts" / "create-vise-mod.ps1"),
+                    "-Name", "SampleCMod", "-Language", "c", "-OutDir", str(out_dir),
+                    "-Author", "Alice */ int injected(void); /*",
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            plugin_c = (out_dir / "src" / "plugin.c").read_text(encoding="utf-8-sig")
+            self.assertIn("Author: Alice * / int injected(void); /*", plugin_c.split("*/", 1)[0])
+
+
 class PromoteDiscoveredNativesTests(unittest.TestCase):
     def test_committed_bundle_check_passes(self) -> None:
         out = io.StringIO()

@@ -112,6 +112,8 @@ if ($authorValue -match '[\x00-\x1F\x7F]') {
     throw "Invalid -Author: control characters are not allowed."
 }
 
+# The C template puts the author inside a block comment.
+$authorComment = $authorValue -replace '\*/', '* /'
 $lang = $Language.ToLowerInvariant()
 
 # Resolve VISE root
@@ -519,7 +521,7 @@ endif()
 
     $cContent = @"
 /* $modName - VISE Strict C11 Native Mod (ABI 1.1)
- * Author: $authorValue
+ * Author: $authorComment
  *
  * Demonstrates:
  *   - VISE_PLUGIN_ENTRY / VISE_PLUGIN_SHUTDOWN
